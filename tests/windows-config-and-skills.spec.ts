@@ -1,8 +1,18 @@
 /** Task 2 & Task 5 verification: Windows paths, 3-step Ops Setup, deterministic Engine hooks, and external Skills/MCP visibility. */
-import { describe, expect, it } from 'vitest'
-import { Engine, key, liveTicket, MemoryRepositories, type Policy, type SourceScope, type Trigger } from '../src/core/index.ts'
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, describe, expect, it } from 'vitest'
+import { Store } from '../src/app/store.ts'
+import { scanExternalSkills } from '../src/app/skill-files.ts'
+import { DENIED_WORKER_TOOLS, selectDeniedTools } from '../src/app/sessions.ts'
+import { opsWorkerTools } from '../src/app/tools/ops-worker.ts'
+import { Engine, key, liveTicket, MemoryRepositories, type Policy, type SourceScope, type Ticket, type Trigger } from '../src/core/index.ts'
 import { Config, resolveOpsDeployment, type OpsSetupProbeClient } from '../src/deployment.ts'
 import { isAbsolutePath } from '../src/infra/paths.ts'
+import { OpsApiClient } from '../src/ops/client.ts'
+import { ContextArchiver } from '../src/ops/context-archive.ts'
+import { WorkerLeaseManager } from '../src/ops/leases.ts'
 import { ExecutorConfigSchema } from '../src/policy.ts'
 import { SetupError } from '../src/setup.ts'
 
@@ -195,5 +205,153 @@ describe('Deterministic Engine hooks (dispatchDirect & wakeForSummary)', () => {
     const woken = engine.wakeForSummary(ticket.id, summaryTrigger, 'mandatory_kb_summary')
     expect(liveTicket(woken)).toBe(true)
     expect(started.length).toBe(2)
+  })
+})
+
+describe('Task 5: 16 native ops/F2 Worker tools, external MCP/Skill pass-through & kb_summary read-only guard', () => {
+  const dirs: string[] = []
+  const stores: Store[] = []
+
+  afterEach(() => {
+    for (const s of stores.splice(0)) s.close()
+    for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true })
+  })
+
+  it('discovers operator-installed external skills in <skillsDir> and uses denylist so third-party MCP tools pass through', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'dsh-ops-skills-'))
+    dirs.push(dir)
+    const skillDir = join(dir, 'pyccd-debugger')
+    mkdirSync(skillDir, { recursive: true })
+    writeFileSync(
+      join(skillDir, 'SKILL.md'),
+      '---\nname: pyccd-debugger\ndescription: PyCCD 流程图调试技能\n---\n\n使用 mcp__pyccd__flow_view 查看节点。',
+      'utf8',
+    )
+    const found = scanExternalSkills(dir)
+    expect(found).toHaveLength(1)
+    expect(found[0]!.name).toBe('pyccd-debugger')
+    expect(found[0]!.description).toContain('PyCCD')
+
+    const inherited = ['pwsh', 'write', 'edit', 'subagent', 'mcp__pyccd__flow_view', 'ask_user', 'plugin_manager', 'schedule']
+    const denied = selectDeniedTools(inherited, DENIED_WORKER_TOOLS)
+    expect(denied).toContain('ask_user')
+    expect(denied).toContain('plugin_manager')
+    expect(denied).toContain('schedule')
+    expect(denied).not.toContain('mcp__pyccd__flow_view')
+    expect(denied).not.toContain('pwsh')
+    expect(denied).not.toContain('subagent')
+  })
+
+  it('registers all 16 ops/F2 tools, enforces F2 division_version & halt guards, and restricts kb_summary mode to read-only + submit', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'dsh-ops-tools-'))
+    dirs.push(dir)
+    const store = new Store(join(dir, 'orchestrator.sqlite'))
+    stores.push(store)
+
+    const submitted: Array<{ url: string; body: Record<string, unknown> }> = []
+    const master = new OpsApiClient({
+      baseUrl: 'https://110.42.211.132:8080/machine-hub/v2',
+      token: 'opsbot_master_999',
+      envScope: 'prod',
+      analysisHost: 'AG-07',
+      fetchImpl: async (url, init) => {
+        const u = String(url)
+        const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : {}
+        submitted.push({ url: u, body })
+        if (u.includes('/dispatch-worker')) {
+          const isKb = body.worker_role === 'kb_summary'
+          return new Response(JSON.stringify({
+            ok: true,
+            worker_token: isKb ? 'opsworker_kb_tok_123' : 'opsworker_w1_tok_123',
+            lease: {
+              lease_id: isKb ? 'wl-kb1' : 'wl-w1',
+              work_order_id: 'WO-20261214-010',
+              run_id: isKb ? 'run-kb1' : 'run-w1',
+              worker_actor_id: 'worker:WO-20261214-010:W1',
+              worker_suffix: 'W1',
+              worker_display_name: 'DSH SuperAgent #W1',
+              worker_role: isKb ? 'kb_summary' : 'worker',
+              status: 'active',
+              expires_at: new Date(Date.now() + 3600_000).toISOString(),
+            },
+            run: { run_id: isKb ? 'run-kb1' : 'run-w1', division_version: 2 },
+          }), { status: 200 })
+        }
+        if (u.includes('/v3/f2/access')) {
+          return new Response(JSON.stringify({ ok: true, revision: 5, catalog_version: 'v1', machine_uuid: 'm-1' }), { status: 200 })
+        }
+        if (u.includes('/v3/f2/call')) {
+          return new Response(JSON.stringify({ ok: true, job_id: 'job-99', status: 'queued' }), { status: 200 })
+        }
+        return new Response(JSON.stringify({ ok: true, work_order_id: 'WO-20261214-010', messages: [] }), { status: 200 })
+      },
+    })
+
+    const leases = new WorkerLeaseManager(store, () => master)
+    await leases.ensureWorkLease('WO-20261214-010', 't-10')
+    const fakeEvents = [{ type: 'user/message', data: { role: 'user', content: [{ type: 'text', text: '分析卷绕机偏移' }] } }]
+    const fakeCtx = {
+      agents: { get: () => ({ session: { snapshotEvents: () => fakeEvents } }) },
+      sessionController: { inspect: async () => ({ events: fakeEvents }) },
+    }
+    const archiver = new ContextArchiver(fakeCtx as never, leases)
+
+    const ticket = {
+      id: 't-10',
+      title: 'WO-20261214-010',
+      decisionId: 'd-10',
+      mandate: { policyVersion: 'v1', actor: { source: 'ops', id: 'eng' }, strength: 'explicit', scope: 'WO-20261214-010', basis: { source: 'ops', via: 'addressed', meta: { workOrderId: 'WO-20261214-010' } } },
+      channels: [],
+      assignments: [],
+      inputs: [],
+      undelivered: [],
+      createdAt: '',
+      updatedAt: '',
+      origin: { triggerId: 'tr-1', triggerIds: ['tr-1'] },
+      execution: { name: 'wo-10', directory: join(dir, 'work', 'wo-10'), assignment: '' },
+    } as Ticket
+
+    const tools = opsWorkerTools({ leases, archiver, stateDir: dir, cleanupWorkspaceOnClose: () => true }, ticket)
+    expect(tools).toHaveLength(16)
+    const byName = new Map(tools.map(t => [t.name, t]))
+
+    // F2 access succeeds and tags untrusted diagnostic output
+    const acc = await byName.get('f2_machine_get_access')!.execute({ division_version: 2 }) as Record<string, unknown>
+    expect(acc.ok).toBe(true)
+    expect(acc._untrusted_diagnostic_data).toBe(true)
+
+    // Wrong division_version is rejected locally before network call
+    await expect(byName.get('f2_machine_call_tool')!.execute({
+      division_version: 1,
+      revision: 5,
+      catalog_version: 'v1',
+      app_id: 'pyccd',
+      instance_id: 'cam1',
+      tool: 'query_alarms',
+      args: {},
+      request_id: 'req-1',
+    })).rejects.toThrow(/analysis_division_required/)
+
+    // Halted lease blocks F2 calls
+    leases.updateControlState('WO-20261214-010', { status: 'paused' })
+    await expect(byName.get('f2_machine_get_access')!.execute({ division_version: 2 }))
+      .rejects.toThrow(/control_halted/)
+
+    // Switch to kb_summary mode: F2 & ops_post_message must be blocked, while submit_knowledge_summary uploads real snapshotEvents
+    await leases.ensureKbSummaryLease('WO-20261214-010', 't-10')
+    await expect(byName.get('ops_post_message')!.execute({ text: 'should block' }))
+      .rejects.toThrow(/kb_summary_readonly_mode/)
+    await expect(byName.get('f2_machine_get_access')!.execute({ division_version: 2 }))
+      .rejects.toThrow(/kb_summary_readonly_mode/)
+
+    const kbRes = await byName.get('ops_submit_knowledge_summary')!.execute({
+      title: '卷绕机定位偏移复盘',
+      markdown_content: '# 根因与措施\n已校准基准线',
+    }) as Record<string, unknown>
+    expect(kbRes.ok).toBe(true)
+    const kbPost = submitted.find(s => s.url.includes('/knowledge-summary'))
+    expect(kbPost).toBeDefined()
+    expect((kbPost!.body.worker_context_json as Record<string, unknown>).entry_count).toBe(1)
+    expect(String(kbPost!.body.worker_context_markdown)).toContain('分析卷绕机偏移')
   })
 })

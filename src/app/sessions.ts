@@ -14,7 +14,7 @@ import type { Effects } from './effects.ts'
 import type { Variable } from './execution-environment.ts'
 import { RetryHealth } from './retry-health.ts'
 import { initializeRoleModel } from './role-models.ts'
-import { bundledSkills } from './skill-files.ts'
+import { bundledSkills, scanExternalSkills } from './skill-files.ts'
 import { SKILL_PREFIX, type PromptVersion, type Prompts } from './prompts.ts'
 import type { Store } from './store.ts'
 import { KV } from '../kv.ts'
@@ -31,6 +31,7 @@ export interface SessionsHost {
   readonly health: HealthEntry
   readonly masterId: string
   readonly lifetime: AbortSignal
+  readonly skillsDir?: string
   closing(): boolean
   /** Execution environment variables for `ticket`, rendered into its worker's system prompt. */
   environment(ticket: Ticket): Variable[]
@@ -53,30 +54,36 @@ declare module '@deepseek-ai/cordis' {
   }
 }
 /**
- * The DSH tools an Executor Session works with: files, search, the shell and its jobs, the web, skills, its todo list and
- * subagents. It gets no other tool the profile has, whenever it was registered: none that asks or shows a person something,
- * changes the profile, schedules work or starts goals outside the worker slots, the pause and a person's hold, starts or
- * messages other Sessions, or edits documents.
+ * Denylist of DSH host-management tools blocked from Worker sessions and their subagents so Workers
+ * cannot mutate global profiles, open interactive prompts, schedule out-of-slot jobs, or message other sessions.
+ * All other inherited tools — including Windows `pwsh`, Linux `bash`, `subagent`, and EVERY third-party
+ * MCP server tool (e.g. `mcp__pyccd__*`) — pass through automatically.
  */
-const WORK_TOOLS = ['read', 'write', 'edit', 'read_image', 'glob', 'grep', 'bash', 'pwsh', 'job_output', 'job_list', 'job_kill', 'web_search',
-  'web_fetch', 'skill', 'todo_write', 'subagent', 'list_subagent_models', 'send_message', 'list_agents', 'interrupt_agent']
-/** What the main Session is told when it would wait: what it waits for comes to it, and a waiting step holds back the next. */
+export const DENIED_WORKER_TOOLS: readonly string[] = [
+  'ask_user', 'present', 'plan_mode', 'enter_plan_mode', 'exit_plan_mode',
+  'plugin_manager', 'plugin_market', 'install_plugin', 'uninstall_plugin',
+  'schedule', 'create_schedule', 'goal_start', 'goal', 'workflow', 'run_workflow',
+  'session_send', 'settings_update',
+]
+
+/** Denylist for the local Router session: keeps full local chat, pwsh, fs write/edit, subagent, and external MCP/Skill installation. */
+export const DENIED_ROUTER_TOOLS: readonly string[] = []
+
+/** Filters a denylist down to tools actually present in the parent scope (DSH `restrict` refuses unknown names). */
+export function selectDeniedTools(availableNames: Iterable<string>, denylist: readonly string[]): string[] {
+  const present = new Set(availableNames)
+  return denylist.filter(name => present.has(name))
+}
+
 const NO_WAIT = 'Reports, follow_up notices, new candidates and a background job\'s end with its output arrive by themselves as messages; '
   + 'end the turn instead of waiting for them.'
-/** What a main Session under `standard` is told when its command would wait the shell's default. */
 const DEFAULT_WAIT = 'This shell waits up to 60 seconds by default: pass timeoutMs of at most 30000, or run_in_background, '
   + 'as a waiting step holds back new candidates.'
-/** `sleep` at a command position: the start, after ; & | ( { ! ` or a newline, or after a keyword or a command that runs it. */
-const SLEEP = /(?:^|[;&|({!`\n]|\b(?:do|then|else|elif|if|while|until|time|exec|nohup|command|env)\s)\s*(?:\S*\/)?sleep\b/
-/**
- * The main Session's guard: it refuses a bash command that runs sleep or asks to hold the step longer than 30 seconds, and a
- * job wait longer than 5 seconds. Under `standard`, as a main Session created before the router preset runs, the shell holds
- * a command 60 seconds and a job wait lasts 30 seconds by default, so a command needs a timeout or the background, and a
- * job wait its timeout; the router preset ends both after 5 seconds.
- */
+const SLEEP = /(?:^|[;&|({!`\n]|\b(?:do|then|else|elif|if|while|until|time|exec|nohup|command|env)\s)\s*(?:\S*\/)?(?:sleep|Start-Sleep)\b/i
+
 function noWait({ name, arguments: input }: { name: string; arguments: unknown }, routed: () => boolean): string | undefined {
   const args = (input ?? {}) as { command?: unknown; timeoutMs?: unknown; run_in_background?: unknown; wait?: unknown; timeout_ms?: unknown }
-  if (name === 'bash') {
+  if (name === 'bash' || name === 'pwsh') {
     const sleeps = typeof args.command === 'string' && SLEEP.test(args.command)
     if (sleeps || typeof args.timeoutMs === 'number' && args.timeoutMs > 30_000) return NO_WAIT
     if (args.timeoutMs === undefined && args.run_in_background !== true && !routed()) return DEFAULT_WAIT
@@ -260,10 +267,13 @@ export class Sessions {
     const register = this.registerTool(agent, binding)
     for (const tool of host.tools(agent, ticket)) register(tool.name, tool.description, tool.schema, tool.execute)
     if (master) {
-      binding.disposers.push(agent.ctx.tools.restrict({ allow: ['skill', 'bash', 'read', 'read_image', 'job_output', 'job_list', 'job_kill'] }),
-        agent.ctx.tools.guard(execution => noWait(execution, () => this.routed(agent))))
+      // Main Router session keeps full local chat, pwsh/bash, fs write/edit, subagent, and external MCP/Skill installation.
+      const parent = scopeParentOf(agent)
+      const deny = DENIED_ROUTER_TOOLS.filter(name => agent.ctx.tools.get(name, parent))
+      if (deny.length) binding.disposers.push(agent.ctx.tools.restrict({ deny }))
+      binding.disposers.push(agent.ctx.tools.guard(execution => noWait(execution, () => this.routed(agent))))
     } else {
-      // An Executor Session keeps the profile's work tools it has, which DSH requires to be known; its own tools are not masked.
+      // Executor Session uses denylist filtering so external MCP tools pass through while dangerous meta-tools stay blocked.
       binding.disposers.push(...this.workOnly(agent, ticket!.id))
     }
   }
@@ -289,11 +299,14 @@ export class Sessions {
   private workOnly(agent: Agent, ticketId: string): (() => void)[] {
     const store = this.host.store
     const parent = scopeParentOf(agent)
-    const allow = WORK_TOOLS.filter(name => agent.ctx.tools.get(name, parent))
-    return [agent.ctx.tools.restrict({ allow }), agent.ctx.tools.guard(() => {
+    const deny = DENIED_WORKER_TOOLS.filter(name => agent.ctx.tools.get(name, parent))
+    const disposers: (() => void)[] = []
+    if (deny.length) disposers.push(agent.ctx.tools.restrict({ deny }))
+    disposers.push(agent.ctx.tools.guard(() => {
       const current = store.tickets.get(ticketId)
       return !current || !liveTicket(current) ? 'Ticket ended; new work needs a new authorized ticket' : undefined
-    })]
+    }))
+    return disposers
   }
   /**
    * A subagent of an Executor Session, or of one of its subagents, which runs under DSH's `standard` preset with the worker's
@@ -310,18 +323,39 @@ export class Sessions {
     if (ticketId === undefined || !this.host.store.tickets.get(ticketId)) return
     this.bindings.set(agent, { disposers: this.workOnly(agent, ticketId), subagent: true })
   }
-  /** Register the skills of a prompt version in the agent's skill scope, in place of an earlier version's. */
+  /** Register built-in, team, and operator-installed external `<skillsDir>` skills into the agent's skill scope. */
   private bindSkills(binding: SessionBinding, version: PromptVersion): void {
     const { scope, skills: previous } = binding
     if (!scope || previous?.revision === version.revision) return
     previous?.dispose()
     const disposers: (() => void)[] = []
+    const registered = new Set<string>()
     for (const [name, content] of this.host.prompts.skills(version.config)) {
-      const bundled = name === 'feishu' || name === 'github' ? bundledSkills[name] : undefined
+      const bundled = name === 'ops' ? bundledSkills.ops : undefined
       const body = version.config.skills[name] ?? ''
-      const description = bundled?.description ?? (body.replace(/\s+/g, ' ').slice(0, 120) || 'Custom dsh-superagent operational skill.')
-      disposers.push(scope.skills.register({ name: `${SKILL_PREFIX}${name}`, description, content, source: 'runtime',
-        ...(bundled ? { resourceBase: { kind: 'directory' as const, path: dirname(bundled.path) } } : {}) }))
+      const description = bundled?.description ?? (body.replace(/\s+/g, ' ').slice(0, 120) || 'Custom dsh-ops-superagent operational skill.')
+      const fullName = `${SKILL_PREFIX}${name}`
+      registered.add(fullName)
+      disposers.push(scope.skills.register({
+        name: fullName,
+        description,
+        content,
+        source: 'runtime',
+        ...(bundled ? { resourceBase: { kind: 'directory' as const, path: dirname(bundled.path) } } : {}),
+      }))
+    }
+    if (this.host.skillsDir) {
+      for (const ext of scanExternalSkills(this.host.skillsDir)) {
+        if (registered.has(ext.name)) continue
+        registered.add(ext.name)
+        disposers.push(scope.skills.register({
+          name: ext.name,
+          description: ext.description,
+          content: ext.content,
+          source: 'runtime',
+          resourceBase: { kind: 'directory' as const, path: dirname(ext.path) },
+        }))
+      }
     }
     binding.skills = { revision: version.revision, dispose: () => { disposers.forEach(dispose => dispose()) } }
   }

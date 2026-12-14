@@ -9,9 +9,11 @@ import { AssessmentSchema, EvalReadSchema, WorktreeNameSchema, type MasterAssess
 import { ticketCard } from '../cards.ts'
 import { PromptConfigSchema, savePrompts, type Prompts } from '../prompts.ts'
 import { readResource, type MainResourceHost, type ResourceHost } from '../resources.ts'
+import { scanExternalSkills } from '../skill-files.ts'
 import type { Sessions } from '../sessions.ts'
 import type { Settings } from '../settings.ts'
 import type { Store } from '../store.ts'
+import type { OpsApiClient } from '../../ops/client.ts'
 import { AcknowledgementSchema, readTool, tool, type Tool } from './tool.ts'
 
 const RoutingNoteSchema = z.string().trim()
@@ -26,6 +28,9 @@ export interface MainToolsHost {
   readonly settings: Pick<Settings, 'view' | 'block' | 'save' | 'pause' | 'sync'>
   readonly assessor: Pick<MasterAssessor, 'context' | 'read' | 'decide'>
   readonly resources: ResourceHost
+  readonly skillsDir?: string
+  readonly opsClient?: () => OpsApiClient | undefined
+  readonly dispatchWorkOrder?: (woId: string, note?: string) => Promise<Record<string, unknown>>
   /** Schedules a pass to carry out work queued by an Engine command (such as an Eval or ticket resume). */
   requestPass(): void
   sendReplies(): Promise<void>
@@ -295,6 +300,45 @@ export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
         if (args.baseRevision === undefined) throw new Error('Saving needs baseRevision, the revision the configuration edits')
         const { context_delivery: _delivery, ...saved } = await savePrompts(host, args.config, args.baseRevision, 'tool')
         return saved
+      },
+    }),
+    tool({
+      name: 'ops_list_pool',
+      description: '查询工单平台开放池中的待处理工单列表（仅主控可用）。',
+      schema: z.object({
+        q: z.string().default('').describe('可选搜索关键词'),
+        stage: z.string().default('all').describe('可选阶段筛选'),
+      }).strict(),
+      execute: async (args, signal) => {
+        const client = host.opsClient?.()
+        if (!client) throw new Error('工单平台尚未完成连接配置')
+        return client.listPool({ q: args.q, stage: args.stage }, signal)
+      },
+    }),
+    tool({
+      name: 'ops_dispatch_work_order',
+      description: '由主控手动为指定工单号（WO-...）派驻或唤醒专属 Worker 会话并签发单工单 opsworker 租约。',
+      schema: z.object({
+        work_order_id: z.string().min(1).describe('工单号，如 WO-20261214-001'),
+        note: z.string().max(500).optional().describe('可选派单补充说明'),
+      }).strict(),
+      execute: async args => {
+        if (!host.dispatchWorkOrder) throw new Error('工单派驻入口尚未就绪')
+        return host.dispatchWorkOrder(args.work_order_id.trim(), args.note)
+      },
+    }),
+    tool({
+      name: 'ops_list_external_skills',
+      description: '列出共享外部 Skill 目录（<skillsDir>）中已安装的全部外置 Skill（主控与全部 Worker 自动继承加载）。',
+      schema: z.object({}).strict(),
+      execute: async () => {
+        const dir = host.skillsDir ?? ''
+        const skills = scanExternalSkills(dir)
+        return {
+          skills_dir: dir,
+          count: skills.length,
+          skills: skills.map(s => ({ name: s.name, description: s.description, path: s.path })),
+        }
       },
     }),
   ]
