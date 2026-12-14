@@ -289,6 +289,15 @@ export class OpsApiClient {
   whoami(signal?: AbortSignal) {
     return this.request<{
       ok?: boolean
+      authenticated?: boolean
+      actor?: {
+        actor_id?: string
+        actor_type?: string
+        username?: string
+        display_name?: string
+        bot_role?: string
+        scoped_work_order_id?: string
+      } | null
       actor_id?: string
       actor_type?: string
       username?: string
@@ -327,14 +336,14 @@ export class OpsApiClient {
   // ---- Work Order Queries & Collaboration ----
 
   listPool(query: { q?: string; stage?: string } = {}, signal?: AbortSignal) {
-    return this.request<{ items?: Array<Record<string, unknown>> }>('GET', '/v3/work-orders/pool', {
+    return this.request<{ ok?: boolean; scope?: string; work_orders?: Array<Record<string, unknown>>; items?: Array<Record<string, unknown>> }>('GET', '/v3/work-orders/pool', {
       query: { q: query.q ?? '', stage: query.stage ?? 'all' },
       signal,
     })
   }
 
   listMyQueue(q = '', signal?: AbortSignal) {
-    return this.request<{ items?: Array<Record<string, unknown>> }>('GET', '/v3/work-orders/my-queue', {
+    return this.request<{ ok?: boolean; scope?: string; work_orders?: Array<Record<string, unknown>>; items?: Array<Record<string, unknown>> }>('GET', '/v3/work-orders/my-queue', {
       query: { q },
       signal,
     })
@@ -385,7 +394,7 @@ export class OpsApiClient {
     runId: string,
     filePath: string,
     opts: {
-      artifactRole?: string
+      artifactRole?: 'compare_image' | 'analysis_artifact'
       sourceBatchId?: string
       compareLabel?: string
       note?: string
@@ -424,7 +433,7 @@ export class OpsApiClient {
   ackControl(
     runId: string,
     payload: {
-      status: string
+      status: 'paused' | 'stopped'
       done_summary?: string
       current_progress?: string
       remaining_items?: string
@@ -450,8 +459,11 @@ export class OpsApiClient {
     })
   }
 
-  downloadWorkOrderFile(woId: string, fileId: string, signal?: AbortSignal) {
-    return this.downloadBytes(`/v3/work-orders/${encodeURIComponent(woId)}/files/${encodeURIComponent(fileId)}/download`, { signal })
+  downloadWorkOrderFile(woId: string, batchId: string, relPath?: string, signal?: AbortSignal) {
+    return this.downloadBytes(`/v3/work-orders/${encodeURIComponent(woId)}/files/${encodeURIComponent(batchId)}/download`, {
+      query: relPath ? { rel_path: relPath } : undefined,
+      signal,
+    })
   }
 
   // ---- Scoped Worker Lease Dispatch, Context Archive & Closure Summary ----
@@ -496,7 +508,7 @@ export class OpsApiClient {
   archiveWorkerContext(
     woId: string,
     payload: {
-      checkpoint_reason: string
+      checkpoint_reason: 'hold' | 'archive' | 'handoff' | 'manual'
       worker_session_id: string
       context_summary?: string
       worker_context_json?: Record<string, unknown>

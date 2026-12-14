@@ -131,11 +131,8 @@ export const batchLine = (trigger: Trigger) => ({ trigger_id: trigger.id, from: 
 /** Returns the other triggers in a ticket's origin batch (excluding the primary `origin.triggerId`), oldest first. */
 export const batchOf = (host: { store: Pick<Store, 'triggers'> }, ticket: Ticket): Trigger[] => ticket.origin.triggerIds
   .filter(id => id !== ticket.origin.triggerId).flatMap(id => host.store.triggers.get(id) ?? [])
-const RESUMED = 'This ticket ended earlier and the message that follows, on its thread, resumed it under the same mandate. If it asks for '
-  + 'more within the original scope, inspect the worktree, git history and PR state and continue; if it asks for work beyond that scope or '
-  + 'for another ticket, hand it back with orchestrator_trigger_handback and report dropped; if it needs nothing, such as thanks, '
-  + 'report dropped without a message. Report ready when the follow-up is done. Do not repeat completed work.'
-const RETRIED = 'A person retried this ticket. Continue the assignment from the current worktree, git history and PR state.'
+const RESUMED = 'This ticket ended earlier and the message that follows resumed it under the same mandate. Inspect the current workspace and latest work-order state via ops_get_work_order before continuing; do not repeat completed work.'
+const RETRIED = 'A person retried this ticket. Continue the assignment from the current workspace and latest work-order state via ops_get_work_order.'
 /** Formats a policy-change input for the worker; inputs recorded before `effect` existed fall back to a general notice. */
 function policyMessage(effect?: PolicyEffect): string {
   if (!effect) return 'Policy change: the access or admission rules changed. Check that the remaining work stays within the assignment.'
@@ -651,7 +648,8 @@ export class DshExecutor implements Executor {
     if (handedOff(before) && !(report && person && person > report.at)) {
       this.host.engine.turnEnded(ticket.id, idle.id)
       this.handOff(ticket.id, agent)
-      await this.host.onWorkerIdle?.(ticket.id)
+      try { await this.host.onWorkerIdle?.(ticket.id) }
+      catch (error) { this.host.context.logger.warn('dsh-ops-superagent: onWorkerIdle failed for %s: %s', ticket.id, String(error)) }
       return
     }
     // Its turn ends once nothing runs for it in the background, which holds its slot meanwhile: at most for the limit from
@@ -683,7 +681,8 @@ export class DshExecutor implements Executor {
         : `Subagents still ran ${minutes} minutes after the worker's turn ended.`
     }
     // The worker may have reported while its turn ended; a blocked or failed report a person's message has lifted is stale.
-    await this.host.onWorkerIdle?.(ticket.id)
+    try { await this.host.onWorkerIdle?.(ticket.id) }
+    catch (error) { this.host.context.logger.warn('dsh-ops-superagent: onWorkerIdle failed for %s: %s', ticket.id, String(error)) }
     if (handedOff(current)) return
     const last = agent.session.snapshotEvents().filter(event => event.type === 'assistant/message').at(-1)
     const text = last?.type === 'assistant/message'

@@ -228,6 +228,7 @@ export class Runtime extends Service implements SourceHost {
       this.opsController = new OpsWorkOrderController({
         store,
         engine,
+        stateDir: machine.stateDir,
         leases,
         archiver,
         masterClient: () => this.opsClient(),
@@ -289,8 +290,8 @@ export class Runtime extends Service implements SourceHost {
             const srcCfg = this.opsConfig()
             return srcCfg ? srcCfg.cleanupWorkspaceOnClose : readCleanupFlag(machine.cleanupWorkspaceOnClose)
           },
-          onKnowledgeSummarySubmitted: woId => {
-            this.opsController.markArchiveJobCompleted(woId)
+          onKnowledgeSummarySubmitted: (woId, _ticketId, cleanupDir) => {
+            return this.opsController.markArchiveJobCompleted(woId, cleanupDir)
           },
         },
         requestPass: () => { passes.request() },

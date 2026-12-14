@@ -65,13 +65,12 @@ export const OpsAccountSchema = z.object({
   botToken: z.string().trim().default(''),
   envScope: z.enum(['prod', 'demo']).default('prod'),
   analysisHost: z.string().trim().default(''),
-  tlsRejectUnauthorized: z.boolean().default(true),
 })
 export type OpsAccountConfig = z.infer<typeof OpsAccountSchema>
 
 /** Source configuration keys that affect deployment setup and trigger a restart when changed. */
 export const SETUP_FIELDS: Readonly<Record<string, readonly string[]>> = {
-  ops: ['baseUrl', 'botToken', 'envScope', 'analysisHost', 'tlsRejectUnauthorized'],
+  ops: ['baseUrl', 'botToken', 'envScope', 'analysisHost'],
 }
 
 export interface OpsDeploymentInfo {
@@ -79,7 +78,6 @@ export interface OpsDeploymentInfo {
   botToken: string
   envScope: 'prod' | 'demo'
   analysisHost: string
-  tlsRejectUnauthorized: boolean
   actorId: string
   username: string
   displayName: string
@@ -95,6 +93,15 @@ export interface Deployment extends Machine {
 export interface OpsSetupProbeClient {
   whoami(): Promise<{
     ok?: boolean
+    authenticated?: boolean
+    actor?: {
+      actor_id?: string
+      actor_type?: string
+      username?: string
+      display_name?: string
+      bot_role?: string
+      scoped_work_order_id?: string
+    } | null
     actor_id?: string
     actor_type?: string
     username?: string
@@ -123,12 +130,11 @@ export type OpsProbeFactory = (config: {
   token: string
   envScope: 'prod' | 'demo'
   analysisHost: string
-  tlsRejectUnauthorized: boolean
 }) => OpsSetupProbeClient
 
 /**
  * Verify ops-platform-v3 master bot connectivity & authorization using real ops-api v3.1.0 fields:
- * 1) GET /me -> actor_type === 'bot', !scoped_work_order_id, bot_role !== 'triage'
+ * 1) GET /me -> authenticated === true, actor.actor_type === 'bot', !actor.scoped_work_order_id, actor.bot_role !== 'triage'
  * 2) GET /actors -> enabled === true and (for prod) publish_status === 'published'
  * 3) GET /v3/agent/control-state?env_scope=... -> verifies env_scope alignment
  */
@@ -150,10 +156,9 @@ export async function resolveOpsDeployment(
     token: cfg.botToken,
     envScope: cfg.envScope,
     analysisHost,
-    tlsRejectUnauthorized: cfg.tlsRejectUnauthorized,
   })
 
-  // Step 1: GET /me
+  // Step 1: GET /me (real ops-api v3.1.0 returns HTTP 200 { ok, authenticated, actor })
   let me: Awaited<ReturnType<OpsSetupProbeClient['whoami']>>
   try {
     me = await client.whoami()
@@ -165,10 +170,21 @@ export async function resolveOpsDeployment(
     throw new SetupError('opsUnreachable', { baseUrl, output: reason(error) })
   }
 
-  const actorType = String(me.actor_type ?? '').trim().toLowerCase()
-  const actorId = String(me.actor_id ?? '').trim()
-  const botRole = String(me.bot_role ?? '').trim().toLowerCase()
-  const scopedWo = String(me.scoped_work_order_id ?? '').trim()
+  if (me.authenticated === false || me.ok === false || (me.actor === null && !me.actor_id)) {
+    throw new SetupError('opsAuthFailed', { baseUrl, output: 'GET /me returned authenticated=false' })
+  }
+  const actor = (me.actor && typeof me.actor === 'object' ? me.actor : me) as {
+    actor_id?: string
+    actor_type?: string
+    username?: string
+    display_name?: string
+    bot_role?: string
+    scoped_work_order_id?: string
+  }
+  const actorType = String(actor.actor_type ?? '').trim().toLowerCase()
+  const actorId = String(actor.actor_id ?? '').trim()
+  const botRole = String(actor.bot_role ?? '').trim().toLowerCase()
+  const scopedWo = String(actor.scoped_work_order_id ?? '').trim()
 
   if (actorType !== 'bot' || !actorId) {
     throw new SetupError('opsNotBot', { actorType: actorType || 'unknown' })
@@ -217,10 +233,9 @@ export async function resolveOpsDeployment(
       botToken: cfg.botToken,
       envScope: cfg.envScope,
       analysisHost,
-      tlsRejectUnauthorized: cfg.tlsRejectUnauthorized,
       actorId,
-      username: String(me.username ?? actorId),
-      displayName: String(me.display_name ?? me.username ?? actorId),
+      username: String(actor.username ?? actorId),
+      displayName: String(actor.display_name ?? actor.username ?? actorId),
       botRole: botRole || 'resolver',
       hubInstanceId: String(control.hub_instance_id ?? ''),
     },

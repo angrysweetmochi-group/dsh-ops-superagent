@@ -9,12 +9,12 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 
 const SCRIPT_SRC = join(import.meta.dirname, '..', 'scripts', 'dsh-ops-superagent.ps1')
 
-function execPs(args: string[]): Promise<{ code: number; stdout: string; stderr: string }> {
+function execPs(args: string[], extraEnv: Record<string, string> = {}): Promise<{ code: number; stdout: string; stderr: string }> {
   return new Promise(resolve => {
     execFile(
       'powershell.exe',
       ['-NoProfile', '-ExecutionPolicy', 'Bypass', ...args],
-      { timeout: 20_000 },
+      { timeout: 35_000, env: { ...process.env, ...extraEnv } },
       (error, stdout, stderr) => {
         const code = error && typeof error.code === 'number' ? error.code : error ? 1 : 0
         resolve({ code, stdout: String(stdout), stderr: String(stderr) })
@@ -121,4 +121,72 @@ describe.skipIf(process.platform !== 'win32')('scripts/dsh-ops-superagent.ps1 (W
     expect(skipped.code).toBe(0)
     expect(skipped.stdout).toContain('Intentional stop is active')
   }, 20_000)
+
+  it('starts, checks status with a single node PID, and stops cleanly when dsh is an npm .cmd shim', async () => {
+    const profile = `shim-${Date.now()}`
+    // Reserve a free ephemeral port cleanly
+    const probeSrv = createServer()
+    await new Promise<void>(resolve => probeSrv.listen(0, '127.0.0.1', resolve))
+    const port = (probeSrv.address() as AddressInfo).port
+    await new Promise<void>(resolve => probeSrv.close(() => resolve()))
+
+    const binDir = join(root, 'fake-bin')
+    const modDir = join(binDir, 'node_modules', '@deepseek-ai', 'dsh')
+    mkdirSync(modDir, { recursive: true })
+    writeFileSync(
+      join(modDir, 'cli.js'),
+      `const http = require('node:http');
+const srv = http.createServer((_req, res) => {
+  res.writeHead(200, { 'content-type': 'application/json' });
+  res.end(JSON.stringify({ health: { runtime: { state: 'ready', detail: '' } }, setup: { problem: null } }));
+});
+srv.listen(${port}, '127.0.0.1');
+setInterval(() => {}, 10000);
+`,
+      'utf8',
+    )
+    // Standard Windows npm .cmd shim format
+    writeFileSync(
+      join(binDir, 'dsh.cmd'),
+      `@ECHO off\r\nSETLOCAL\r\nSET "dp0=%~dp0"\r\nnode "%dp0%\\node_modules\\@deepseek-ai\\dsh\\cli.js" %*\r\n`,
+      'ascii',
+    )
+
+    const pathKey = Object.keys(process.env).find(k => k.toLowerCase() === 'path') ?? 'PATH'
+    const envWithShim = { [pathKey]: `${binDir};${process.env[pathKey] ?? ''}` }
+    let stoppedCleanly = false
+    try {
+      const startRes = await execPs(
+        ['-File', scriptCopy, 'start', '-Profile', profile, '-Url', `http://127.0.0.1:${port}`, '-Timeout', '15'],
+        envWithShim,
+      )
+      expect(startRes.code).toBe(0)
+      const jsonStart = startRes.stdout.slice(startRes.stdout.indexOf('{'))
+      const parsed = JSON.parse(jsonStart) as { pids: number[] }
+      // Critical #6: MUST resolve to exactly ONE node.exe PID (never double-counting cmd.exe + node.exe)
+      expect(parsed.pids).toHaveLength(1)
+
+      const statusRes = await execPs(
+        ['-File', scriptCopy, 'status', '-Profile', profile, '-Url', `http://127.0.0.1:${port}`],
+        envWithShim,
+      )
+      expect(statusRes.code).toBe(0)
+      expect(JSON.parse(statusRes.stdout).pids).toEqual(parsed.pids)
+
+      const stopRes = await execPs(['-File', scriptCopy, 'stop', '-Profile', profile, '-StopTimeout', '15'], envWithShim)
+      expect(stopRes.code).toBe(0)
+      stoppedCleanly = true
+
+      const afterStop = await execPs(
+        ['-File', scriptCopy, 'status', '-Profile', profile, '-Url', `http://127.0.0.1:${port}`],
+        envWithShim,
+      )
+      expect(afterStop.code).toBe(1)
+      expect(JSON.parse(afterStop.stdout).pids).toEqual([])
+    } finally {
+      if (!stoppedCleanly) {
+        await execPs(['-File', scriptCopy, 'stop', '-Profile', profile, '-StopTimeout', '10'], envWithShim).catch(() => {})
+      }
+    }
+  }, 60_000)
 })

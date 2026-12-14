@@ -67,6 +67,8 @@ export const KV = {
     lastEventId: record<number>('ops-sse-last-event-id'),
     wsLastEventId: record<number>('ops-ws-last-event-id'),
     holdCheckpointedByWo: family<string, [woId: string]>('ops-wo-hold-cp:'),
+    activeArchiveJobByWo: family<string, [woId: string]>('ops-wo-active-archive:'),
+    pendingWorkspaceCleanupByWo: family<string, [woId: string]>('ops-wo-pending-cleanup:'),
     kbCompletedByJob: family<string, [jobId: string]>('ops-kb-done:'),
   },
 }

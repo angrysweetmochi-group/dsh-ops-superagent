@@ -1,5 +1,5 @@
 /** Task 6 E2E tests: OpsWorkOrderSource full lifecycle against in-process localhost Mock ops-api. */
-import { mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -18,6 +18,7 @@ interface MockOrder {
   status: string
   is_demo: number
   active_hold?: { status: string; reason?: string } | null
+  runs?: Array<Record<string, unknown>>
   messages: Array<{ seq: number; sender_actor_id: string; sender_type: string; sender_name: string; text: string; created_at: string }>
 }
 
@@ -70,14 +71,14 @@ describe('Task 6: OpsWorkOrderSource full lifecycle (pool, messages, hold vs pau
         }
 
         if (path === '/v3/work-orders/pool') {
-          const items = [...orders.values()].filter(o => o.status !== 'closed').map(o => ({
+          const workOrders = [...orders.values()].filter(o => o.status !== 'closed').map(o => ({
             work_order_id: o.work_order_id,
             issue_title: o.issue_title,
             stage: o.stage,
             status: o.status,
             is_demo: o.is_demo,
           }))
-          return json(200, { ok: true, items })
+          return json(200, { ok: true, scope: 'pool', work_orders: workOrders })
         }
 
         const claimMatch = /^\/v3\/work-orders\/([^/]+)\/claim$/.exec(path)
@@ -92,25 +93,27 @@ describe('Task 6: OpsWorkOrderSource full lifecycle (pool, messages, hold vs pau
           leaseSeq++
           const role = body.worker_role === 'kb_summary' ? 'kb_summary' : 'worker'
           const suffix = String(body.worker_suffix || (role === 'kb_summary' ? (body.reuse_existing ? 'W1' : `KB${leaseSeq}`) : `W${leaseSeq}`))
-          const runId = String(body.target_run_id || `run-${woId}-${suffix}-${leaseSeq}`)
+          const runId = role === 'kb_summary' ? '' : String(body.target_run_id || `run-${woId}-${suffix}-${leaseSeq}`)
           const actorId = `worker:${woId}:${suffix}`
           const tok = `opsworker_${woId}_${suffix}_${leaseSeq}`
-          runsByActor.set(tok, [{ run_id: runId, work_order_id: woId, agent_actor_id: actorId, status: 'running', division_version: 1 }])
+          if (runId) {
+            runsByActor.set(tok, [{ run_id: runId, work_order_id: woId, agent_actor_id: actorId, status: 'running', division_version: 1 }])
+          }
+          // Exact live ops-api v3.1.0 response: flat lease fields + worker_token_once + run: null in kb_summary mode
           return json(200, {
             ok: true,
-            worker_token: tok,
-            lease: {
-              lease_id: `wl-${leaseSeq}`,
-              work_order_id: woId,
-              run_id: runId,
-              worker_actor_id: actorId,
-              worker_suffix: suffix,
-              worker_display_name: `DSH SuperAgent #${suffix}`,
-              worker_role: role,
-              status: 'active',
-              expires_at: new Date(Date.now() + 3600_000).toISOString(),
-            },
-            run: { run_id: runId, division_version: 1 },
+            lease_id: `wl-${leaseSeq}`,
+            work_order_id: woId,
+            run_id: runId,
+            worker_actor_id: actorId,
+            worker_suffix: suffix,
+            worker_display_name: `DSH SuperAgent #${suffix}`,
+            worker_role: role,
+            status: 'active',
+            expires_at: new Date(Date.now() + 3600_000).toISOString(),
+            worker_token_once: tok,
+            division_version: 1,
+            run: role === 'kb_summary' ? null : { run_id: runId, division_version: 1 },
           })
         }
 
@@ -120,6 +123,7 @@ describe('Task 6: OpsWorkOrderSource full lifecycle (pool, messages, hold vs pau
           const order = orders.get(woId)
           if (!order) return json(404, { detail: { code: 'not_found', message: 'not found' } })
           const afterSeq = Number(url.searchParams.get('after_seq') ?? '0')
+          // Exact live ops-api v3.1.0 response: messages nested inside work_order
           return json(200, {
             ok: true,
             work_order: {
@@ -128,8 +132,9 @@ describe('Task 6: OpsWorkOrderSource full lifecycle (pool, messages, hold vs pau
               stage: order.stage,
               status: order.status,
               active_hold: order.active_hold ?? null,
+              runs: order.runs ?? [],
+              messages: order.messages.filter(m => m.seq > afterSeq),
             },
-            messages: order.messages.filter(m => m.seq > afterSeq),
           })
         }
 
@@ -146,6 +151,9 @@ describe('Task 6: OpsWorkOrderSource full lifecycle (pool, messages, hold vs pau
 
         const ackMatch = /^\/v3\/agent\/runs\/([^/]+)\/ack$/.exec(path)
         if (ackMatch) {
+          if (body.status !== 'paused' && body.status !== 'stopped') {
+            return json(422, { detail: 'V3AgentAckRequest.status only accepts paused|stopped' })
+          }
           const runId = decodeURIComponent(ackMatch[1]!)
           log.acks.push({ runId, body })
           pendingByActor.set(token, [])
@@ -154,6 +162,9 @@ describe('Task 6: OpsWorkOrderSource full lifecycle (pool, messages, hold vs pau
 
         const ctxMatch = /^\/v3\/work-orders\/([^/]+)\/worker-context$/.exec(path)
         if (ctxMatch && req.method === 'POST') {
+          if (!['hold', 'archive', 'handoff', 'manual'].includes(String(body.checkpoint_reason ?? ''))) {
+            return json(422, { detail: 'V3WorkerContextArchiveRequest.checkpoint_reason must be hold|archive|handoff|manual' })
+          }
           log.archives.push({ woId: decodeURIComponent(ctxMatch[1]!), body })
           return json(200, { ok: true })
         }
@@ -227,7 +238,6 @@ describe('Task 6: OpsWorkOrderSource full lifecycle (pool, messages, hold vs pau
       pollSeconds: 15,
       controlPollSeconds: 5,
       cleanupWorkspaceOnClose: true,
-      tlsRejectUnauthorized: true,
       ...configOverrides,
     }
 
@@ -236,6 +246,7 @@ describe('Task 6: OpsWorkOrderSource full lifecycle (pool, messages, hold vs pau
       engine,
       leases,
       archiver,
+      stateDir: dir,
       masterClient: () => masterClient,
       config: () => cfg,
       isTurnRunning: ticketId => activeTurns.has(ticketId),
@@ -246,7 +257,7 @@ describe('Task 6: OpsWorkOrderSource full lifecycle (pool, messages, hold vs pau
       killResidualJobs: async (ticketId) => { killedJobs.push(ticketId) },
     })
 
-    return { store, engine, leases, controller, orders, archiveJobs, pendingByActor, runsByActor, log, started, delivered, halted, killedJobs, activeTurns }
+    return { dir, store, engine, leases, controller, orders, archiveJobs, pendingByActor, runsByActor, log, started, delivered, halted, killedJobs, activeTurns }
   }
 
   it('auto-dispatches open-pool work orders with #W1 (never master /claim or /join) and routes machine/human message deltas', async () => {
@@ -315,7 +326,7 @@ describe('Task 6: OpsWorkOrderSource full lifecycle (pool, messages, hold vs pau
     expect(h.log.archives).toHaveLength(1)
     expect(h.log.archives[0]!.body.checkpoint_reason).toBe('hold')
 
-    // 2) Hard agent.pause mid-turn -> immediately cancels turn, checkpoints 'pause', and acks 'paused'
+    // 2) Hard agent.pause mid-turn -> immediately cancels turn, checkpoints 'hold' (schema-valid), and acks 'paused'
     h.activeTurns.add(ticketId)
     h.pendingByActor.set(lease.workerToken, [{
       command_id: 'cmd-pause-1',
@@ -326,7 +337,8 @@ describe('Task 6: OpsWorkOrderSource full lifecycle (pool, messages, hold vs pau
     }])
     await h.controller.pollActiveLeaseControls()
     expect(h.halted).toEqual([{ ticketId, reason: 'agent.pause' }])
-    expect(h.log.archives.some(a => a.body.checkpoint_reason === 'pause')).toBe(true)
+    expect(h.log.archives).toHaveLength(2)
+    expect(h.log.archives[1]!.body.checkpoint_reason).toBe('hold')
     expect(h.log.acks).toHaveLength(1)
     expect(h.log.acks[0]!.body.status).toBe('paused')
     expect(h.leases.get('WO-20261214-102')!.status).toBe('paused')
@@ -347,9 +359,14 @@ describe('Task 6: OpsWorkOrderSource full lifecycle (pool, messages, hold vs pau
     expect(h.leases.get('WO-20261214-102')!.divisionVersion).toBe(2)
     expect(h.leases.get('WO-20261214-102')!.status).toBe('active')
     expect(h.delivered).toContain(ticketId)
+
+    // 4) Live division_version bump while already running (status=active) is also picked up by pollActiveLeaseControls
+    h.runsByActor.set(lease.workerToken, [{ run_id: lease.runId, work_order_id: 'WO-20261214-102', agent_actor_id: lease.workerActorId, status: 'running', division_version: 3 }])
+    await h.controller.pollActiveLeaseControls()
+    expect(h.leases.get('WO-20261214-102')!.divisionVersion).toBe(3)
   })
 
-  it('handles agent.stop -> agent.worker_restart_requested and mandatory kb_summary on both stopped #W1 and pure-human #KB1 (Review Focus #4)', async () => {
+  it('handles agent.stop -> remote restart reconciliation on unpatched ops-api, env_scope archive filtering, and deferred cleanup', async () => {
     const h = await createHarness()
     h.orders.set('WO-20261214-103', {
       work_order_id: 'WO-20261214-103',
@@ -363,7 +380,7 @@ describe('Task 6: OpsWorkOrderSource full lifecycle (pool, messages, hold vs pau
     const ticketId = h.leases.ticketIdFor('WO-20261214-103')!
     const lease1 = h.leases.get('WO-20261214-103')!
 
-    // Engineer stops #W1
+    // Engineer stops #W1 -> checkpoints 'archive' (schema-valid) and stops Ticket
     await h.controller.handleControlEvent({
       seqId: 60,
       event: 'agent.stop',
@@ -376,21 +393,19 @@ describe('Task 6: OpsWorkOrderSource full lifecycle (pool, messages, hold vs pau
       data: { work_order_id: 'WO-20261214-103', run_id: lease1.runId, command_id: 'cmd-stop-1' },
     })
     expect(h.leases.get('WO-20261214-103')!.status).toBe('stopped')
+    expect(h.log.archives.at(-1)!.body.checkpoint_reason).toBe('archive')
     expect(liveTicket(h.store.tickets.get(ticketId)!)).toBe(false)
 
-    // Engineer clicks Restart -> master receives agent.worker_restart_requested -> renews #W1 & wakes same ticket
-    await h.controller.handleControlEvent({
-      seqId: 61,
-      event: 'agent.worker_restart_requested',
-      hubInstanceId: 'hub-mock',
-      envScope: 'prod',
-      runId: 'run-restarted-w1',
-      workOrderId: 'WO-20261214-103',
-      commandId: '',
-      action: 'restart',
-      data: { work_order_id: 'WO-20261214-103', run_id: 'run-restarted-w1', worker_suffix: 'W1', division_version: 2 },
-    })
+    // Unpatched ops-api: engineer clicks Restart without emitting master SSE event -> syncOnce detects new running run_id on work_order.runs!
+    h.orders.get('WO-20261214-103')!.runs = [{
+      run_id: 'run-restarted-w1',
+      agent_actor_id: lease1.workerActorId,
+      status: 'running',
+      division_version: 2,
+    }]
+    await h.controller.syncOnce()
     expect(h.leases.get('WO-20261214-103')!.status).toBe('active')
+    expect(h.leases.get('WO-20261214-103')!.divisionVersion).toBe(2)
     expect(liveTicket(h.store.tickets.get(ticketId)!)).toBe(true)
 
     // Now stop again and close -> mandatory archive.knowledge_summary_required wakes the SAME worker-<ticketId> in kb_summary mode
@@ -398,21 +413,33 @@ describe('Task 6: OpsWorkOrderSource full lifecycle (pool, messages, hold vs pau
     await h.controller.handleArchiveSummaryEvent({
       work_order_id: 'WO-20261214-103',
       job_id: 'arc-103',
+      env_scope: 'prod',
       issue_title: '贴标机异常',
       closure_summary: '更换传感器后正常',
     })
     expect(h.leases.get('WO-20261214-103')!.workerRole).toBe('kb_summary')
     expect(liveTicket(h.store.tickets.get(ticketId)!)).toBe(true)
 
-    // Pure-human closed order discovered via /v3/archive/overview fallback -> spawns fresh #KB1 summary Ticket
-    h.archiveJobs.push({
-      job_id: 'arc-204',
-      work_order_id: 'WO-20261214-204',
-      issue_title: '纯人工处理单',
-      is_demo: 0,
-      kb_summary_status: 'dispatched',
-    })
-    await h.controller.reconcilePendingArchives()
+    // Completing kb_summary while turn is active defers workspace cleanup until handleWorkerIdle AND persists kbCompletedByJob
+    const woWorkDir = join(h.dir, 'work', 'wo-20261214-103')
+    mkdirSync(woWorkDir, { recursive: true })
+    writeFileSync(join(woWorkDir, 'note.txt'), 'tmp')
+    h.activeTurns.add(ticketId)
+    await h.controller.markArchiveJobCompleted('WO-20261214-103', woWorkDir)
+    expect(existsSync(woWorkDir)).toBe(true)
+    h.activeTurns.delete(ticketId)
+    await h.controller.handleWorkerIdle(ticketId)
+    expect(existsSync(woWorkDir)).toBe(false)
+
+    // /v3/archive/overview filters strictly by env_scope: demo job is REJECTED in prod, completed arc-103 is skipped, pure-human prod arc-204 spawns #KB1!
+    h.archiveJobs.push(
+      { job_id: 'arc-103', work_order_id: 'WO-20261214-103', issue_title: '贴标机异常', env_scope: 'prod', kb_summary_status: 'dispatched' },
+      { job_id: 'arc-demo-999', work_order_id: 'WO-DEMO-999', issue_title: '演示单禁止混入生产', env_scope: 'demo', kb_summary_status: 'dispatched' },
+      { job_id: 'arc-204', work_order_id: 'WO-20261214-204', issue_title: '纯人工处理单', env_scope: 'prod', kb_summary_status: 'dispatched' },
+    )
+    const reconciled = await h.controller.reconcilePendingArchives()
+    expect(reconciled).toBe(1)
+    expect(h.leases.ticketIdFor('WO-DEMO-999')).toBeUndefined()
     const kbTicketId = h.leases.ticketIdFor('WO-20261214-204')
     expect(kbTicketId).toBeTruthy()
     expect(h.leases.get('WO-20261214-204')!.workerRole).toBe('kb_summary')

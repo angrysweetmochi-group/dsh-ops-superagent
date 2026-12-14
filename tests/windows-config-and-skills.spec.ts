@@ -60,12 +60,15 @@ describe('3-step Ops Setup verification (GET /me + GET /actors + GET /v3/agent/c
     return {
       whoami: async () => ({
         ok: true,
-        actor_id: 'bot:resolver',
-        actor_type: 'bot',
-        username: 'resolver-bot',
-        display_name: 'DSH SuperAgent（主控智能体）',
-        bot_role: 'resolver',
-        scoped_work_order_id: '',
+        authenticated: true,
+        actor: {
+          actor_id: 'bot:resolver',
+          actor_type: 'bot',
+          username: 'resolver-bot',
+          display_name: 'DSH SuperAgent（主控智能体）',
+          bot_role: 'resolver',
+          scoped_work_order_id: '',
+        },
       }),
       listActors: async () => ({
         actors: [
@@ -82,19 +85,29 @@ describe('3-step Ops Setup verification (GET /me + GET /actors + GET /v3/agent/c
     }
   }
 
-  it('succeeds against live ops-api v3.1.0 response shapes without requiring unexposed can_execute_tools', async () => {
+  it('succeeds against live ops-api v3.1.0 wrapped GET /me { ok, authenticated, actor } without requiring can_execute_tools', async () => {
     const dep = await resolveOpsDeployment(
       machine,
       { baseUrl: 'https://110.42.211.132:8080/machine-hub/v2', botToken: 'opsbot_test_token_1234', envScope: 'prod', analysisHost: 'AG-07' },
       () => okProbe(),
     )
     expect(dep.ops.actorId).toBe('bot:resolver')
+    expect(dep.ops.username).toBe('resolver-bot')
+    expect(dep.ops.displayName).toBe('DSH SuperAgent（主控智能体）')
     expect(dep.ops.envScope).toBe('prod')
     expect(dep.ops.analysisHost).toBe('AG-07')
     expect(dep.ops.baseUrl).toBe('https://110.42.211.132:8080/machine-hub/v2')
   })
 
-  it('rejects prod over plain HTTP, triage bots, unpublished bots, worker tokens, and env_scope mismatch', async () => {
+  it('rejects unauthenticated HTTP 200 GET /me, prod over plain HTTP, triage bots, unpublished bots, worker tokens, and env_scope mismatch', async () => {
+    await expect(resolveOpsDeployment(
+      machine,
+      { baseUrl: 'https://110.42.211.132:8080/machine-hub/v2', botToken: 'opsbot_invalid', envScope: 'prod' },
+      () => okProbe({
+        whoami: async () => ({ ok: false, authenticated: false, actor: null }),
+      }),
+    )).rejects.toMatchObject({ code: 'opsAuthFailed' })
+
     await expect(resolveOpsDeployment(
       machine,
       { baseUrl: 'http://110.42.211.132:8080/machine-hub/v2', botToken: 'opsbot_x', envScope: 'prod' },
@@ -105,7 +118,7 @@ describe('3-step Ops Setup verification (GET /me + GET /actors + GET /v3/agent/c
       machine,
       { baseUrl: 'https://110.42.211.132:8080/machine-hub/v2', botToken: 'opsbot_x', envScope: 'prod' },
       () => okProbe({
-        whoami: async () => ({ ok: true, actor_id: 'bot:triage', actor_type: 'bot', username: 'triage', display_name: 'Triage', bot_role: 'triage', scoped_work_order_id: '' }),
+        whoami: async () => ({ ok: true, authenticated: true, actor: { actor_id: 'bot:triage', actor_type: 'bot', username: 'triage', display_name: 'Triage', bot_role: 'triage', scoped_work_order_id: '' } }),
       }),
     )).rejects.toMatchObject({ code: 'opsTriageForbidden' })
 
@@ -113,7 +126,7 @@ describe('3-step Ops Setup verification (GET /me + GET /actors + GET /v3/agent/c
       machine,
       { baseUrl: 'https://110.42.211.132:8080/machine-hub/v2', botToken: 'opsworker_x', envScope: 'prod' },
       () => okProbe({
-        whoami: async () => ({ ok: true, actor_id: 'worker:WO-1:W1', actor_type: 'bot', username: 'w1', display_name: 'W1', bot_role: 'worker', scoped_work_order_id: 'WO-1' }),
+        whoami: async () => ({ ok: true, authenticated: true, actor: { actor_id: 'worker:WO-1:W1', actor_type: 'bot', username: 'w1', display_name: 'W1', bot_role: 'worker', scoped_work_order_id: 'WO-1' } }),
       }),
     )).rejects.toMatchObject({ code: 'opsScopedWorkerToken' })
 
@@ -262,20 +275,25 @@ describe('Task 5: 16 native ops/F2 Worker tools, external MCP/Skill pass-through
           const isKb = body.worker_role === 'kb_summary'
           return new Response(JSON.stringify({
             ok: true,
-            worker_token: isKb ? 'opsworker_kb_tok_123' : 'opsworker_w1_tok_123',
-            lease: {
-              lease_id: isKb ? 'wl-kb1' : 'wl-w1',
-              work_order_id: 'WO-20261214-010',
-              run_id: isKb ? 'run-kb1' : 'run-w1',
-              worker_actor_id: 'worker:WO-20261214-010:W1',
-              worker_suffix: 'W1',
-              worker_display_name: 'DSH SuperAgent #W1',
-              worker_role: isKb ? 'kb_summary' : 'worker',
-              status: 'active',
-              expires_at: new Date(Date.now() + 3600_000).toISOString(),
-            },
-            run: { run_id: isKb ? 'run-kb1' : 'run-w1', division_version: 2 },
+            lease_id: isKb ? 'wl-kb1' : 'wl-w1',
+            work_order_id: 'WO-20261214-010',
+            run_id: isKb ? '' : 'run-w1',
+            worker_actor_id: 'worker:WO-20261214-010:W1',
+            worker_suffix: 'W1',
+            worker_display_name: 'DSH SuperAgent #W1',
+            worker_role: isKb ? 'kb_summary' : 'worker',
+            status: 'active',
+            expires_at: new Date(Date.now() + 3600_000).toISOString(),
+            worker_token_once: isKb ? 'opsworker_kb_tok_123' : 'opsworker_w1_tok_123',
+            division_version: 2,
+            run: isKb ? null : { run_id: 'run-w1', division_version: 2 },
           }), { status: 200 })
+        }
+        if (u.includes('/download')) {
+          return new Response(new Uint8Array([0x89, 0x50, 0x4e, 0x47]), {
+            status: 200,
+            headers: { 'content-type': 'image/png', 'content-disposition': 'attachment; filename="ng_01.png"' },
+          })
         }
         if (u.includes('/v3/f2/access')) {
           return new Response(JSON.stringify({ ok: true, revision: 5, catalog_version: 'v1', machine_uuid: 'm-1' }), { status: 200 })
@@ -283,7 +301,7 @@ describe('Task 5: 16 native ops/F2 Worker tools, external MCP/Skill pass-through
         if (u.includes('/v3/f2/call')) {
           return new Response(JSON.stringify({ ok: true, job_id: 'job-99', status: 'queued' }), { status: 200 })
         }
-        return new Response(JSON.stringify({ ok: true, work_order_id: 'WO-20261214-010', messages: [] }), { status: 200 })
+        return new Response(JSON.stringify({ ok: true, work_order_id: 'WO-20261214-010', work_order: { messages: [] } }), { status: 200 })
       },
     })
 
@@ -295,6 +313,12 @@ describe('Task 5: 16 native ops/F2 Worker tools, external MCP/Skill pass-through
       sessionController: { inspect: async () => ({ events: fakeEvents }) },
     }
     const archiver = new ContextArchiver(fakeCtx as never, leases)
+
+    const workDir = join(dir, 'work', 'wo-10')
+    mkdirSync(workDir, { recursive: true })
+    const sampleImg = join(workDir, 'annotated.png')
+    writeFileSync(sampleImg, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a]))
+    const kbSubmittedCalls: Array<{ woId: string; ticketId: string; cleanupDir?: string }> = []
 
     const ticket = {
       id: 't-10',
@@ -308,13 +332,46 @@ describe('Task 5: 16 native ops/F2 Worker tools, external MCP/Skill pass-through
       createdAt: '',
       updatedAt: '',
       origin: { triggerId: 'tr-1', triggerIds: ['tr-1'] },
-      execution: { name: 'wo-10', directory: join(dir, 'work', 'wo-10'), assignment: '' },
+      execution: { name: 'wo-10', directory: workDir, assignment: '' },
     } as unknown as Ticket
 
-    const tools = opsWorkerTools({ leases, archiver, stateDir: dir, cleanupWorkspaceOnClose: () => true }, ticket)
+    const tools = opsWorkerTools({
+      leases,
+      archiver,
+      stateDir: dir,
+      cleanupWorkspaceOnClose: () => true,
+      onKnowledgeSummarySubmitted: (woId, ticketId, cleanupDir) => {
+        kbSubmittedCalls.push({ woId, ticketId, cleanupDir })
+      },
+    }, ticket)
     expect(tools).toHaveLength(16)
     const byName = new Map(tools.map(t => [t.name, t]))
     const execCtx = new AbortController().signal
+
+    // ops_download_file passes rel_path query parameter and identifies images
+    const dl = await byName.get('ops_download_file')!.execute({ batch_id: 'fb-1', rel_path: 'cam1/ng_01.png' }, execCtx) as Record<string, unknown>
+    expect(dl.ok).toBe(true)
+    expect(dl.is_image).toBe(true)
+    expect(submitted.some(s => s.url.includes('/files/fb-1/download?rel_path=cam1%2Fng_01.png'))).toBe(true)
+
+    // ops_upload_artifact & ops_report_progress & ops_update_summary & ops_archive_context
+    await byName.get('ops_upload_artifact')!.execute({ file_path: sampleImg, artifact_role: 'compare_image', compare_label: '偏移对比' }, execCtx)
+    await byName.get('ops_report_progress')!.execute({ action_text: '校验相机基准', step: 1, total: 3 }, execCtx)
+    await byName.get('ops_update_summary')!.execute({ verified_facts: '基准线偏移 1.2mm', next_step: '现场校准后复测' }, execCtx)
+    await byName.get('ops_archive_context')!.execute({ checkpoint_reason: 'hold', context_summary: '阶段检查点' }, execCtx)
+    expect(submitted.some(s => s.url.includes('/artifact') && s.body.artifact_role === 'compare_image')).toBe(true)
+    expect(submitted.some(s => s.url.includes('/worker-context') && s.body.checkpoint_reason === 'hold')).toBe(true)
+
+    // F2 request_id schema rejects invalid colon character before hitting broker
+    expect(() => byName.get('f2_machine_call_tool')!.schema.parse({
+      revision: 5,
+      catalog_version: 'v1',
+      app_id: 'pyccd',
+      instance_id: 'cam1',
+      tool: 'query_alarms',
+      args: {},
+      request_id: 'bad:id',
+    })).toThrow()
 
     // F2 access succeeds and tags untrusted diagnostic output
     const acc = await byName.get('f2_machine_get_access')!.execute({ division_version: 2 }, execCtx) as Record<string, unknown>
@@ -339,6 +396,7 @@ describe('Task 5: 16 native ops/F2 Worker tools, external MCP/Skill pass-through
       .rejects.toThrow(/control_halted/)
 
     // Switch to kb_summary mode: F2 & ops_post_message must be blocked, while submit_knowledge_summary uploads real snapshotEvents
+    // and defers workspace cleanup via callback (never deleting cwd mid-turn)
     await leases.ensureKbSummaryLease('WO-20261214-010', 't-10')
     await expect(byName.get('ops_post_message')!.execute({ text: 'should block' }, execCtx))
       .rejects.toThrow(/kb_summary_readonly_mode/)
@@ -354,5 +412,6 @@ describe('Task 5: 16 native ops/F2 Worker tools, external MCP/Skill pass-through
     expect(kbPost).toBeDefined()
     expect((kbPost!.body.worker_context_json as Record<string, unknown>).entry_count).toBe(1)
     expect(String(kbPost!.body.worker_context_markdown)).toContain('分析卷绕机偏移')
+    expect(kbSubmittedCalls).toEqual([{ woId: 'WO-20261214-010', ticketId: 't-10', cleanupDir: workDir }])
   })
 })

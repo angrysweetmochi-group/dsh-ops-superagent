@@ -170,7 +170,7 @@ export class ContextArchiver {
 
   async archive(
     woId: string,
-    checkpointReason: 'hold' | 'pause' | 'stop' | 'close' | 'manual',
+    checkpointReason: 'hold' | 'archive' | 'handoff' | 'manual',
     opts: { sessionId: string; contextSummary?: string; signal?: AbortSignal },
   ): Promise<Record<string, unknown>> {
     const lease = this.leases.get(woId)

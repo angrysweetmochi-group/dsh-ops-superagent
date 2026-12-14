@@ -74,15 +74,54 @@ function Test-ProcessAlive {
     }
 }
 
-function Get-ServicePids {
-    $found = New-Object System.Collections.Generic.List[int]
-    if (Test-Path -LiteralPath $PidFile) {
-        $raw = (Get-Content -LiteralPath $PidFile -ErrorAction SilentlyContinue | Select-Object -First 1)
-        $parsed = 0
-        if ($raw -and [int]::TryParse($raw.Trim(), [ref]$parsed) -and (Test-ProcessAlive -ProcessId $parsed)) {
-            $found.Add($parsed) | Out-Null
+function Resolve-DshLaunchSpec {
+    $all = @(Get-Command dsh -All -ErrorAction SilentlyContinue)
+    if ($all.Count -eq 0) { return $null }
+    # Prefer native .exe, then .cmd, then .ps1, then anything else
+    $chosen = ($all | Where-Object { $_.Source -match '\.exe$' } | Select-Object -First 1)
+    if ($null -eq $chosen) { $chosen = ($all | Where-Object { $_.Source -match '\.cmd$' } | Select-Object -First 1) }
+    if ($null -eq $chosen) { $chosen = ($all | Where-Object { $_.Source -match '\.ps1$' } | Select-Object -First 1) }
+    if ($null -eq $chosen) { $chosen = $all[0] }
+    $src = $chosen.Source
+    $ext = [System.IO.Path]::GetExtension($src).ToLowerInvariant()
+    if ($ext -eq '.cmd' -or $ext -eq '.bat' -or $ext -eq '.ps1') {
+        $shimDir = Split-Path -Parent $src
+        $rawText = (Get-Content -LiteralPath $src -Raw -ErrorAction SilentlyContinue)
+        if ($rawText) {
+            # Match npm/pnpm shim JS target: "%dp0%\node_modules\..." or "$basedir/node_modules/..." or "%~dp0\...\*.js"
+            $m = [regex]::Match($rawText, '(?:%~?dp0[\\/]|%dp0%[\\/]?|\$basedir[\\/])([^"''\r\n]+?\.(?:cjs|mjs|js))', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+            if ($m.Success) {
+                $rel = $m.Groups[1].Value.Replace('/', '\')
+                $candidateJs = Join-Path $shimDir $rel
+                $nodeCmd = Get-Command node -ErrorAction SilentlyContinue
+                if ((Test-Path -LiteralPath $candidateJs) -and $null -ne $nodeCmd) {
+                    return [PSCustomObject]@{
+                        FilePath   = $nodeCmd.Source
+                        PrefixArgs = @($candidateJs)
+                    }
+                }
+            }
+        }
+        if ($ext -eq '.ps1') {
+            $pwsh = (Get-Command powershell.exe -ErrorAction SilentlyContinue)
+            return [PSCustomObject]@{
+                FilePath   = $(if ($pwsh) { $pwsh.Source } else { 'powershell.exe' })
+                PrefixArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $src)
+            }
+        }
+        return [PSCustomObject]@{
+            FilePath   = $env:ComSpec
+            PrefixArgs = @('/d', '/c', $src)
         }
     }
+    return [PSCustomObject]@{
+        FilePath   = $src
+        PrefixArgs = @()
+    }
+}
+
+function Get-ServicePids {
+    $cimMatches = New-Object System.Collections.Generic.List[int]
     try {
         $escapedProfile = [regex]::Escape($Profile)
         $cimProcs = Get-CimInstance Win32_Process -Filter "Name='node.exe' OR Name='dsh.exe'" -ErrorAction SilentlyContinue
@@ -91,13 +130,24 @@ function Get-ServicePids {
             if (-not $cmd) { continue }
             if ($cmd -match "(?:--profile\s+$escapedProfile(?:\s|$)|--profile=$escapedProfile(?:\s|$))" -and $cmd -notmatch '\bplugin\b') {
                 $pidInt = [int]$p.ProcessId
-                if (-not $found.Contains($pidInt)) {
-                    $found.Add($pidInt) | Out-Null
+                if (-not $cimMatches.Contains($pidInt)) {
+                    $cimMatches.Add($pidInt) | Out-Null
                 }
             }
         }
     } catch {
         # Fallback cleanly to tracked PID file if WMI/CIM is restricted.
+    }
+    if ($cimMatches.Count -gt 0) {
+        return @($cimMatches)
+    }
+    $found = New-Object System.Collections.Generic.List[int]
+    if (Test-Path -LiteralPath $PidFile) {
+        $raw = (Get-Content -LiteralPath $PidFile -ErrorAction SilentlyContinue | Select-Object -First 1)
+        $parsed = 0
+        if ($raw -and [int]::TryParse($raw.Trim(), [ref]$parsed) -and (Test-ProcessAlive -ProcessId $parsed)) {
+            $found.Add($parsed) | Out-Null
+        }
     }
     return @($found)
 }
@@ -106,7 +156,25 @@ function Get-OrchestratorState {
     param([string]$BaseUrl)
     $endpoint = $BaseUrl.TrimEnd('/') + '/orchestrator/api/state'
     try {
-        $resp = Invoke-RestMethod -Uri $endpoint -Method Get -Headers @{ 'x-orchestrator-request' = '1' } -TimeoutSec 3 -ErrorAction Stop
+        $req = [System.Net.HttpWebRequest]::Create($endpoint)
+        $req.Method = 'GET'
+        $req.Proxy = $null
+        $req.Timeout = 3000
+        $req.ReadWriteTimeout = 3000
+        $req.Headers.Add('x-orchestrator-request', '1')
+        $webResp = $req.GetResponse()
+        try {
+            $reader = New-Object System.IO.StreamReader($webResp.GetResponseStream(), [System.Text.Encoding]::UTF8)
+            try {
+                $body = $reader.ReadToEnd()
+            } finally {
+                $reader.Dispose()
+            }
+        } finally {
+            $webResp.Close()
+        }
+        if (-not $body) { return $null }
+        $resp = $body | ConvertFrom-Json
         if ($null -eq $resp) { return $null }
         $healthMap = @{}
         $errorMap = @{}
@@ -196,9 +264,9 @@ function Invoke-Status {
 function Invoke-PruneLogs {
     if (-not (Test-Path -LiteralPath $ArtifactsDir)) { return }
     $prefix = "dsh-ops-superagent-$Profile-"
-    $files = Get-ChildItem -LiteralPath $ArtifactsDir -File -ErrorAction SilentlyContinue |
+    $files = @(Get-ChildItem -LiteralPath $ArtifactsDir -File -ErrorAction SilentlyContinue |
         Where-Object { $_.Name.StartsWith($prefix) -and $_.Name.EndsWith('.log') } |
-        Sort-Object LastWriteTime
+        Sort-Object LastWriteTime)
     if ($files.Count -gt $KeepLogs) {
         $toDelete = $files | Select-Object -First ($files.Count - $KeepLogs)
         foreach ($f in $toDelete) {
@@ -295,6 +363,59 @@ function Invoke-Stop {
     return 0
 }
 
+function Start-DetachedService {
+    param(
+        [string]$FilePath,
+        [string[]]$Arguments,
+        [string]$WorkingDirectory,
+        [string]$StdoutLog,
+        [string]$StderrLog
+    )
+    $nodeCmd = Get-Command node -ErrorAction SilentlyContinue
+    if ($null -ne $nodeCmd) {
+        $specJson = ([ordered]@{
+            file      = $FilePath
+            args      = @($Arguments)
+            cwd       = $WorkingDirectory
+            stdoutLog = $StdoutLog
+            stderrLog = $StderrLog
+        } | ConvertTo-Json -Compress -Depth 4)
+        # Avoid double quotes in -e payload because Windows PowerShell 5.1 strips unescaped '"' when invoking native binaries.
+        $helperJs = 'const fs=require(''node:fs''),cp=require(''node:child_process'');const s=JSON.parse(process.env.DSH_OPS_SPAWN_SPEC||''{}'');const env=Object.assign({},process.env);delete env.DSH_OPS_SPAWN_SPEC;const o=fs.openSync(s.stdoutLog,''a''),e=fs.openSync(s.stderrLog,''a'');const args=Array.isArray(s.args)?s.args:(s.args?[String(s.args)]:[]);const c=cp.spawn(s.file,args,{cwd:s.cwd,env,detached:true,windowsHide:true,stdio:[''ignore'',o,e]});c.unref();fs.closeSync(o);fs.closeSync(e);if(!c.pid){process.exit(1);}process.stdout.write(String(c.pid));'
+        $prevSpec = $env:DSH_OPS_SPAWN_SPEC
+        try {
+            $env:DSH_OPS_SPAWN_SPEC = $specJson
+            $rawPid = (& $nodeCmd.Source -e $helperJs 2>&1 | Out-String).Trim()
+            if ($LASTEXITCODE -ne 0) {
+                throw "Failed to spawn detached dsh process: $rawPid"
+            }
+            $parsedPid = 0
+            if (-not [int]::TryParse($rawPid, [ref]$parsedPid) -or $parsedPid -le 0) {
+                throw "Unexpected PID returned by detached spawner: '$rawPid'"
+            }
+            return $parsedPid
+        } finally {
+            if ($null -eq $prevSpec) {
+                Remove-Item Env:DSH_OPS_SPAWN_SPEC -ErrorAction SilentlyContinue
+            } else {
+                $env:DSH_OPS_SPAWN_SPEC = $prevSpec
+            }
+        }
+    }
+    $launchArgs = @($Arguments | ForEach-Object {
+        $s = [string]$_
+        if ($s -match '\s') { '"' + $s.Replace('"', '\"') + '"' } else { $s }
+    })
+    $proc = Start-Process -FilePath $FilePath `
+        -ArgumentList $launchArgs `
+        -WorkingDirectory $WorkingDirectory `
+        -RedirectStandardOutput $StdoutLog `
+        -RedirectStandardError $StderrLog `
+        -WindowStyle Hidden `
+        -PassThru
+    return [int]$proc.Id
+}
+
 function Invoke-Start {
     Ensure-ControlDir
     if ($RespectStop -and (Test-ManuallyStopped)) {
@@ -306,8 +427,8 @@ function Invoke-Start {
         throw "Multiple dsh-ops-superagent processes found ($($pids -join ', ')); refusing to start another."
     }
     if ($pids.Count -eq 0) {
-        $dshCmd = Get-Command dsh -ErrorAction SilentlyContinue
-        if ($null -eq $dshCmd) {
+        $launch = Resolve-DshLaunchSpec
+        if ($null -eq $launch) {
             throw "Command 'dsh' must be installed and available on PATH."
         }
         if ($null -ne (Get-OrchestratorState -BaseUrl $Url)) {
@@ -320,15 +441,15 @@ function Invoke-Start {
         $stdoutLog = Join-Path $ArtifactsDir "dsh-ops-superagent-$Profile-$stamp-$PID.log"
         $stderrLog = Join-Path $ArtifactsDir "dsh-ops-superagent-$Profile-$stamp-$PID.err.log"
         Invoke-PruneLogs
-        $proc = Start-Process -FilePath $dshCmd.Source `
-            -ArgumentList @('--profile', $Profile, '--no-open') `
+        $rawArgs = @($launch.PrefixArgs) + @('--profile', $Profile, '--no-open')
+        $startedPid = Start-DetachedService `
+            -FilePath $launch.FilePath `
+            -Arguments $rawArgs `
             -WorkingDirectory $RepoRoot `
-            -RedirectStandardOutput $stdoutLog `
-            -RedirectStandardError $stderrLog `
-            -WindowStyle Hidden `
-            -PassThru
-        Set-Content -LiteralPath $PidFile -Value ([string]$proc.Id) -Encoding ASCII
-        Write-Host "Started PID $($proc.Id). Log: $stdoutLog"
+            -StdoutLog $stdoutLog `
+            -StderrLog $stderrLog
+        Set-Content -LiteralPath $PidFile -Value ([string]$startedPid) -Encoding ASCII
+        Write-Host "Started PID $startedPid. Log: $stdoutLog"
     } else {
         Set-Content -LiteralPath $PidFile -Value ([string]$pids[0]) -Encoding ASCII
         Write-Host "dsh-ops-superagent already running (PID $($pids[0])); no duplicate started."
@@ -338,20 +459,25 @@ function Invoke-Start {
     }
     $deadline = (Get-Date).AddSeconds($Timeout)
     while ((Get-Date) -lt $deadline) {
-        $livePids = @(Get-ServicePids)
         $current = Get-OrchestratorState -BaseUrl $Url
-        if ($livePids.Count -gt 0 -and (Test-RuntimeUp -CurrentState $current)) {
-            $code = Invoke-Status
-            if ($null -ne $current.setup) {
-                Write-Host "Waiting for setup in Web panel ($Url): $($current.setup.detail)"
+        if (Test-RuntimeUp -CurrentState $current) {
+            $livePids = @(Get-ServicePids)
+            if ($livePids.Count -gt 0) {
+                if ($livePids.Count -eq 1) {
+                    Set-Content -LiteralPath $PidFile -Value ([string]$livePids[0]) -Encoding ASCII
+                }
+                $code = Invoke-Status
+                if ($null -ne $current.setup) {
+                    Write-Host "Waiting for setup in Web panel ($Url): $($current.setup.detail)"
+                }
+                $parts = Get-PartErrors -CurrentState $current
+                foreach ($k in $parts.Keys) {
+                    Write-Host "Component '$k' reports error: $($parts[$k])"
+                }
+                return $code
             }
-            $parts = Get-PartErrors -CurrentState $current
-            foreach ($k in $parts.Keys) {
-                Write-Host "Component '$k' reports error: $($parts[$k])"
-            }
-            return $code
         }
-        Start-Sleep -Seconds 1
+        Start-Sleep -Milliseconds 300
     }
     $null = Invoke-Status
     throw "Startup health check timed out after ${Timeout}s; inspect logs under $ArtifactsDir."

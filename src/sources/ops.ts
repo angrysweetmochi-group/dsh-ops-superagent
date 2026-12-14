@@ -35,7 +35,6 @@ export const OpsSourceConfigSchema = z.object({
   pollSeconds: z.number().int().min(5).max(300).default(15),
   controlPollSeconds: z.number().int().min(2).max(60).default(5),
   cleanupWorkspaceOnClose: z.boolean().default(true),
-  tlsRejectUnauthorized: z.boolean().default(true),
 }).strict()
 
 export type OpsSourceConfig = z.infer<typeof OpsSourceConfigSchema>
@@ -50,6 +49,7 @@ export interface OpsControllerHost {
   readonly engine: Pick<EngineForSources, 'dispatchDirect' | 'deliverDirect' | 'wakeForSummary'> & Pick<EngineForPeople, 'stopTicket'>
   readonly leases: WorkerLeaseManager
   readonly archiver: ContextArchiver
+  readonly stateDir?: string
   masterClient(): OpsApiClient | undefined
   config(): OpsSourceConfig | undefined
   isTurnRunning(ticketId: string): boolean
@@ -65,9 +65,27 @@ export class OpsWorkOrderController {
   /** Tracks work orders currently in negotiated `active_hold` (`status === 'active'`), mapped to hold reason/token. */
   private readonly activeHolds = new Map<string, string>()
   private readonly ackedCommands = new Set<string>()
+  private readonly inFlightCommands = new Set<string>()
   private readonly inflightWo = new Set<string>()
+  private readonly woLocks = new Map<string, Promise<unknown>>()
 
   constructor(private readonly host: OpsControllerHost) {}
+
+  /** Serializes concurrent control/hold/archive transitions for the same `woId` so SSE, polling, and idle hooks never interleave. */
+  private async withWoLock<T>(woId: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.woLocks.get(woId) ?? Promise.resolve()
+    let release!: () => void
+    const gate = new Promise<void>(resolve => { release = resolve })
+    const chain = prev.then(() => gate, () => gate)
+    this.woLocks.set(woId, chain)
+    await prev.catch(() => {})
+    try {
+      return await fn()
+    } finally {
+      release()
+      if (this.woLocks.get(woId) === chain) this.woLocks.delete(woId)
+    }
+  }
 
   private buildTrigger(
     id: string,
@@ -110,6 +128,27 @@ export class OpsWorkOrderController {
   ): Promise<{ woId: string; ticketId: string; leaseId: string; workerSuffix: string; created: boolean }> {
     const existingTicketId = this.host.leases.ticketIdFor(woId)
     if (existingTicketId) {
+      const priorLease = this.host.leases.get(woId)
+      if (priorLease?.status === 'stopped') {
+        const renewed = await this.host.leases.renewForRestart(woId, existingTicketId, priorLease.workerSuffix || 'W1', '', opts.signal)
+        const wakeTrig = this.buildTrigger(
+          opts.triggerKey || key('ops', 'reinvite', woId, renewed.runId || String(Date.now())),
+          woId,
+          opts.actorId || 'ops-platform',
+          opts.human ?? true,
+          initialText || `工单 ${woId}（${title}）已重新受邀拉起，请调用 ops_get_work_order 查看最新上下文继续处理。`,
+          new Date().toISOString(),
+          { reinvited: true, runId: renewed.runId },
+        )
+        this.host.engine.wakeForSummary(existingTicketId, wakeTrig, 'engineer_reinvite')
+        return {
+          woId,
+          ticketId: existingTicketId,
+          leaseId: renewed.leaseId,
+          workerSuffix: renewed.workerSuffix,
+          created: false,
+        }
+      }
       const existingLease = await this.host.leases.ensureWorkLease(woId, existingTicketId, { taskScope: title }, opts.signal)
       return {
         woId,
@@ -147,7 +186,12 @@ export class OpsWorkOrderController {
       // rather than double-triggered as follow-ups in the same sync tick.
       try {
         const initDetail = await this.host.leases.clientFor(woId).getWorkOrder(woId, 0, opts.signal)
-        const initMsgs = Array.isArray(initDetail.messages) ? (initDetail.messages as Array<Record<string, unknown>>) : []
+        const initWo = (initDetail.work_order && typeof initDetail.work_order === 'object' ? initDetail.work_order : initDetail) as Record<string, unknown>
+        const initMsgs = Array.isArray(initWo.messages)
+          ? (initWo.messages as Array<Record<string, unknown>>)
+          : Array.isArray(initDetail.messages)
+            ? (initDetail.messages as Array<Record<string, unknown>>)
+            : []
         const initMaxSeq = initMsgs.reduce((acc, m) => Math.max(acc, Number(m.seq ?? 0) || 0), 0)
         if (initMaxSeq > 0) this.host.store.set(KV.ops.lastSeqByWo(woId), initMaxSeq)
       } catch { /* Initial cursor defaults to 0 if detail fetch fails transiently. */ }
@@ -191,11 +235,12 @@ export class OpsWorkOrderController {
     if (cfg.autoClaimPool) {
       const pool = await client.listPool({ stage: 'all' }, signal)
       const wantDemo = cfg.envScope === 'demo'
-      for (const item of pool.items ?? []) {
+      const poolRows = Array.isArray(pool.work_orders) ? pool.work_orders : (pool.items ?? [])
+      for (const item of poolRows) {
         const woId = String(item.work_order_id ?? '').trim()
         if (!woId) continue
-        const isDemo = Boolean(item.is_demo)
-        if (isDemo !== wantDemo) continue
+        const itemScope = String(item.env_scope ?? '').trim().toLowerCase()
+        if (itemScope ? itemScope !== cfg.envScope : Boolean(item.is_demo) !== wantDemo) continue
         const status = String(item.status ?? '').trim().toLowerCase()
         const stage = String(item.stage ?? '').trim().toLowerCase()
         if (status === 'closed' || status === 'merged' || status === 'cancelled' || stage === 'closed' || stage === 'merged') continue
@@ -215,7 +260,63 @@ export class OpsWorkOrderController {
       if (lease.workerRole === 'kb_summary') continue
       messages += await this.syncWorkOrderMessagesAndHold(lease.woId, lease.ticketId, lease.workerActorId, signal)
     }
+
+    // Reconcile stopped local leases against remote work-order runs so engineer "Restart" works even on unpatched ops-api
+    for (const stoppedLease of this.host.leases.listStopped()) {
+      if (stoppedLease.workerRole === 'kb_summary') continue
+      await this.reconcileStoppedLeaseRestart(stoppedLease.woId, stoppedLease.runId, stoppedLease.workerActorId, stoppedLease.workerSuffix, signal)
+    }
     return { dispatched, messages }
+  }
+
+  private async reconcileStoppedLeaseRestart(
+    woId: string,
+    stoppedRunId: string,
+    workerActorId: string,
+    workerSuffix: string,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const client = this.host.masterClient()
+    if (!client) return
+    let detail: Record<string, unknown>
+    try {
+      detail = await client.getWorkOrder(woId, 0, signal)
+    } catch {
+      return
+    }
+    const wo = (detail.work_order && typeof detail.work_order === 'object' ? detail.work_order : detail) as Record<string, unknown>
+    const status = String(wo.status ?? '').trim().toLowerCase()
+    if (status === 'closed' || status === 'merged' || status === 'cancelled') return
+    const candidates: Array<Record<string, unknown>> = []
+    if (wo.latest_run && typeof wo.latest_run === 'object') candidates.push(wo.latest_run as Record<string, unknown>)
+    if (wo.active_run && typeof wo.active_run === 'object') candidates.push(wo.active_run as Record<string, unknown>)
+    for (const keyName of ['agent_runs', 'runs']) {
+      const list = wo[keyName]
+      if (Array.isArray(list)) {
+        for (const r of list) if (r && typeof r === 'object') candidates.push(r as Record<string, unknown>)
+      }
+    }
+    const restartedRun = candidates.find(r => {
+      const runId = String(r.run_id ?? '').trim()
+      const runStatus = String(r.status ?? '').trim().toLowerCase()
+      const actor = String(r.agent_actor_id ?? r.actor_id ?? '').trim()
+      const matchesActor = !actor || actor === workerActorId || actor.startsWith(`worker:${woId}:`) || actor.startsWith(`sim:worker:${woId}:`)
+      return Boolean(runId && runId !== stoppedRunId && runStatus === 'running' && matchesActor)
+    })
+    if (!restartedRun) return
+    const newRunId = String(restartedRun.run_id ?? '').trim()
+    await this.handleControlEvent({
+      seqId: 0,
+      event: 'agent.restart',
+      hubInstanceId: '',
+      envScope: this.host.config()?.envScope ?? 'prod',
+      runId: newRunId,
+      workOrderId: woId,
+      commandId: '',
+      action: 'restart',
+      divisionVersion: typeof restartedRun.division_version === 'number' ? restartedRun.division_version : undefined,
+      data: { ...restartedRun, worker_suffix: workerSuffix, run_id: newRunId },
+    }, signal)
   }
 
   private async syncWorkOrderMessagesAndHold(
@@ -249,7 +350,11 @@ export class OpsWorkOrderController {
       this.activeHolds.delete(woId)
     }
 
-    const rawMessages = Array.isArray(detail.messages) ? (detail.messages as Array<Record<string, unknown>>) : []
+    const rawMessages = Array.isArray(wo.messages)
+      ? (wo.messages as Array<Record<string, unknown>>)
+      : Array.isArray(detail.messages)
+        ? (detail.messages as Array<Record<string, unknown>>)
+        : []
     let maxSeq = this.host.store.get(KV.ops.lastSeqByWo(woId)) ?? 0
     let deliveredCount = 0
     for (const msg of rawMessages) {
@@ -293,12 +398,31 @@ export class OpsWorkOrderController {
   async handleWorkerIdle(ticketId: string, signal?: AbortSignal): Promise<void> {
     const woId = this.host.leases.woIdFor(ticketId)
     if (!woId) return
-    const holdSig = this.activeHolds.get(woId)
-    if (!holdSig) return
-    await this.checkpointNegotiatedHoldIfIdle(woId, ticketId, holdSig, signal)
+    await this.withWoLock(woId, async () => {
+      const pendingDir = this.host.store.get(KV.ops.pendingWorkspaceCleanupByWo(woId))
+      if (pendingDir && this.host.stateDir && !this.host.isTurnRunning(ticketId)) {
+        await this.host.archiver.cleanupWorkspace(pendingDir, this.host.stateDir).catch(() => false)
+        this.host.store.delete(KV.ops.pendingWorkspaceCleanupByWo(woId))
+      }
+      const holdSig = this.activeHolds.get(woId)
+      if (!holdSig) return
+      await this.checkpointNegotiatedHoldInner(woId, ticketId, holdSig, signal)
+    })
   }
 
   private async checkpointNegotiatedHoldIfIdle(
+    woId: string,
+    ticketId: string,
+    holdSig: string,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    await this.withWoLock(woId, async () => {
+      if (this.host.isTurnRunning(ticketId)) return
+      await this.checkpointNegotiatedHoldInner(woId, ticketId, holdSig, signal)
+    })
+  }
+
+  private async checkpointNegotiatedHoldInner(
     woId: string,
     ticketId: string,
     holdSig: string,
@@ -336,7 +460,7 @@ export class OpsWorkOrderController {
       for (const cmd of state.pending_commands ?? []) {
         const cmdId = String(cmd.command_id ?? '').trim()
         const cmdType = String(cmd.command_type ?? cmd.action ?? '').trim().toLowerCase()
-        if (!cmdId || this.ackedCommands.has(cmdId)) continue
+        if (!cmdId || this.ackedCommands.has(cmdId) || this.inFlightCommands.has(cmdId)) continue
         const evName = cmdType === 'stop' ? 'agent.stop' : cmdType === 'pause' ? 'agent.pause' : `agent.${cmdType}`
         await this.handleControlEvent({
           seqId: 0,
@@ -352,12 +476,14 @@ export class OpsWorkOrderController {
         }, signal)
       }
 
-      // Detect remote division_version bump even if an SSE frame was missed
+      // Detect remote division_version bump (both when resuming from paused AND while running)
       const matchingRun = (state.runs ?? []).find(r => String(r.run_id ?? '') === lease.runId)
       if (matchingRun) {
         const remoteDiv = Number(matchingRun.division_version ?? lease.divisionVersion)
         const remoteStatus = String(matchingRun.status ?? '').toLowerCase()
-        if (remoteStatus === 'running' && lease.status === 'paused' && remoteDiv >= lease.divisionVersion) {
+        const resumedFromPause = remoteStatus === 'running' && lease.status === 'paused' && remoteDiv >= lease.divisionVersion
+        const liveDivisionBump = remoteStatus === 'running' && remoteDiv > lease.divisionVersion
+        if (resumedFromPause || liveDivisionBump) {
           await this.handleControlEvent({
             seqId: 0,
             event: 'agent.division_confirmed',
@@ -392,83 +518,97 @@ export class OpsWorkOrderController {
     }
 
     if (ev.event === 'agent.pause' || ev.event === 'agent.stop') {
-      const lease = this.host.leases.get(woId)
-      const ticketId = lease?.ticketId ?? this.host.leases.ticketIdFor(woId)
-      if (!lease || !ticketId) return
-      const isStop = ev.event === 'agent.stop'
-      await this.host.haltWorkerTurn(ticketId, ev.event)
-      this.host.leases.updateControlState(woId, { status: isStop ? 'stopped' : 'paused' })
+      if (ev.commandId && (this.ackedCommands.has(ev.commandId) || this.inFlightCommands.has(ev.commandId))) return
+      if (ev.commandId) this.inFlightCommands.add(ev.commandId)
       try {
-        await this.host.archiver.archive(woId, isStop ? 'stop' : 'pause', {
-          sessionId: workerSessionId(ticketId),
-          contextSummary: isStop ? '收到工程师停止指令，已保存终止前真实上下文并释放槽位' : '收到工程师暂停指令，已保存暂停检查点并等待新分工',
-          signal,
+        await this.withWoLock(woId, async () => {
+          const lease = this.host.leases.get(woId)
+          const ticketId = lease?.ticketId ?? this.host.leases.ticketIdFor(woId)
+          if (!lease || !ticketId) return
+          const isStop = ev.event === 'agent.stop'
+          await this.host.haltWorkerTurn(ticketId, ev.event)
+          this.host.leases.updateControlState(woId, { status: isStop ? 'stopped' : 'paused' })
+          try {
+            // V3WorkerContextArchiveRequest.checkpoint_reason accepts Literal["hold", "archive", "handoff", "manual"]
+            await this.host.archiver.archive(woId, isStop ? 'archive' : 'hold', {
+              sessionId: workerSessionId(ticketId),
+              contextSummary: isStop ? '收到工程师停止指令，已保存终止前真实上下文并释放槽位' : '收到工程师暂停指令，已保存暂停检查点并等待新分工',
+              signal,
+            })
+          } catch { /* Best-effort archive even if lease is being revoked. */ }
+          if (lease.runId) {
+            try {
+              await this.host.leases.clientFor(woId).ackControl(
+                lease.runId,
+                {
+                  status: isStop ? 'stopped' : 'paused',
+                  command_id: ev.commandId || undefined,
+                  done_summary: isStop ? '已立即中止当前分析并保存上下文检查点。' : '已立即暂停当前分析并释放执行槽位，等待新分工指令。',
+                  ask_division: !isStop,
+                },
+                signal,
+              )
+            } catch { /* Already acked or revoked. */ }
+          }
+          if (ev.commandId) this.ackedCommands.add(ev.commandId)
+          if (isStop) {
+            const ticket = this.host.store.tickets.get(ticketId)
+            if (ticket && liveTicket(ticket)) this.host.engine.stopTicket(ticketId, 'engineer_stop')
+          }
         })
-      } catch { /* Best-effort archive even if lease is being revoked. */ }
-      if (lease.runId) {
-        try {
-          await this.host.leases.clientFor(woId).ackControl(
-            lease.runId,
-            {
-              status: isStop ? 'stopped' : 'paused',
-              command_id: ev.commandId || undefined,
-              done_summary: isStop ? '已立即中止当前分析并保存上下文检查点。' : '已立即暂停当前分析并释放执行槽位，等待新分工指令。',
-              ask_division: !isStop,
-            },
-            signal,
-          )
-        } catch { /* Already acked or revoked. */ }
-      }
-      if (ev.commandId) this.ackedCommands.add(ev.commandId)
-      if (isStop) {
-        const ticket = this.host.store.tickets.get(ticketId)
-        if (ticket && liveTicket(ticket)) this.host.engine.stopTicket(ticketId, 'engineer_stop')
+      } finally {
+        if (ev.commandId) this.inFlightCommands.delete(ev.commandId)
       }
       return
     }
 
     if (ev.event === 'agent.division_confirmed') {
-      const lease = this.host.leases.get(woId)
-      const ticketId = lease?.ticketId ?? this.host.leases.ticketIdFor(woId)
-      if (!lease || !ticketId) return
-      const nextDiv = ev.divisionVersion ?? Number(ev.data.division_version ?? lease.divisionVersion + 1)
-      this.host.leases.updateControlState(woId, { status: 'active', divisionVersion: nextDiv })
-      const divisionText = String(ev.data.division_text ?? ev.data.note ?? '工程师已确认最新分工，请继续处理。').trim()
-      const trig = this.buildTrigger(
-        key('ops', 'division', woId, String(nextDiv), String(ev.seqId || Date.now())),
-        woId,
-        String(ev.data.engineer_id ?? 'engineer'),
-        true,
-        `[分工已更新 division_version=${nextDiv}] ${divisionText}`,
-        new Date().toISOString(),
-        { divisionVersion: nextDiv },
-      )
-      this.host.engine.deliverDirect(ticketId, trig, `division_version=${nextDiv}`)
+      await this.withWoLock(woId, async () => {
+        const lease = this.host.leases.get(woId)
+        const ticketId = lease?.ticketId ?? this.host.leases.ticketIdFor(woId)
+        if (!lease || !ticketId) return
+        const nextDiv = ev.divisionVersion ?? Number(ev.data.division_version ?? lease.divisionVersion + 1)
+        if (lease.status === 'active' && nextDiv <= lease.divisionVersion) return
+        this.host.leases.updateControlState(woId, { status: 'active', divisionVersion: nextDiv })
+        const divisionText = String(ev.data.division_text ?? ev.data.note ?? '工程师已确认最新分工，请继续处理。').trim()
+        const trig = this.buildTrigger(
+          key('ops', 'division', woId, String(nextDiv), String(ev.seqId || Date.now())),
+          woId,
+          String(ev.data.engineer_id ?? 'engineer'),
+          true,
+          `[分工已更新 division_version=${nextDiv}] ${divisionText}`,
+          new Date().toISOString(),
+          { divisionVersion: nextDiv },
+        )
+        this.host.engine.deliverDirect(ticketId, trig, `division_version=${nextDiv}`)
+      })
       return
     }
 
     if (ev.event === 'agent.worker_restart_requested' || ev.event === 'agent.restart') {
-      const ticketId = this.host.leases.ticketIdFor(woId)
-      const suffix = String(ev.data.worker_suffix ?? this.host.leases.get(woId)?.workerSuffix ?? 'W1').trim()
-      const targetRunId = ev.runId || String(ev.data.run_id ?? '').trim()
-      if (ticketId) {
-        const renewed = await this.host.leases.renewForRestart(woId, ticketId, suffix, targetRunId, signal)
-        if (ev.divisionVersion && ev.divisionVersion > renewed.divisionVersion) {
-          this.host.leases.updateControlState(woId, { divisionVersion: ev.divisionVersion })
+      await this.withWoLock(woId, async () => {
+        const ticketId = this.host.leases.ticketIdFor(woId)
+        const suffix = String(ev.data.worker_suffix ?? this.host.leases.get(woId)?.workerSuffix ?? 'W1').trim()
+        const targetRunId = ev.runId || String(ev.data.run_id ?? '').trim()
+        if (ticketId) {
+          const renewed = await this.host.leases.renewForRestart(woId, ticketId, suffix, targetRunId, signal)
+          if (ev.divisionVersion && ev.divisionVersion > renewed.divisionVersion) {
+            this.host.leases.updateControlState(woId, { divisionVersion: ev.divisionVersion })
+          }
+          const trig = this.buildTrigger(
+            key('ops', 'restart', woId, targetRunId || String(Date.now())),
+            woId,
+            String(ev.data.restarted_by ?? 'engineer'),
+            true,
+            `工程师已重新拉起本工单 Worker（#${renewed.workerSuffix}，新租约已续签）。请调用 ops_get_work_order 查看最新说明后继续处理。`,
+            new Date().toISOString(),
+            { restarted: true, runId: renewed.runId },
+          )
+          this.host.engine.wakeForSummary(ticketId, trig, 'engineer_restart')
+        } else {
+          await this.ensureDispatchedWorkOrder(woId, String(ev.data.issue_title ?? woId), `工单 ${woId} 已重新拉起，请接手处理。`, { signal })
         }
-        const trig = this.buildTrigger(
-          key('ops', 'restart', woId, targetRunId || String(Date.now())),
-          woId,
-          String(ev.data.restarted_by ?? 'engineer'),
-          true,
-          `工程师已重新拉起本工单 Worker（#${renewed.workerSuffix}，新租约已续签）。请调用 ops_get_work_order 查看最新说明后继续处理。`,
-          new Date().toISOString(),
-          { restarted: true, runId: renewed.runId },
-        )
-        this.host.engine.wakeForSummary(ticketId, trig, 'engineer_restart')
-      } else {
-        await this.ensureDispatchedWorkOrder(woId, String(ev.data.issue_title ?? woId), `工单 ${woId} 已重新拉起，请接手处理。`, { signal })
-      }
+      })
       return
     }
 
@@ -533,7 +673,11 @@ export class OpsWorkOrderController {
     if (!woId) return
     if (this.host.store.get(KV.ops.kbCompletedByJob(jobId))) return
     const cfg = this.host.config()
-    if (Boolean(data.is_demo) && cfg?.envScope === 'prod') return
+    const dataScope = String(data.env_scope ?? '').trim().toLowerCase()
+    if (cfg) {
+      if (dataScope ? dataScope !== cfg.envScope : (Boolean(data.is_demo) && cfg.envScope === 'prod')) return
+    }
+    this.host.store.set(KV.ops.activeArchiveJobByWo(woId), jobId)
 
     const title = String(data.issue_title ?? woId).trim()
     const closureNote = String(data.closure_summary ?? data.resolution ?? '').trim()
@@ -591,10 +735,12 @@ export class OpsWorkOrderController {
       return 0
     }
     const jobs = Array.isArray(overview.jobs) ? (overview.jobs as Array<Record<string, unknown>>) : []
-    const wantDemo = cfg.envScope === 'demo'
     let triggered = 0
     for (const job of jobs) {
-      if (Boolean(job.is_demo) !== wantDemo) continue
+      // row_to_archive_job() exposes env_scope ("prod" | "demo" | "unknown"), never is_demo.
+      // Fail-closed: only accept jobs whose env_scope explicitly matches cfg.envScope.
+      const jobScope = String(job.env_scope ?? '').trim().toLowerCase()
+      if (jobScope !== cfg.envScope) continue
       const kbStatus = String(job.kb_summary_status ?? '').trim().toLowerCase()
       if (kbStatus !== 'dispatched' && kbStatus !== 'pending' && kbStatus !== 'required') continue
       const jobId = String(job.job_id ?? '').trim()
@@ -609,20 +755,28 @@ export class OpsWorkOrderController {
     return triggered
   }
 
-  markArchiveJobCompleted(woId: string): void {
+  async markArchiveJobCompleted(woId: string, cleanupDir?: string): Promise<void> {
+    const jobId = this.host.store.get(KV.ops.activeArchiveJobByWo(woId)) ?? woId
+    this.host.store.set(KV.ops.kbCompletedByJob(jobId), new Date().toISOString())
+    this.host.store.delete(KV.ops.activeArchiveJobByWo(woId))
     const ticketId = this.host.leases.ticketIdFor(woId)
     if (!ticketId) return
     const ticket = this.host.store.tickets.get(ticketId)
-    const lastTrigger = ticket?.inputs.filter(i => i.kind === 'trigger').at(-1)
-    if (lastTrigger?.kind === 'trigger') {
-      const trig = this.host.store.get(KV.ops.ticketByWo(woId))
-      void trig
-    }
     if (ticket && liveTicket(ticket)) {
       this.host.engine.stopTicket(ticketId, 'kb_summary_completed')
     }
+    if (cleanupDir && this.host.stateDir) {
+      if (this.host.isTurnRunning(ticketId)) {
+        this.host.store.set(KV.ops.pendingWorkspaceCleanupByWo(woId), cleanupDir)
+      } else {
+        await this.host.archiver.cleanupWorkspace(cleanupDir, this.host.stateDir).catch(() => false)
+        this.host.store.delete(KV.ops.pendingWorkspaceCleanupByWo(woId))
+      }
+    }
   }
 }
+
+let activeLeaseProvider: (() => WorkerLeaseManager | undefined) | undefined
 
 export const opsKind: SourceKind<OpsSourceConfig> = {
   kind: 'ops',
@@ -658,7 +812,15 @@ export const opsKind: SourceKind<OpsSourceConfig> = {
   scope: () => ({ listened: true, observed: true, row: 'ops' }),
   channel: {
     allowed: () => true,
-    send: async (_host, _message: OutboundMessage) => 'sent',
+    send: async (_host, message: OutboundMessage) => {
+      const woId = String(message.channel.address.workOrderId ?? '').trim()
+      const leases = activeLeaseProvider?.()
+      if (!woId || !leases) return 'gone'
+      const lease = leases.get(woId)
+      if (!lease || lease.workerRole === 'kb_summary' || lease.status === 'completed' || lease.status === 'revoked') return 'gone'
+      await leases.clientFor(woId).postMessage(woId, message.text, message.id)
+      return 'sent'
+    },
     link: address => ({
       url: address.url ?? '',
       label: { zh: `工单 ${address.workOrderId ?? ''}`, en: `Work Order ${address.workOrderId ?? ''}` },
@@ -682,6 +844,8 @@ export const name = 'dsh-ops-superagent-ops'
 export const inject = ['orchestrator']
 
 export function apply(ctx: Context): void {
+  activeLeaseProvider = () => ctx.orchestrator.leases
+  ctx.effect(() => () => { activeLeaseProvider = undefined }, 'ops: lease provider cleanup')
   ctx.effect(() => ctx.orchestrator.sources.register(opsKind), 'ops: source kind')
   ctx.effect(() => {
     const source = sourceContext(ctx.orchestrator, opsKind)

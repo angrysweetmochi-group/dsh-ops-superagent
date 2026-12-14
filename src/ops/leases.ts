@@ -23,9 +23,9 @@ function parseDispatchLease(
 ): PersistedWorkerLease {
   const lease = (resp.lease && typeof resp.lease === 'object' ? resp.lease : resp) as Record<string, unknown>
   const run = (resp.run && typeof resp.run === 'object' ? resp.run : {}) as Record<string, unknown>
-  const workerToken = String(resp.worker_token ?? lease.worker_token ?? '').trim()
+  const workerToken = String(resp.worker_token_once ?? resp.worker_token ?? lease.worker_token_once ?? lease.worker_token ?? '').trim()
   if (!workerToken) {
-    throw new OpsApiError(502, 'missing_worker_token', `dispatch-worker for ${woId} returned no worker_token`)
+    throw new OpsApiError(502, 'missing_worker_token', `dispatch-worker for ${woId} returned no worker_token_once`)
   }
   const rawDiv = run.division_version ?? resp.division_version ?? lease.division_version ?? 1
   const divisionVersion = typeof rawDiv === 'number' && Number.isFinite(rawDiv) && rawDiv >= 1 ? Math.trunc(rawDiv) : 1
@@ -82,6 +82,10 @@ export class WorkerLeaseManager {
 
   listActive(): PersistedWorkerLease[] {
     return this.listAll().filter(row => row.status === 'active' || row.status === 'paused')
+  }
+
+  listStopped(): PersistedWorkerLease[] {
+    return this.listAll().filter(row => row.status === 'stopped')
   }
 
   bindTicket(woId: string, ticketId: string, mode: 'work' | 'kb_summary' = 'work'): void {

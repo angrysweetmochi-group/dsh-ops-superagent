@@ -20,7 +20,7 @@ export interface OpsWorkerToolsHost {
   readonly archiver: ContextArchiver
   readonly stateDir: string
   cleanupWorkspaceOnClose(): boolean
-  onKnowledgeSummarySubmitted?: (woId: string, ticketId: string) => void | Promise<void>
+  onKnowledgeSummarySubmitted?: (woId: string, ticketId: string, cleanupDir?: string) => void | Promise<void>
 }
 
 const HALTED_LEASE_STATUSES = new Set(['paused', 'stopped', 'revoked', 'completed'])
@@ -108,28 +108,34 @@ export function opsWorkerTools(host: OpsWorkerToolsHost, ticket: Ticket): Tool[]
 
     tool({
       name: 'ops_download_file',
-      description: '下载本工单中的附件文件到本单工作目录 attachments/ 下，返回本地路径；若是图片可用于视觉检查。',
+      description: '下载本工单中的附件文件到本单工作目录 attachments/ 下，返回本地路径；多文件批次请传 rel_path，图片可用本地读图工具检查。',
       schema: z.object({
-        file_id: z.string().min(1).describe('工单文件清单中的 file_id'),
+        batch_id: z.string().min(1).optional().describe('工单文件批次 ID（file_batches 中的 batch_id）'),
+        file_id: z.string().min(1).optional().describe('兼容别名（等同 batch_id）'),
+        rel_path: z.string().min(1).optional().describe('多文件批次中指定文件的相对路径 rel_path'),
         save_name: z.string().optional().describe('可选自定义保存文件名'),
-      }).strict(),
+      }).strict().refine(v => Boolean(v.batch_id || v.file_id), { message: '必须提供 batch_id（或 file_id）' }),
       execute: async (args, signal) => {
         requireLease(host, woId)
+        const batchId = (args.batch_id ?? args.file_id ?? '').trim()
         const client = host.leases.clientFor(woId)
-        const { bytes, contentType, contentDisposition } = await client.downloadWorkOrderFile(woId, args.file_id, signal)
+        const { bytes, contentType, contentDisposition } = await client.downloadWorkOrderFile(woId, batchId, args.rel_path, signal)
         const cdMatch = /filename\*?=(?:UTF-8'')?["']?([^"';]+)["']?/i.exec(contentDisposition)
-        const inferred = cdMatch?.[1] ? decodeURIComponent(cdMatch[1]) : `${args.file_id}.bin`
+        const inferred = cdMatch?.[1] ? decodeURIComponent(cdMatch[1]) : (args.rel_path ? basename(args.rel_path) : `${batchId}.bin`)
         const fileName = sanitizeFilename(args.save_name || inferred)
         const dir = join(ticket.execution?.directory || host.stateDir, 'attachments')
         await mkdir(dir, { recursive: true })
         const savedPath = join(dir, fileName)
         await writeFile(savedPath, bytes)
+        const isImage = /^image\//i.test(contentType) || /\.(png|jpe?g|webp|gif|bmp|svg)$/i.test(fileName)
         return {
           ok: true,
-          file_id: args.file_id,
+          batch_id: batchId,
+          rel_path: args.rel_path ?? '',
           saved_path: savedPath,
           bytes: bytes.length,
           content_type: contentType,
+          is_image: isImage,
         }
       },
     }),
@@ -180,12 +186,13 @@ export function opsWorkerTools(host: OpsWorkerToolsHost, ticket: Ticket): Tool[]
 
     tool({
       name: 'ops_upload_artifact',
-      description: '上传本地生成的标注对比图、日志摘要或诊断产物到本工单文件区与进度卡片。',
+      description: '上传本地生成的图像产物（仅支持 PNG/JPEG/WebP/GIF/BMP/SVG 标注图或分析图）到本工单文件区与进度卡片。',
       schema: z.object({
-        file_path: z.string().min(1).describe('本地产物文件绝对路径'),
-        artifact_role: z.string().max(64).default('compare_image').describe('产物角色，如 compare_image / diagnostic_log / report'),
-        compare_label: z.string().max(120).optional().describe('展示标签'),
-        note: z.string().max(500).optional().describe('产物说明'),
+        file_path: z.string().min(1).describe('本地图片文件绝对路径（PNG/JPEG/WebP/GIF/BMP/SVG）'),
+        artifact_role: z.enum(['compare_image', 'analysis_artifact']).default('compare_image').describe('产物角色：compare_image 或 analysis_artifact'),
+        source_batch_id: z.string().max(80).optional().describe('可选原图批次 ID'),
+        compare_label: z.string().max(80).optional().describe('展示标签'),
+        note: z.string().max(400).optional().describe('产物说明'),
       }).strict(),
       execute: async (args, signal) => {
         const lease = requireLease(host, woId)
@@ -195,6 +202,7 @@ export function opsWorkerTools(host: OpsWorkerToolsHost, ticket: Ticket): Tool[]
           args.file_path,
           {
             artifactRole: args.artifact_role,
+            sourceBatchId: args.source_batch_id,
             compareLabel: args.compare_label,
             note: args.note,
             divisionVersion: lease.divisionVersion,
@@ -208,10 +216,10 @@ export function opsWorkerTools(host: OpsWorkerToolsHost, ticket: Ticket): Tool[]
       name: 'ops_update_summary',
       description: '更新工单右侧交接摘要卡片（已确认事实、待验证假设、阻塞点、下一步计划）。',
       schema: z.object({
-        verified_facts: z.string().max(3000).optional(),
-        open_hypotheses: z.string().max(3000).optional(),
-        blockers: z.string().max(2000).optional(),
-        next_step: z.string().max(2000).optional(),
+        verified_facts: z.string().max(2000).optional(),
+        open_hypotheses: z.string().max(2000).optional(),
+        blockers: z.string().max(1000).optional(),
+        next_step: z.string().max(1000).optional(),
       }).strict(),
       execute: async (args, signal) => {
         const lease = requireLease(host, woId)
@@ -224,21 +232,19 @@ export function opsWorkerTools(host: OpsWorkerToolsHost, ticket: Ticket): Tool[]
       name: 'ops_ack_control',
       description: '向工单控制面确认暂停/停止指令（汇报已完成进展、剩余事项与分工建议）。',
       schema: z.object({
-        status: z.enum(['paused', 'stopped', 'running']).describe('确认后的运行状态'),
-        command_id: z.string().optional().describe('控制指令 ID'),
-        done_summary: z.string().max(2000).default(''),
-        current_progress: z.string().max(1000).default(''),
-        remaining_items: z.string().max(2000).default(''),
-        blockers: z.string().max(1000).default(''),
-        suggestion: z.string().max(1000).default(''),
+        status: z.enum(['paused', 'stopped']).describe('确认后的运行状态（仅 paused 或 stopped）'),
+        command_id: z.string().max(80).optional().describe('控制指令 ID'),
+        done_summary: z.string().max(800).default(''),
+        current_progress: z.string().max(400).default(''),
+        remaining_items: z.string().max(400).default(''),
+        blockers: z.string().max(400).default(''),
+        suggestion: z.string().max(400).default(''),
         ask_division: z.boolean().default(true),
       }).strict(),
       execute: async (args, signal) => {
         const lease = requireLease(host, woId)
         const res = await host.leases.clientFor(woId).ackControl(lease.runId, args, signal)
-        if (args.status === 'paused' || args.status === 'stopped') {
-          host.leases.updateControlState(woId, { status: args.status })
-        }
+        host.leases.updateControlState(woId, { status: args.status })
         return res
       },
     }),
@@ -269,7 +275,7 @@ export function opsWorkerTools(host: OpsWorkerToolsHost, ticket: Ticket): Tool[]
       name: 'ops_archive_context',
       description: '将本 Worker 当前真实完整的 DSH 会话上下文（自动脱敏）存盘到工单文件夹，用于挂起前或阶段性检查点。',
       schema: z.object({
-        checkpoint_reason: z.enum(['hold', 'pause', 'stop', 'close', 'manual']).default('hold'),
+        checkpoint_reason: z.enum(['hold', 'archive', 'handoff', 'manual']).default('hold'),
         context_summary: z.string().max(2000).optional().describe('简要总结当前已确认结论与待续步骤'),
       }).strict(),
       execute: async (args, signal) => {
@@ -309,10 +315,9 @@ export function opsWorkerTools(host: OpsWorkerToolsHost, ticket: Ticket): Tool[]
           signal,
         )
         host.leases.markCompleted(woId)
-        if (host.cleanupWorkspaceOnClose() && ticket.execution?.directory) {
-          await host.archiver.cleanupWorkspace(ticket.execution.directory, host.stateDir).catch(() => false)
-        }
-        await host.onKnowledgeSummarySubmitted?.(woId, ticket.id)
+        // Defer workspace deletion until after the Worker turn finishes (never delete active cwd mid-turn).
+        const cleanupDir = host.cleanupWorkspaceOnClose() ? ticket.execution?.directory : undefined
+        await host.onKnowledgeSummarySubmitted?.(woId, ticket.id, cleanupDir)
         return { ...res, archived_entries: snapshot.eventCount, archived_tool_calls: snapshot.toolCallsCount }
       },
     }),
@@ -376,7 +381,7 @@ export function opsWorkerTools(host: OpsWorkerToolsHost, ticket: Ticket): Tool[]
         instance_id: z.string().min(1),
         tool: z.string().min(1),
         args: z.record(z.string(), z.unknown()),
-        request_id: z.string().min(1).max(64),
+        request_id: z.string().regex(/^[A-Za-z0-9_.-]{1,64}$/, 'request_id 仅允许字母、数字、下划线、点号与连字符（1~64 字符）'),
       }).strict(),
       execute: (args, signal) => invokeF2('call', args, signal),
     }),

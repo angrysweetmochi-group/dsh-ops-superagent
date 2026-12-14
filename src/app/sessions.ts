@@ -43,7 +43,7 @@ export interface SessionsHost {
  * What Sessions registered for an agent it decorated: the releases of its prompt section, tools and skill scope, the scope
  * its skills are registered in, and the skills of one prompt revision; for a worker's subagent, only its tool limits.
  */
-interface SessionBinding { disposers: (() => void)[]; scope?: Context; skills?: { revision: number; dispose: () => void }; subagent?: true }
+interface SessionBinding { disposers: (() => void)[]; scope?: Context; skills?: { revision: number; externalKey: string; dispose: () => void }; subagent?: true }
 
 import { ROUTER_PRESET, WORKER_PRESET } from '../presets.ts'
 export { ROUTER_PRESET, WORKER_PRESET }
@@ -323,10 +323,13 @@ export class Sessions {
     if (ticketId === undefined || !this.host.store.tickets.get(ticketId)) return
     this.bindings.set(agent, { disposers: this.workOnly(agent, ticketId), subagent: true })
   }
-  /** Register built-in, team, and operator-installed external `<skillsDir>` skills into the agent's skill scope. */
+  /** Register built-in, team, and operator-installed external `<skillsDir>` skills into the agent's skill scope (hot-reloading when `<skillsDir>` changes). */
   private bindSkills(binding: SessionBinding, version: PromptVersion): void {
     const { scope, skills: previous } = binding
-    if (!scope || previous?.revision === version.revision) return
+    if (!scope) return
+    const external = this.host.skillsDir ? scanExternalSkills(this.host.skillsDir) : []
+    const externalKey = external.map(s => `${s.name}:${s.path}:${s.content.length}:${s.description}`).join('|')
+    if (previous?.revision === version.revision && previous.externalKey === externalKey) return
     previous?.dispose()
     const disposers: (() => void)[] = []
     const registered = new Set<string>()
@@ -344,20 +347,18 @@ export class Sessions {
         ...(bundled ? { resourceBase: { kind: 'directory' as const, path: dirname(bundled.path) } } : {}),
       }))
     }
-    if (this.host.skillsDir) {
-      for (const ext of scanExternalSkills(this.host.skillsDir)) {
-        if (registered.has(ext.name)) continue
-        registered.add(ext.name)
-        disposers.push(scope.skills.register({
-          name: ext.name,
-          description: ext.description,
-          content: ext.content,
-          source: 'runtime',
-          resourceBase: { kind: 'directory' as const, path: dirname(ext.path) },
-        }))
-      }
+    for (const ext of external) {
+      if (registered.has(ext.name)) continue
+      registered.add(ext.name)
+      disposers.push(scope.skills.register({
+        name: ext.name,
+        description: ext.description,
+        content: ext.content,
+        source: 'runtime',
+        resourceBase: { kind: 'directory' as const, path: dirname(ext.path) },
+      }))
     }
-    binding.skills = { revision: version.revision, dispose: () => { disposers.forEach(dispose => dispose()) } }
+    binding.skills = { revision: version.revision, externalKey, dispose: () => { disposers.forEach(dispose => dispose()) } }
   }
   /** Return the current prompt version, updating the agent's skills and recording the revision in Store when bound to a model request. */
   private promptFor(agent: Agent, bind: boolean): PromptVersion {

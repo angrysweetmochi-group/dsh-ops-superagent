@@ -27,7 +27,6 @@ export const testDeployment = (overrides: Partial<Deployment> = {}): Deployment 
     username: 'resolver-bot',
     displayName: 'DSH SuperAgent',
     hubInstanceId: 'hub-test-01',
-    tlsRejectUnauthorized: true,
     botRole: 'resolver',
   },
   ...overrides,

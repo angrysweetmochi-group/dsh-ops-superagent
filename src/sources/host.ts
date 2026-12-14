@@ -24,6 +24,7 @@ export interface SourceHost {
   context(kind: { kind: string; health: readonly string[] }): SourceContext
   /** Optional ops-workorder controller & master API client exposed by Runtime to the ops Source plugin. */
   readonly opsController?: import('./ops.ts').OpsWorkOrderController
+  readonly leases?: import('../ops/leases.ts').WorkerLeaseManager
   opsClient?(): import('../ops/client.ts').OpsApiClient | undefined
 }
 /** Display label, URL, and facts (`null` removes a fact) that a Source publishes on a Thread. */
