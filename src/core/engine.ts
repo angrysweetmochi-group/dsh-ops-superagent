@@ -64,7 +64,7 @@ export class Engine {
     this.repo.atomic(() => { this.tickets.threadClosed(thread, outcome, isoTime(at)) })
   }
   /** Deterministically create a Ticket from an authorized work-order Source trigger (bypassing Policy.gate). */
-  dispatchDirect(trigger: Trigger, options: { title: string; scope: string; worktreeName: string; note?: string }): Ticket {
+  dispatchDirect(trigger: Trigger, options: { title: string; scope: string; worktreeName: string; exactDirectory?: boolean; note?: string }): Ticket {
     return this.repo.atomic(() => this.tickets.dispatchDirect(trigger, options))
   }
   /** Deliver a follow-up work-order Trigger (human or machine) directly to an existing Ticket. */

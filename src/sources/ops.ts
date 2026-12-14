@@ -19,6 +19,7 @@ import {
 } from '../core/index.ts'
 import type { Store } from '../app/store.ts'
 import { workerSessionId } from '../executor/dsh.ts'
+import { resolveWorkOrderFolderName } from '../infra/environment.ts'
 import { KV } from '../kv.ts'
 import { OpsApiError, type BotWsEvent, type ControlEventEnvelope, type OpsApiClient } from '../ops/client.ts'
 import type { ContextArchiver } from '../ops/context-archive.ts'
@@ -38,11 +39,6 @@ export const OpsSourceConfigSchema = z.object({
 }).strict()
 
 export type OpsSourceConfig = z.infer<typeof OpsSourceConfigSchema>
-
-function safeWorktreeSlug(woId: string): string {
-  const clean = woId.toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '')
-  return (clean || 'work-order').slice(0, 48)
-}
 
 export interface OpsControllerHost {
   readonly store: Pick<Store, 'get' | 'set' | 'delete' | 'keys' | 'tickets' | 'atomic'>
@@ -124,7 +120,7 @@ export class OpsWorkOrderController {
     woId: string,
     title: string,
     initialText: string,
-    opts: { actorId?: string; human?: boolean; note?: string; triggerKey?: string; signal?: AbortSignal } = {},
+    opts: { actorId?: string; human?: boolean; note?: string; triggerKey?: string; folderKey?: string; signal?: AbortSignal } = {},
   ): Promise<{ woId: string; ticketId: string; leaseId: string; workerSuffix: string; created: boolean }> {
     const existingTicketId = this.host.leases.ticketIdFor(woId)
     if (existingTicketId) {
@@ -182,11 +178,13 @@ export class OpsWorkOrderController {
       // Mint lease BEFORE starting the Worker turn so native ops/F2 tools are immediately authorized on first step!
       const tempTicketId = key('ticket', key('decision', 'direct', trigger.id))
       const lease = await this.host.leases.ensureWorkLease(woId, tempTicketId, { taskScope: title }, opts.signal)
-      // Seed initial message cursor so pre-existing opening messages are read cleanly via ops_get_work_order
-      // rather than double-triggered as follow-ups in the same sync tick.
+      // Seed initial message cursor and resolve exact server `folder_key` so DSH session folder matches vault/<folder_key>/ 1:1.
+      let resolvedFolderKey = String(opts.folderKey ?? '').trim()
       try {
         const initDetail = await this.host.leases.clientFor(woId).getWorkOrder(woId, 0, opts.signal)
         const initWo = (initDetail.work_order && typeof initDetail.work_order === 'object' ? initDetail.work_order : initDetail) as Record<string, unknown>
+        const serverFolderKey = String(initWo.folder_key ?? initDetail.folder_key ?? '').trim()
+        if (serverFolderKey) resolvedFolderKey = serverFolderKey
         const initMsgs = Array.isArray(initWo.messages)
           ? (initWo.messages as Array<Record<string, unknown>>)
           : Array.isArray(initDetail.messages)
@@ -194,11 +192,13 @@ export class OpsWorkOrderController {
             : []
         const initMaxSeq = initMsgs.reduce((acc, m) => Math.max(acc, Number(m.seq ?? 0) || 0), 0)
         if (initMaxSeq > 0) this.host.store.set(KV.ops.lastSeqByWo(woId), initMaxSeq)
-      } catch { /* Initial cursor defaults to 0 if detail fetch fails transiently. */ }
+      } catch { /* Initial cursor defaults to 0 and folder falls back to opts.folderKey / woId if detail fetch fails transiently. */ }
+      const folderName = resolveWorkOrderFolderName(resolvedFolderKey, woId)
       const ticket = this.host.engine.dispatchDirect(trigger, {
         title: `${woId} ${title}`.trim().slice(0, 200),
         scope: woId,
-        worktreeName: safeWorktreeSlug(woId),
+        worktreeName: folderName,
+        exactDirectory: true,
         ...(opts.note ? { note: opts.note } : {}),
       })
       if (ticket.id !== tempTicketId) {
@@ -250,7 +250,7 @@ export class OpsWorkOrderController {
           woId,
           title,
           `开放池新工单 ${woId}（${title}）。请调用 ops_get_work_order 拉取完整信息与附件，开始排查并直接通过 ops_post_message 汇报进展。`,
-          { signal },
+          { folderKey: String(item.folder_key ?? '').trim() || undefined, signal },
         )
         if (res.created) dispatched++
       }
@@ -512,7 +512,12 @@ export class OpsWorkOrderController {
         woId,
         title,
         `工程师已邀请接入工单 ${woId}（${title}）。请调用 ops_get_work_order 拉取工单详情、附件与已有协作记录并开始处理。`,
-        { actorId: String(ev.data.invited_by ?? 'engineer'), human: true, signal },
+        {
+          actorId: String(ev.data.invited_by ?? 'engineer'),
+          human: true,
+          folderKey: String(ev.data.folder_key ?? '').trim() || undefined,
+          signal,
+        },
       )
       return
     }
@@ -606,7 +611,12 @@ export class OpsWorkOrderController {
           )
           this.host.engine.wakeForSummary(ticketId, trig, 'engineer_restart')
         } else {
-          await this.ensureDispatchedWorkOrder(woId, String(ev.data.issue_title ?? woId), `工单 ${woId} 已重新拉起，请接手处理。`, { signal })
+          await this.ensureDispatchedWorkOrder(
+            woId,
+            String(ev.data.issue_title ?? woId),
+            `工单 ${woId} 已重新拉起，请接手处理。`,
+            { folderKey: String(ev.data.folder_key ?? '').trim() || undefined, signal },
+          )
         }
       })
       return
@@ -657,7 +667,7 @@ export class OpsWorkOrderController {
         woId,
         title,
         `新工单 ${woId}（${title}）已创建。请调用 ops_get_work_order 拉取完整信息并开始排查。`,
-        { signal },
+        { folderKey: String(ev.data.folder_key ?? '').trim() || undefined, signal },
       )
     }
   }
@@ -706,10 +716,19 @@ export class OpsWorkOrderController {
     } else {
       const predictedTicketId = key('ticket', key('decision', 'direct', trig.id))
       const lease = await this.host.leases.ensureKbSummaryLease(woId, predictedTicketId, signal)
+      let resolvedFolderKey = String(data.folder_key ?? '').trim()
+      if (!resolvedFolderKey) {
+        try {
+          const detail = await this.host.leases.clientFor(woId).getWorkOrder(woId, 0, signal)
+          const woObj = (detail.work_order && typeof detail.work_order === 'object' ? detail.work_order : detail) as Record<string, unknown>
+          resolvedFolderKey = String(woObj.folder_key ?? detail.folder_key ?? '').trim()
+        } catch { /* Fall back to exact woId if detail lookup fails transiently. */ }
+      }
       const ticket = this.host.engine.dispatchDirect(trig, {
         title: `[结案总结] ${woId} ${title}`.trim().slice(0, 200),
         scope: `${woId}:kb_summary`,
-        worktreeName: safeWorktreeSlug(`kb-${woId}`),
+        worktreeName: resolveWorkOrderFolderName(resolvedFolderKey, woId),
+        exactDirectory: true,
         note: `kb_summary:${jobId}`,
       })
       if (ticket.id !== predictedTicketId) {

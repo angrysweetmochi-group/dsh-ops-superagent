@@ -17,6 +17,36 @@ const childDir = (base: string, child: string): string =>
 export const workRoot = (stateDir: string): string => childDir(stateDir, 'work')
 export const defaultSkillsDir = (stateDir: string): string => childDir(stateDir, 'skills')
 
+const WINDOWS_RESERVED_NAMES = new Set([
+  'con', 'prn', 'aux', 'nul',
+  ...Array.from({ length: 9 }, (_, i) => `com${i + 1}`),
+  ...Array.from({ length: 9 }, (_, i) => `lpt${i + 1}`),
+])
+const UNSAFE_SEGMENT_RE = /[\\/:*?"<>|\x00-\x1f]/g
+
+/**
+ * Sanitizes a single path segment using the exact same rule as `ops-api/vault.py` (`sanitize_segment`, max_len=110),
+ * so DSH Worker session folders match the server's `vault/<folder_key>/` directory names 1:1.
+ */
+export function sanitizeFolderSegment(raw: string, maxLen = 110, fallback = 'WO'): string {
+  let cleaned = String(raw ?? '').trim().replace(UNSAFE_SEGMENT_RE, '_')
+  cleaned = cleaned.replace(/\s+/g, '_').replace(/^[._ ]+|[._ ]+$/g, '')
+  if (!cleaned || cleaned === '.' || cleaned === '..' || WINDOWS_RESERVED_NAMES.has(cleaned.toLowerCase())) {
+    cleaned = fallback
+  }
+  if (cleaned.length > maxLen) {
+    cleaned = cleaned.slice(0, maxLen).replace(/[._ ]+$/g, '') || fallback
+  }
+  return cleaned
+}
+
+/** Resolves the exact workspace folder name for a work order from its server `folder_key` (falling back to `woId`). */
+export function resolveWorkOrderFolderName(folderKey: string | undefined, woId: string): string {
+  const safeWo = sanitizeFolderSegment(woId, 110, 'WO')
+  const candidate = String(folderKey ?? '').trim()
+  return candidate ? sanitizeFolderSegment(candidate, 110, safeWo) : safeWo
+}
+
 export function sameDirectory(a: string, b: string): boolean {
   const real = (path: string): string => { try { return realpathSync(path) } catch { return resolve(path) } }
   return real(a) === real(b)

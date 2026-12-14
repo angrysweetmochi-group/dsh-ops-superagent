@@ -35,7 +35,7 @@ export class Tickets extends EnginePart {
    */
   dispatchDirect(
     trigger: Trigger,
-    options: { title: string; scope: string; worktreeName: string; note?: string },
+    options: { title: string; scope: string; worktreeName: string; exactDirectory?: boolean; note?: string },
   ): Ticket {
     if (!this.repo.triggers.get(trigger.id)) {
       this.repo.triggers.save(trigger)
@@ -89,6 +89,7 @@ export class Tickets extends EnginePart {
         scope: options.scope,
         reason: { code: 'explicitRouted' },
         name: options.worktreeName,
+        ...(options.exactDirectory ? { exactDirectory: true } : {}),
         ...(options.note ? { note: options.note } : {}),
       },
       at,

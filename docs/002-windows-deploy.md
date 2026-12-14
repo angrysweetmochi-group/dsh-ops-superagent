@@ -7,7 +7,7 @@
 | 目录 | 建议路径 | 说明 |
 |---|---|---|
 | 代码仓库 | `D:\dsh-ops-superagent` | 通过 `git pull` + `corepack pnpm build` 更新 |
-| 运行状态根目录（`stateDir`） | `D:\dsh-ops-state` | 存放 SQLite 库、脱敏本地备份与各工单临时目录 `work\<wo_id>` |
+| 运行状态根目录（`stateDir`） | `D:\dsh-ops-state` | 存放 SQLite 库、脱敏本地备份与各工单临时目录 `work\<folder_key>`（与服务端工单目录同名） |
 | 共享外置 Skill 目录（`skillsDir`） | `D:\dsh-ops-state\skills` | 管理员在主控本地对话安装的 Skill 存放目录，全部 Worker 自动加载 |
 | DSH Profile 配置 | `%USERPROFILE%\.dsh\profiles\ops-superagent\cordis.patch.yml` | 参考 [../examples/profile.cordis.patch.yml](../examples/profile.cordis.patch.yml) |
 

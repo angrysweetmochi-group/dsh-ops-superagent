@@ -6,6 +6,8 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { Store } from '../src/app/store.ts'
 import { Engine, liveTicket, type Policy, type SourceScope } from '../src/core/index.ts'
+import { ticketExecution } from '../src/executor/dsh.ts'
+import { resolveWorkOrderFolderName, sanitizeFolderSegment } from '../src/infra/environment.ts'
 import { OpsApiClient } from '../src/ops/client.ts'
 import { ContextArchiver } from '../src/ops/context-archive.ts'
 import { WorkerLeaseManager } from '../src/ops/leases.ts'
@@ -13,6 +15,7 @@ import { OpsWorkOrderController, type OpsSourceConfig } from '../src/sources/ops
 
 interface MockOrder {
   work_order_id: string
+  folder_key?: string
   issue_title: string
   stage: string
   status: string
@@ -73,6 +76,7 @@ describe('Task 6: OpsWorkOrderSource full lifecycle (pool, messages, hold vs pau
         if (path === '/v3/work-orders/pool') {
           const workOrders = [...orders.values()].filter(o => o.status !== 'closed').map(o => ({
             work_order_id: o.work_order_id,
+            ...(o.folder_key ? { folder_key: o.folder_key } : {}),
             issue_title: o.issue_title,
             stage: o.stage,
             status: o.status,
@@ -128,6 +132,7 @@ describe('Task 6: OpsWorkOrderSource full lifecycle (pool, messages, hold vs pau
             ok: true,
             work_order: {
               work_order_id: order.work_order_id,
+              ...(order.folder_key ? { folder_key: order.folder_key } : {}),
               issue_title: order.issue_title,
               stage: order.stage,
               status: order.status,
@@ -226,6 +231,7 @@ describe('Task 6: OpsWorkOrderSource full lifecycle (pool, messages, hold vs pau
         deliver: t => { delivered.push(t.id); activeTurns.add(t.id) },
         stop: () => {},
       },
+      prepareTicket: (ticket, outcome) => ({ ...ticket, execution: ticketExecution(ticket, outcome, store.settings(), dir) }),
       outbox: { send: () => ({ id: 'm', status: 'queued', reused: false }), withdraw: () => {}, status: () => undefined },
     })
 
@@ -435,7 +441,7 @@ describe('Task 6: OpsWorkOrderSource full lifecycle (pool, messages, hold vs pau
     h.archiveJobs.push(
       { job_id: 'arc-103', work_order_id: 'WO-20261214-103', issue_title: '贴标机异常', env_scope: 'prod', kb_summary_status: 'dispatched' },
       { job_id: 'arc-demo-999', work_order_id: 'WO-DEMO-999', issue_title: '演示单禁止混入生产', env_scope: 'demo', kb_summary_status: 'dispatched' },
-      { job_id: 'arc-204', work_order_id: 'WO-20261214-204', issue_title: '纯人工处理单', env_scope: 'prod', kb_summary_status: 'dispatched' },
+      { job_id: 'arc-204', work_order_id: 'WO-20261214-204', folder_key: 'WO-20261214-204__人工__纯人工处理单', issue_title: '纯人工处理单', env_scope: 'prod', kb_summary_status: 'dispatched' },
     )
     const reconciled = await h.controller.reconcilePendingArchives()
     expect(reconciled).toBe(1)
@@ -443,5 +449,35 @@ describe('Task 6: OpsWorkOrderSource full lifecycle (pool, messages, hold vs pau
     const kbTicketId = h.leases.ticketIdFor('WO-20261214-204')
     expect(kbTicketId).toBeTruthy()
     expect(h.leases.get('WO-20261214-204')!.workerRole).toBe('kb_summary')
+    const kbTicket = h.store.tickets.get(kbTicketId!)!
+    expect(kbTicket.execution?.name).toBe('WO-20261214-204__人工__纯人工处理单')
+    expect(kbTicket.execution?.directory).toBe(join(h.dir, 'work', 'WO-20261214-204__人工__纯人工处理单'))
+  })
+
+  it('aligns DSH session workspace folder name 1:1 with ops-api server folder_key (no lowercase or hash suffix)', async () => {
+    const h = await createHarness()
+    const serverFolderKey = 'WO-20261212-003__PYCCD__极耳翻折漏检'
+    h.orders.set('WO-20261212-003', {
+      work_order_id: 'WO-20261212-003',
+      folder_key: serverFolderKey,
+      issue_title: '极耳翻折漏检',
+      stage: 'open',
+      status: 'open',
+      is_demo: 0,
+      messages: [],
+    })
+
+    await h.controller.syncOnce()
+    const ticketId = h.leases.ticketIdFor('WO-20261212-003')!
+    const ticket = h.store.tickets.get(ticketId)!
+    expect(ticket.execution?.name).toBe(serverFolderKey)
+    expect(ticket.execution?.directory).toBe(join(h.dir, 'work', serverFolderKey))
+
+    // Sanitizer matches ops-api vault.py rules (Windows reserved names, traversal, fallback to exact woId)
+    expect(resolveWorkOrderFolderName(undefined, 'WO-20261214-009')).toBe('WO-20261214-009')
+    expect(resolveWorkOrderFolderName('WO-20261212-005__第三方-MES客户端__条码接口504超时', 'WO-20261212-005'))
+      .toBe('WO-20261212-005__第三方-MES客户端__条码接口504超时')
+    expect(sanitizeFolderSegment('CON', 110, 'WO')).toBe('WO')
+    expect(sanitizeFolderSegment('../bad/path:name*', 110, 'WO')).toBe('bad_path_name')
   })
 })

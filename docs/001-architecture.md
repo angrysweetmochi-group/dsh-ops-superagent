@@ -10,11 +10,11 @@
   - `OpsApiClient`（`src/ops/client.ts`）：基于 Node 22 原生 `fetch` 与 `WebSocket`，负责三步身份校验、`/bots/ws` 绿灯保活与断线重播、`/v3/agent/stream` SSE 监听以及全部工单/F2 REST 接口。
   - `OpsWorkOrderController`（`src/sources/ops.ts`）：统一驱动受邀入场、开放工单池自动派单、活跃租约增量消息同步、控制指令处理（暂停/停止/重开/挂起）、结案归档强总结与 `/v3/archive/overview` 兜底补录。
   - `WorkerLeaseManager`（`src/ops/leases.ts`）：在 SQLite `KV.ops` 中持久化每张工单的 `opsworker_...` 单单作用域租约、当前绑定 `division_version`、重开续签（含平台未打补丁时的优雅降级）以及 `kb_summary` 租约切换。
-  - `ContextArchiver`（`src/ops/context-archive.ts`）：提取真实会话事件流（优先活跃会话 `snapshotEvents()`，休眠会话回退 `sessionController.inspect()`），执行敏感凭据脱敏（剥离 `opsbot_*`、`opsworker_*`、`Bearer`、`X-Bot-Token` 与私钥段），归档并安全清理 `<stateDir>/work/<wo_id>`。
+  - `ContextArchiver`（`src/ops/context-archive.ts`）：提取真实会话事件流（优先活跃会话 `snapshotEvents()`，休眠会话回退 `sessionController.inspect()`），执行敏感凭据脱敏（剥离 `opsbot_*`、`opsworker_*`、`Bearer`、`X-Bot-Token` 与私钥段），归档并安全清理 `<stateDir>/work/<folder_key>`。
 - **确定性核心引擎（`src/core/*`）**：
   - 通过 `Engine.dispatchDirect`、`Engine.deliverDirect` 与 `Engine.wakeForSummary` 绕过开放 IM 猜意图评估，确保受邀工单、开放池抢单与结案归档总结 100% 确定性派发到对应工单的唯一 Ticket 与 Worker。
 - **会话执行层（`src/app/sessions.ts` & `src/executor/dsh.ts`）**：
-  - 每个 Worker 运行在独立的 `<stateDir>/work/<wo_id>` 工作目录；
+  - 每个 Worker 运行在独立的 `<stateDir>/work/<folder_key>` 工作目录（与服务端 `vault/<folder_key>/` 严格同名）；
   - 工具权限采用 **黑名单裁剪（`restrict({ deny })`）**，仅拦截与自动化执行冲突的交互/自管工具（`ask_user`、`plugin_manager`、`schedule` 等），完整透传 Windows `pwsh`、外部挂载 MCP 工具与 `<skillsDir>` 共享外置 Skill。
 
 ## 2. 控制状态机与挂起零驻留
