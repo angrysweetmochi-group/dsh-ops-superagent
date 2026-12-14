@@ -49,6 +49,7 @@ export class Tickets extends EnginePart {
       }
     }
     const at = this.now()
+    const evalId = key('eval', 'direct', trigger.id)
     const decisionId = key('decision', 'direct', trigger.id)
     const ticketId = key('ticket', decisionId)
     const policy = this.policy()
@@ -57,10 +58,11 @@ export class Tickets extends EnginePart {
       actor: trigger.actor,
       strength: 'explicit',
       scope: options.scope,
-      basis: { source: trigger.source, via: 'addressed', meta: trigger.meta },
+      basis: { source: trigger.source, via: 'addressed', addressed: 'direct', meta: trigger.meta },
     }
     this.repo.decisions.save({
       id: decisionId,
+      evalId,
       threadKey: threadKey(trigger.threads[0]!),
       triggerIds: [trigger.id],
       kind: 'accept',

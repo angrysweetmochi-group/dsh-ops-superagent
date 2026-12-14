@@ -2,6 +2,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import { z } from 'zod'
 import { UserError, type EngineForSettings } from '../core/index.ts'
+import { maskToken } from '../deployment.ts'
 import { EvalConfigSchema, ExecutorConfigSchema, PolicyConfigSchema, SettingsSchema, policyEffects, policyVersion } from '../policy.ts'
 import type { Settings as SettingsValue, SettingsBlock, SettingsOrigin, SettingsSave } from '../policy.ts'
 import type { SourceHost } from '../sources/host.ts'
@@ -132,7 +133,12 @@ export class Settings {
     const settings = store.settings(), id = block.startsWith('source:') ? block.slice('source:'.length) : undefined
     const instance = id === undefined ? undefined : sources.instances(settings).find(item => item.id === id)
     const value = block === 'pause' ? { paused: settings.paused } : block === 'policy' || block === 'eval' || block === 'executor' ? settings[block]
-      : instance ? { enabled: instance.enabled, config: instance.config } : undefined
+      : instance ? {
+          enabled: instance.enabled,
+          config: instance.id === 'ops' && typeof instance.config.botToken === 'string' && instance.config.botToken
+            ? { ...instance.config, botToken: maskToken(instance.config.botToken) }
+            : instance.config,
+        } : undefined
     if (value === undefined) throw new UserError('unknownBlock', { block })
     return { block, revision: store.blockRevision(block as SettingsSave), value }
   }
@@ -154,8 +160,19 @@ export class Settings {
     if (!(kind in BLOCKS)) throw new UserError('unknownBlock', { block })
     const rules = BLOCKS[kind as keyof typeof BLOCKS]
     if (kind === 'source' && !sources.kind(id)) throw new UserError('sourceNotInstalled', { source: id })
-    const parsed = rules.parse(value, sources, id)
     const current = store.settings()
+    let effectiveValue = value
+    if (block === 'source:ops' && value && typeof value === 'object') {
+      const incoming = value as { enabled?: unknown; config?: Record<string, unknown> }
+      const existingToken = String((current.sources.ops?.config as Record<string, unknown> | undefined)?.botToken ?? '').trim()
+      if (incoming.config && typeof incoming.config === 'object' && existingToken) {
+        const rawTok = String(incoming.config.botToken ?? '').trim()
+        if (!rawTok || rawTok === maskToken(existingToken) || rawTok === '***') {
+          effectiveValue = { ...incoming, config: { ...incoming.config, botToken: existingToken } }
+        }
+      }
+    }
+    const parsed = rules.parse(effectiveValue, sources, id)
     const candidate = rules.merge(current, parsed, id)
     const model = block === 'eval' ? candidate.eval.model : block === 'executor' ? candidate.executor.model : null
     const previous = block === 'eval' ? current.eval.model : block === 'executor' ? current.executor.model : null

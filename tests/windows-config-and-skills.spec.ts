@@ -145,7 +145,7 @@ describe('Deterministic Engine hooks (dispatchDirect & wakeForSummary)', () => {
       version: 'test-v1',
       paused: false,
       evalTimeoutMs: 60_000,
-      gate: () => ({ strength: 'ignore', reason: { code: 'not_allowed' } }),
+      gate: () => ({ admissible: false, reason: 'not_allowed' }),
       revalidate: () => false,
       admitsInferred: () => false,
     }
@@ -300,7 +300,7 @@ describe('Task 5: 16 native ops/F2 Worker tools, external MCP/Skill pass-through
       id: 't-10',
       title: 'WO-20261214-010',
       decisionId: 'd-10',
-      mandate: { policyVersion: 'v1', actor: { source: 'ops', id: 'eng' }, strength: 'explicit', scope: 'WO-20261214-010', basis: { source: 'ops', via: 'addressed', meta: { workOrderId: 'WO-20261214-010' } } },
+      mandate: { policyVersion: 'v1', actor: { source: 'ops', id: 'eng' }, strength: 'explicit', scope: 'WO-20261214-010', basis: { source: 'ops', via: 'addressed', addressed: 'direct', meta: { workOrderId: 'WO-20261214-010' } } },
       channels: [],
       assignments: [],
       inputs: [],
@@ -309,14 +309,15 @@ describe('Task 5: 16 native ops/F2 Worker tools, external MCP/Skill pass-through
       updatedAt: '',
       origin: { triggerId: 'tr-1', triggerIds: ['tr-1'] },
       execution: { name: 'wo-10', directory: join(dir, 'work', 'wo-10'), assignment: '' },
-    } as Ticket
+    } as unknown as Ticket
 
     const tools = opsWorkerTools({ leases, archiver, stateDir: dir, cleanupWorkspaceOnClose: () => true }, ticket)
     expect(tools).toHaveLength(16)
     const byName = new Map(tools.map(t => [t.name, t]))
+    const execCtx = new AbortController().signal
 
     // F2 access succeeds and tags untrusted diagnostic output
-    const acc = await byName.get('f2_machine_get_access')!.execute({ division_version: 2 }) as Record<string, unknown>
+    const acc = await byName.get('f2_machine_get_access')!.execute({ division_version: 2 }, execCtx) as Record<string, unknown>
     expect(acc.ok).toBe(true)
     expect(acc._untrusted_diagnostic_data).toBe(true)
 
@@ -330,24 +331,24 @@ describe('Task 5: 16 native ops/F2 Worker tools, external MCP/Skill pass-through
       tool: 'query_alarms',
       args: {},
       request_id: 'req-1',
-    })).rejects.toThrow(/analysis_division_required/)
+    }, execCtx)).rejects.toThrow(/analysis_division_required/)
 
     // Halted lease blocks F2 calls
     leases.updateControlState('WO-20261214-010', { status: 'paused' })
-    await expect(byName.get('f2_machine_get_access')!.execute({ division_version: 2 }))
+    await expect(byName.get('f2_machine_get_access')!.execute({ division_version: 2 }, execCtx))
       .rejects.toThrow(/control_halted/)
 
     // Switch to kb_summary mode: F2 & ops_post_message must be blocked, while submit_knowledge_summary uploads real snapshotEvents
     await leases.ensureKbSummaryLease('WO-20261214-010', 't-10')
-    await expect(byName.get('ops_post_message')!.execute({ text: 'should block' }))
+    await expect(byName.get('ops_post_message')!.execute({ text: 'should block' }, execCtx))
       .rejects.toThrow(/kb_summary_readonly_mode/)
-    await expect(byName.get('f2_machine_get_access')!.execute({ division_version: 2 }))
+    await expect(byName.get('f2_machine_get_access')!.execute({ division_version: 2 }, execCtx))
       .rejects.toThrow(/kb_summary_readonly_mode/)
 
     const kbRes = await byName.get('ops_submit_knowledge_summary')!.execute({
       title: '卷绕机定位偏移复盘',
       markdown_content: '# 根因与措施\n已校准基准线',
-    }) as Record<string, unknown>
+    }, execCtx) as Record<string, unknown>
     expect(kbRes.ok).toBe(true)
     const kbPost = submitted.find(s => s.url.includes('/knowledge-summary'))
     expect(kbPost).toBeDefined()

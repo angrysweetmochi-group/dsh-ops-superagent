@@ -24,8 +24,7 @@ function ProblemLine({ problem, onChanged }: { problem: Problem; onChanged: () =
   const raw = (text: string | undefined) => text && <p className="dt-error dt-clamp dt-mono">{text}</p>
   const worded = (text: string) => <p className="dt-error">{text}</p>
   switch (problem.kind) {
-    // A failed Feishu bot check pauses only the Feishu Source; other setup problems halt the entire service.
-    case 'setup': return row(t(problem.place === 'feishu' ? 'problemSetupFeishu' : 'problemSetup'), <p className="dt-error"><SetupMessage
+    case 'setup': return row(t('problemSetup'), <p className="dt-error"><SetupMessage
       problem={problem} /></p>,
       setupPage(problem.place), t(`problemSetupFix.${problem.place}`), <CheckSetupButton />)
     case 'no-source': return row(t('problemNoSource'), undefined, settingsRoute('source'), undefined, go(t('actionOpenSources'),
@@ -59,8 +58,8 @@ function ProblemLine({ problem, onChanged }: { problem: Problem; onChanged: () =
 }
 
 export function OverviewPage() {
-  const { t, call, navigate } = usePanel()
-  const { setup } = usePanelData()
+  const { t, call, navigate, openSession } = usePanel()
+  const { state, setup } = usePanelData()
   const { data, error, reload } = usePoll(() => call('GET overview'), [])
   if (!data) return <LoadState error={error} loading />
   const stat = (label: string, value: ReactNode, route?: Route) => <span className="dt-stat">
@@ -70,8 +69,21 @@ export function OverviewPage() {
   </span>
   const more = (route: Route) => <button type="button" className="dt-textlink dt-more-link"
     onClick={() => navigate(route)}>{t('details')}</button>
+  const extSkills = setup?.machine.externalSkills ?? []
   return <>
     {error && <LoadState error={error} loading={false} />}
+    <Section title={t('externalSkillsSection')} hint={t('externalSkillsHint')} action={
+      state?.masterId && openSession ? <Button variant="outline" size="sm" icon={<Icon name="session" size={14} />}
+        onClick={() => { void openSession(state.masterId) }}>{t('openMainLocalChat')}</Button> : undefined
+    }>
+      <div className="dt-field">
+        <span className="dt-field-head">{t('externalSkillsDir')}</span>
+        <span className="dt-mono">{setup?.machine.skillsDir ?? '—'}</span>
+      </div>
+      {extSkills.length ? <ul className="dt-list">
+        {extSkills.map(s => <li key={s.name} className="dt-row"><span className="dt-mono">{s.name}</span> — <span>{s.description}</span></li>)}
+      </ul> : <Hint>{t('externalSkillsEmpty')}</Hint>}
+    </Section>
     <Section title={t('pendingTickets')} count={data.person.length}>
       {data.person.length ? <ul className="dt-list dt-cards">{data.person.map(ticket => <TicketLine key={ticket.id} ticket={ticket} question
         onChanged={reload} />)}</ul>

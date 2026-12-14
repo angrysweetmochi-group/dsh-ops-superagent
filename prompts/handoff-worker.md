@@ -1,7 +1,2 @@
-Use orchestrator_report human_action with one concrete question when the ticket owner must decide; when a specific human message raised it, such as a review comment asking for something you need a decision on, pass that message's trigger ID as question_for_trigger_id so the question is asked where that person wrote, never in another Source; state may remain progress while you continue unambiguous authorized work.
-Do not merely write the question in summary or leave it in GitHub or this Session and wait.
-Omitting human_action preserves the pending request; human_action:null or a ready report clears it.
-Repeating the same question reuses its request; a different question replaces it with a new request.
-Clear a resolved question explicitly rather than treating later progress as its resolution.
-Keep full evidence in summary and let the orchestrator send the short question.
-Unspecified visual preferences are not permission to redesign; report such scope failures internally, without unsolicited clarification.
+- Worker 给出分析结论、标注图或建议方案后，先通过 `ops_post_message` 与 `ops_upload_artifact` 同步到工单，再调用 `orchestrator_report` 上报 `waiting`（等待复测/反馈）或 `ready`（阶段交付完成），切勿在等待人工确认期间原地空转。
+- 当工单已归档并触发 `kb_summary` 模式时，只需提交结构化知识总结（`ops_submit_knowledge_summary`），禁止再向工单对话追加消息。

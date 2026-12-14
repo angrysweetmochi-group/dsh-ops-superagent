@@ -53,8 +53,7 @@ export function DeploymentPage({ setup, form, accounts: showAccounts }: { setup:
     <Input type="number" min={LIMITS[key].min} max={LIMITS[key].max} step={1} value={draft.value[key]} disabled={!editable}
       onChange={event => draft.edit({ ...draft.value, [key]: event.target.value })} />
   </Field>
-  const feishu = accounts?.feishu ? accounts.feishu.name || accounts.feishu.botId
-    : setup.feishuProblem ? setupText(t, setup.feishuProblem) : t('deploymentFeishuNone')
+  const ops = accounts?.ops
   return <form className="dt-form" onSubmit={event => { void draft.submit(event) }}>
     <Fields disabled={draft.busy}>
       <Hint>{t('deploymentIntro')}</Hint>
@@ -62,8 +61,12 @@ export function DeploymentPage({ setup, form, accounts: showAccounts }: { setup:
         <p className="dt-error" role="status"><SetupMessage problem={setup.problem} lead /></p><CheckSetupButton />
       </div>}
       {showAccounts && <Section title={t('deploymentDerived')} hint={t('deploymentDerivedHint')}>
-        <KeyValues rows={[[t('deploymentRepository'), accounts?.repository ?? '—'],
-          [t('deploymentAgent'), accounts ? `@${accounts.agent}` : '—'], [t('deploymentFeishu'), feishu]]} />
+        <KeyValues rows={[
+          [t('deploymentPlatformUrl'), ops?.baseUrl ?? '—'],
+          [t('deploymentEnvScope'), ops?.envScope ?? '—'],
+          [t('deploymentBotActor'), ops ? `${ops.displayName} (${ops.actorId})` : '—'],
+          [t('deploymentAnalysisHost'), ops?.analysisHost ?? '—'],
+        ]} />
         <Hint>{t('deploymentAccountsWhere')}</Hint>
       </Section>}
       <Section title={t('deploymentMachine')}>
@@ -71,6 +74,10 @@ export function DeploymentPage({ setup, form, accounts: showAccounts }: { setup:
         <div className="dt-field">
           <span className="dt-field-head">{t('deploymentStateDir')}<InfoTip text={t('deploymentStateDirHint')} /></span>
           <span className="dt-mono">{setup.machine.stateDir}</span>
+        </div>
+        <div className="dt-field">
+          <span className="dt-field-head">{t('externalSkillsDir')}</span>
+          <span className="dt-mono">{setup.machine.skillsDir}</span>
         </div>
       </Section>
       <Section title={t('deploymentLimits')} hint={t('deploymentLimitsHint')}>

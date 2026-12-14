@@ -200,7 +200,7 @@ describe('Task 6: OpsWorkOrderSource full lifecycle (pool, messages, hold vs pau
       version: 'v1',
       paused: false,
       evalTimeoutMs: 60_000,
-      gate: () => ({ strength: 'ignore', reason: { code: 'not_allowed' } }),
+      gate: () => ({ admissible: false, reason: 'not_allowed' }),
       revalidate: () => false,
       admitsInferred: () => false,
     }

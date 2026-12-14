@@ -1,6 +1,6 @@
 {
   "meta": {
-    "title": "Superagent",
-    "description": "Watch one GitHub repository, turn authorized requests into Tickets, and execute each in its own DSH Session."
+    "title": "Ops Superagent",
+    "description": "Work-order edition of DSH Superagent: one isolated Worker per work order, scoped leases, zero-resident hold, mandatory closure knowledge summary with redacted context archiving, and local Router chat with shared external Skills."
   }
 }

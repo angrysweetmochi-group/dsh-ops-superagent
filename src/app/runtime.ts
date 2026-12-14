@@ -55,6 +55,7 @@ function readCleanupFlag(flag: Machine['cleanupWorkspaceOnClose']): boolean {
   return typeof flag === 'boolean' ? flag : flag.get()
 }
 
+/** Coordinates the SQLite store, work-order source controller, engine, executor, sessions, and management HTTP routes. */
 export class Runtime extends Service implements SourceHost {
   readonly store: Store
   readonly setup: Setup

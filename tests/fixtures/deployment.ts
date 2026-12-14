@@ -8,12 +8,27 @@ export const reference = <T>(value: T): Volatile<T> & { set(next: T): void } => 
   return { get: () => current as never, set: next => { current = next } }
 }
 export const testMachine = (overrides: Partial<Machine> = {}): Machine => ({
-  stateDir: '/tmp/dsh-superagent-test', promptMaxChars: reference(100000), admissionContextMaxPages: reference(10),
-  admissionContextTimeoutMs: reference(15000), ...overrides,
+  stateDir: '/tmp/dsh-ops-superagent-test',
+  skillsDir: '/tmp/dsh-ops-superagent-test/skills',
+  cleanupWorkspaceOnClose: reference(true),
+  promptMaxChars: reference(100000),
+  admissionContextMaxPages: reference(10),
+  admissionContextTimeoutMs: reference(15000),
+  ...overrides,
 })
 export const testDeployment = (overrides: Partial<Deployment> = {}): Deployment => ({
-  ...testMachine(), repository: 'acme/widgets',
-  github: { cli: '/bin/false', login: 'agent-bot', noreply: '7+agent-bot@users.noreply.github.com' },
-  feishu: { cli: '/bin/false', botId: 'ou_bot', appId: 'cli_bot', brand: 'feishu', name: 'Widgets Bot' },
+  ...testMachine(),
+  ops: {
+    baseUrl: 'https://110.42.211.132:8080/machine-hub/v2',
+    botToken: 'opsbot_test_token_123456',
+    envScope: 'prod',
+    analysisHost: 'AG-07',
+    actorId: 'bot:resolver',
+    username: 'resolver-bot',
+    displayName: 'DSH SuperAgent',
+    hubInstanceId: 'hub-test-01',
+    tlsRejectUnauthorized: true,
+    botRole: 'resolver',
+  },
   ...overrides,
 })

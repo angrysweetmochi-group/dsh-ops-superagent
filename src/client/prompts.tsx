@@ -198,7 +198,7 @@ function FullPrompt({ config, view, dirty, revision, onEdit }: {
   const team = isSkill(target) && Object.hasOwn(preview.config.skills, target.slice(6))
   const parts: { name: string; kind: 'team' | 'fixed' | 'generated'; key?: string; heading?: string; text: string }[] = isSkill(target)
     ? [{ name: target, kind: team ? 'team' : 'fixed', ...team ? {} : { key: target }, text: preview.value.skills[target.slice(6)] ?? '' }]
-    : preview.value.parts[target]
+    : (preview.value.parts[target] ?? [])
   const builtIn = (key: string) => view.parts.find(part => part.key === key)
   return <>
     <div className="dt-subhead">

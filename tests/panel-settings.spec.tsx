@@ -36,25 +36,25 @@ it('saves the Eval block on the Policy settings and the Executor with its execut
   await click(find(zh['promptPart.runtime/work'], '.dt-settings-link'))
   await type(field<HTMLInputElement>(zh.maxWorkers), '5')
   // An empty root uses the default directory, which the field names instead of looking set.
-  expect(field<HTMLInputElement>(zh.executionDirectory).closest('.dt-field')!.querySelector('small')?.textContent).toBe('留空时用 /srv/dsh-superagent/work')
+  expect(field<HTMLInputElement>(zh.executionDirectory).closest('.dt-field')!.querySelector('small')?.textContent).toBe('留空时用 /srv/dsh-ops-superagent/work')
   await type(field<HTMLInputElement>(zh.executionDirectory), '/srv/work')
   // A variable picked from the list goes where the caret is in the prepare command.
   const prepare = field<HTMLTextAreaElement>(zh.prepareCommand)
-  await type(prepare, 'git worktree add ')
-  prepare.setSelectionRange(17, 17)
+  await type(prepare, 'echo ')
+  prepare.setSelectionRange(5, 5)
   await click('可用的环境变量 3')
   expect(all('.dt-table tbody tr').map(row => row.textContent)).toEqual(['DSH_SUPERAGENT_DIR工单的执行目录执行器', 'DSH_SUPERAGENT_NAME工单短名执行器',
-    'DSH_SUPERAGENT_GITHUB_REPOSITORY仓库GitHub · 已关闭'])
+    'DSH_OPS_PLATFORM_URL工单平台地址工单协作平台 (ops-platform-v3)'])
   await click('DSH_SUPERAGENT_DIR')
-  expect(field<HTMLTextAreaElement>(zh.prepareCommand).value).toBe('git worktree add "$DSH_SUPERAGENT_DIR"')
-  await type(field<HTMLInputElement>(zh.blockedCommands), 'gh-personal  gh.other')
+  expect(field<HTMLTextAreaElement>(zh.prepareCommand).value).toBe('echo "$DSH_SUPERAGENT_DIR"')
+  await type(field<HTMLInputElement>(zh.blockedCommands), 'rm-danger  drop-db')
   const [workerProvider, workerModel, effort] = all('.dt-model input')
   await type(workerProvider as HTMLInputElement, 'worker-provider'); await type(workerModel as HTMLInputElement,
     'worker-model'); await type(effort as HTMLInputElement, 'high')
   expect([...document.querySelectorAll('#dt-worker-model-efforts option')].map(option => option.getAttribute('value'))).toEqual(['high'])
   await click(zh.save)
   expect(server.settings.executor).toEqual({ maxWorkers: 5, directory: '/srv/work',
-    prepare: 'git worktree add "$DSH_SUPERAGENT_DIR"', blockedCommands: ['gh-personal', 'gh.other'], model: { provider: 'worker-provider',
+    prepare: 'echo "$DSH_SUPERAGENT_DIR"', blockedCommands: ['rm-danger', 'drop-db'], model: { provider: 'worker-provider',
       model: 'worker-model', reasoningEffort: 'high' } })
   expect(server.requests.filter(request => request.method === 'PUT').map(request => request.path)).toEqual(['settings/eval',
     'settings/executor'])
@@ -62,15 +62,14 @@ it('saves the Eval block on the Policy settings and the Executor with its execut
 
 it('loads configuration history on demand with localized changes, Source field labels and notified Tickets', async () => {
   server.history = { current: 3, policyVersion: 'abcdef1234567890', items: [{ revision: 3, savedAt: '2026-09-22T00:00:00Z',
-    source: 'sync', policyVersion: 'abcdef1234567890', policyChanged: true, notified: [{ id: 't1', title: '修复回归' }], block: 'policy',
-    changes: [{ code: 'mode', from: 'off', to: 'observe' }, { code: 'sourceRowsAdded', source: 'feishu', field: 'allowed', items: ['Bob'],
-      part: true }, { code: 'sourceField', source: 'feishu', field: 'syncChat', from: '', to: 'oc_team', part: true }] }] }
+    source: 'panel', policyVersion: 'abcdef1234567890', policyChanged: true, notified: [{ id: 't1', title: '修复回归' }], block: 'policy',
+    changes: [{ code: 'mode', from: 'off', to: 'observe' }, { code: 'sourceField', source: 'ops', field: 'autoClaimPool', from: false, to: true }] }] }
   await mount()
   await click(zh['tab.eval'])
   await click(find(zh['tab.settings'], '.dt-status-head button'))
   expect(server.requests.some(request => request.path === 'policy/history')).toBe(false)
   await click(zh.configHistory)
-  for (const expected of ['第 3 次保存 · 从群同步', '生成策略版本 abcdef12', '接单模式：关闭 → 仅观察', '飞书 · 能发起工作的飞书用户 新增：Bob', '飞书 · 同步来源群：未设置 → oc_team',
+  for (const expected of ['第 3 次保存 · 管理页', '生成策略版本 abcdef12', '接单模式：关闭 → 仅观察', '默认自动接开放池新工单：否 → 是',
     '因策略变更通知了 1 个进行中的工单：修复回归']) expect(text()).toContain(expected)
 })
 
@@ -101,11 +100,11 @@ it('shows save and discard only while a settings block has edits, at the end of 
   expect(document.activeElement).toBe(workers.form)
   await click(find(zh['term.source'], '.dt-settings-link'))
   expect(all('.dt-savebar')).toHaveLength(0)
-  const github = all('.dt-card').find(card => card.querySelector('.dt-card-title')?.textContent === 'GitHub')!
-  await type(field<HTMLInputElement>('智能体的 GitHub CLI'), 'gh-other')
-  expect(github.lastElementChild!.classList.contains('dt-savebar')).toBe(true)
-  // The agent CLI is read by setup, so the bar warns that saving restarts dsh-superagent and interrupts running work.
-  expect(github.lastElementChild!.textContent).toContain('2 个进行中的派工会中断')
+  const opsCard = all('.dt-card').find(card => card.querySelector('.dt-card-title')?.textContent?.includes('工单协作平台'))!
+  await type(field<HTMLInputElement>('工单平台地址 (HTTPS)'), 'https://ops-new.example/machine-hub/v2')
+  expect(opsCard.lastElementChild!.classList.contains('dt-savebar')).toBe(true)
+  // Platform URL is read by setup, so the bar warns that saving restarts dsh-ops-superagent and interrupts running work.
+  expect(opsCard.lastElementChild!.textContent).toContain('2 个进行中的派工会中断')
 })
 
 it('gives the focus back to the field that had it once a block\'s save ends', async () => {

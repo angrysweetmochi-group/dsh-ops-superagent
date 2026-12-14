@@ -275,7 +275,7 @@ export class DshExecutor implements Executor {
     const agent = this.host.context.agents.get(sessionId)
     if (agent) {
       agent.cancel({ kind: 'user' }, { keepInbox: true })
-      await stopBackground(this.host.context, agent, reason, true).catch(() => {})
+      await stopBackground(this.host.context, sessionId, reason, true).catch(() => {})
     } else {
       await killJobs(this.host.context, sessionId, reason).catch(() => {})
     }

@@ -1,5 +1,5 @@
 /** Loads packaged built-in skill definitions, prompt templates, and operator-installed external skills from disk. */
-import { existsSync, readdirSync, readFileSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync, type Dirent } from 'node:fs'
 import { join } from 'node:path'
 import { packagePath } from '../infra/paths.ts'
 
@@ -54,9 +54,9 @@ export function scanExternalSkills(skillsDir: string): LoadedSkill[] {
   if (!skillsDir || !existsSync(skillsDir)) return []
   const out: LoadedSkill[] = []
   const seen = new Set<string>()
-  let entries: ReturnType<typeof readdirSync>
+  let entries: Dirent<string>[]
   try {
-    entries = readdirSync(skillsDir, { withFileTypes: true })
+    entries = readdirSync(skillsDir, { withFileTypes: true, encoding: 'utf8' })
   } catch {
     return []
   }

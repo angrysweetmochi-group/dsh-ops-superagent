@@ -1,6 +1,6 @@
 {
   "meta": {
-    "title": "Superagent",
-    "description": "监听单个 GitHub 仓库，把获授权的请求转为 Ticket，并在各自的 DSH 会话中执行。"
+    "title": "工单 Superagent",
+    "description": "工业工单专属版 DSH Superagent：单工单独立 Worker、单单作用域租约、挂起零驻留、结案强总结与脱敏上下文归档，并保留本地对话与共享外置 Skill 能力。"
   }
 }

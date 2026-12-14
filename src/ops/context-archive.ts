@@ -94,6 +94,7 @@ function renderBlocks(content: unknown): { text: string; tools: string[] } {
   return { text: parts.join('\n').trim(), tools }
 }
 
+/** Extracts, redacts, archives, and cleans up per-work-order Worker conversation transcripts and workspaces. */
 export class ContextArchiver {
   constructor(
     private readonly ctx: Pick<Context, 'agents' | 'sessionController'>,

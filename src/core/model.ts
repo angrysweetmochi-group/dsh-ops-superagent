@@ -113,7 +113,7 @@ interface Received { source?: string; scope?: Record<string, unknown>; row?: str
  *   what an earlier version recorded instead.
  * `sender` names the allowed sender at acceptance time, and `rules` the rules an assessment matched.
  */
-export type MandateBasis = Received & { sender?: string; rules?: string[] } & (
+export type MandateBasis = Received & { sender?: string; rules?: string[]; meta?: Record<string, unknown> } & (
   | { via: 'addressed'; addressed: 'mention' | 'direct' }
   | { via: 'followup'; authority?: string }
   | { via: 'admission'; cell: AdmissionCell; addressed?: 'mention' | 'direct'; observation?: { mode: AcceptMode } }

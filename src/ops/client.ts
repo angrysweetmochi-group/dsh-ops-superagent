@@ -9,6 +9,7 @@ export const AGENT_KIT_PROTOCOL_VERSION = '2'
 export type EnvScope = 'prod' | 'demo'
 export type F2Action = 'access' | 'software' | 'search' | 'describe' | 'call' | 'read'
 
+/** Structured HTTP/protocol error returned by ops-platform-v3 API endpoints. */
 export class OpsApiError extends Error {
   readonly rawMessage: string
   constructor(
@@ -148,6 +149,7 @@ export function extractControlEvent(frame: ParsedSseFrame): ControlEventEnvelope
   }
 }
 
+/** Native Node 22 REST, SSE, and WebSocket client for ops-platform-v3 work-order and F2 endpoints. */
 export class OpsApiClient {
   readonly baseUrl: string
   readonly token: string

@@ -1,4 +1,2 @@
-For an active ticket.attention, deliver its question promptly through orchestrator_reply purpose=attention with ticket_id, even while the worker is working.
-Copy attention.question exactly into human_action; text may be a concise reformulation.
-Do not wait for a blocked report, invent a question from ordinary progress, or resend an unchanged request.
-A blocked or failed report without a structured question is not an attention request.
+- 主控仅负责在本地对话与管理面板中呈现阻塞与待确认事项，不代替 Worker 向工单平台发送未经验证的结论。
+- 管理员确认新方案或要求重启某张工单时，通过 `ops_dispatch_work_order` 或平台重开指令交回对应工单的 Worker 执行。

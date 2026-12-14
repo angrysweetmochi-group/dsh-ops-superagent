@@ -15,7 +15,7 @@ import { AcknowledgementSchema } from './tools/tool.ts'
 import type { Effects } from './effects.ts'
 
 /** Schema for a short lowercase kebab-case English ticket worktree name (1–4 words, at most 32 characters). */
-export const WorktreeNameSchema = z.string().max(32).regex(/^[a-z]+(?:-[a-z0-9]+){0,3}$/, 'Use 1–4 short English words in lowercase kebab-case, at most 32 characters').describe('Meaningful short English ticket name, e.g. fix-plan-color. Translate Chinese titles into English; no Chinese, pinyin or generic ticket names. 1–4 lowercase words in kebab-case, at most 32 characters.')
+export const WorktreeNameSchema = z.string().max(64).regex(/^[a-z0-9]+(?:-[a-z0-9]+){0,6}$/, 'Use short lowercase kebab-case slug, at most 64 characters').describe('Short lowercase kebab-case ticket/work-order directory slug, e.g. wo-20261214-001.')
 /** Schema for the main Session's proactive candidate assessment decision (`orchestrator_eval_decide`). */
 export const AssessmentSchema = z.object({
   decision: z.enum(['accept', 'ignore', 'unavailable']),
@@ -262,7 +262,7 @@ export class MasterAssessor implements Assessor {
         body = JSON.stringify({ images: references, next_read: next, ...result.body })
       }
       else {
-        throw new UserError('unknownResource', { resource: `${read.resource}:${read.path ?? ''}` })
+        throw new Error(`Unknown resource: ${read.resource}`)
       }
       snapshots.set(cacheKey, body)
       return textPage(read.resource, body, read.offset, 4000)

@@ -46,18 +46,18 @@ it('shows a built-in skill with the CLI notes in the full prompt, editable as a 
   at({ page: 'settings', query: { group: 'prompts' } })
   await mount()
   await click(tab(zh.promptViewFull))
-  await act(async () => { const select = field<HTMLSelectElement>(zh.promptPreviewTarget); select.value = 'skill/github'; select.dispatchEvent(new Event('change', { bubbles: true })) }); await settle()
-  expect(text()).toContain('## CLI usage')
-  expect(all('.dt-preview-part[data-editable] b').map(name => name.textContent)).toEqual([zh['promptPart.skill/github']])
+  await act(async () => { const select = field<HTMLSelectElement>(zh.promptPreviewTarget); select.value = 'skill/ops'; select.dispatchEvent(new Event('change', { bubbles: true })) }); await settle()
+  expect(text()).toContain('## 工具使用注意')
+  expect(all('.dt-preview-part[data-editable] b').map(name => name.textContent)).toEqual([zh['promptPart.skill/ops']])
   await click(tab(zh.promptViewEdit))
-  for (const name of ['Bad Name', 'github']) {
+  for (const name of ['Bad Name', 'ops']) {
     await type(field<HTMLInputElement>(zh.promptAddSkill), name)
     await click(zh.promptAddSkillAction)
     expect(document.querySelector('[role="alert"]')?.textContent).toBe(zh.promptSkillNameInvalid)
   }
   await type(field<HTMLInputElement>(zh.promptAddSkill), 'testing')
   await click(zh.promptAddSkillAction)
-  expect(all('.dt-nav-item').map(item => item.textContent)).toContain('dsh-superagent-testing')
+  expect(all('.dt-nav-item').map(item => item.textContent)).toContain('dsh-ops-superagent-testing')
 })
 
 it('loads all defaults into the draft from the history without saving them', async () => {

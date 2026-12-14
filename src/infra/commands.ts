@@ -8,6 +8,7 @@ import type { Deployment } from '../deployment.ts'
 const exec = promisify(execFile)
 const TIMEOUT_MS = 90_000
 
+/** Error thrown when an external CLI subprocess exits non-zero or is terminated. */
 export class CliError extends Error {
   constructor(message: string, readonly code?: number, readonly exitCode?: number) { super(message) }
 }
@@ -43,6 +44,7 @@ export function validItems<T>(item: z.ZodType<T>, list: readonly unknown[], tall
   return items
 }
 
+/** Runs bounded external commands inside DSH's subprocess runtime with credential isolation. */
 export class Commands {
   constructor(
     private readonly resolved: () => Deployment,

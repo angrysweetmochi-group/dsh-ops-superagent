@@ -46,6 +46,7 @@ function parseDispatchLease(
   }
 }
 
+/** Manages per-work-order scoped `opsworker_...` leases, restart renewals, and `kb_summary` lease transitions. */
 export class WorkerLeaseManager {
   constructor(
     private readonly store: Pick<Store, 'get' | 'set' | 'delete' | 'keys' | 'atomic'>,

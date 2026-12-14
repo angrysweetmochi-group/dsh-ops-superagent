@@ -52,11 +52,11 @@ afterEach(() => { vi.unstubAllGlobals() })
 it('registers a localized main panel, sidebar entry and Plugin Manager row page, and no settings section', () => {
   const { entries, dictionaries, main, nav } = fixture([])
   expect(entries.map(entry => entry.options.name)).toEqual(['main', 'sidebar.panellist', 'plugins.row.config'])
-  expect(entries[2]!.options).toMatchObject({ key: 'dsh-superagent#dsh-superagent', locale: 'dshSuperagent' })
-  expect(Object.keys(dictionaries)).toEqual(['dshSuperagent'])
-  expect(main.options).toMatchObject({ key: 'dsh-superagent', locale: 'dshSuperagent' })
-  expect(nav.options).toMatchObject({ id: 'dsh-superagent', order: 10, locale: 'dshSuperagent' })
-  expect(nav.options.label?.()).toBe('Superagent')
+  expect(entries[2]!.options).toMatchObject({ key: 'dsh-ops-superagent#dsh-ops-superagent', locale: 'dshOpsSuperagent' })
+  expect(Object.keys(dictionaries)).toEqual(['dshOpsSuperagent'])
+  expect(main.options).toMatchObject({ key: 'dsh-ops-superagent', locale: 'dshOpsSuperagent' })
+  expect(nav.options).toMatchObject({ id: 'dsh-ops-superagent', order: 10, locale: 'dshOpsSuperagent' })
+  expect(nav.options.label?.()).toBe('工单 Superagent')
 })
 
 it('opens a listed Session through the workspace from the main panel', async () => {

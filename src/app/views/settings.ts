@@ -1,5 +1,5 @@
 /** Settings view combining versioned configuration blocks, per-source forms and policy metadata, and execution environment details. */
-import { SETUP_FIELDS } from '../../deployment.ts'
+import { SETUP_FIELDS, maskToken } from '../../deployment.ts'
 import { KV } from '../../kv.ts'
 import { policyVersion } from '../../policy.ts'
 import type { SourceRegistry } from '../../sources/registry.ts'
@@ -31,8 +31,11 @@ export function settingsView(store: Store, sources: SourceRegistry, health: Heal
       const kind = sources.kind(instance.kind)
       const problem = problemOf(instance.id, setup)
       const { id, title } = sourceHealth(sources, instance, health)
+      const safeConfig = instance.id === 'ops' && typeof instance.config.botToken === 'string' && instance.config.botToken
+        ? { ...instance.config, botToken: maskToken(instance.config.botToken) }
+        : instance.config
       return { id, kind: instance.kind, title, description: kind?.description ?? { zh: '', en: '' }, installed: instance.installed,
-        value: { enabled: instance.enabled, config: instance.config }, revision: store.blockRevision(`source:${instance.id}`),
+        value: { enabled: instance.enabled, config: safeConfig }, revision: store.blockRevision(`source:${instance.id}`),
         restarts: SETUP_FIELDS[instance.id] ?? [], fields: kind?.fields ?? [], facts: kind?.facts?.(setup.deployment) ?? {},
         labels: store.get(KV.sources.labels(instance.id)) ?? {}, ...problem ? { problem } : {}, ...policyOf(sources, instance.id, health) }
     }),

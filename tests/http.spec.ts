@@ -29,23 +29,23 @@ it('answers each kind of failure with its own status', async () => {
   const saves: unknown[] = []
   const call = serve({
     store: { tickets: { get: () => undefined }, blockRevision: () => 0 },
-    sources: { instances: () => [{ id: 'github' }] },
+    sources: { instances: () => [{ id: 'ops' }] },
     settings: { save: async (...args: unknown[]) => {
       saves.push(args)
       if (args[1] === 'stale') throw new SettingsConflict('Settings changed. Reload before saving.')
       if (args[1] === 'invalid') z.object({ maxWorkers: z.number() }).parse({})
-      if (args[1] === 'refused') throw new SetupError('agentCliUnset')
+      if (args[1] === 'refused') throw new SetupError('opsTokenUnset')
       if (args[1] === 'broken') throw new Error('disk full')
       return { saved: true, revision: 1, restarting: false }
     } },
   })
   expect(await call('PUT', 'settings/executor', { value: 'stale', revision: 0 })).toMatchObject({ status: 409 })
   expect(await call('PUT', 'settings/executor', { value: 'invalid', revision: 0 })).toMatchObject({ status: 400, body: { issues: [{ path: 'maxWorkers' }] } })
-  expect(await call('PUT', 'settings/source:github', { value: 'refused', revision: 0 })).toMatchObject({ status: 400, body: { setup: { code: 'agentCliUnset', place: 'github' } } })
+  expect(await call('PUT', 'settings/source:ops', { value: 'refused', revision: 0 })).toMatchObject({ status: 400, body: { setup: { code: 'opsTokenUnset', place: 'ops' } } })
   expect(await call('PUT', 'settings/executor', { value: 'broken', revision: 0 })).toEqual({ status: 500, body: { error: 'disk full' } })
   // Block names are validated before calling settings.save: reject unknown blocks or non-existent Sources.
   expect(await call('PUT', 'settings/pause', { value: {}, revision: 0 })).toMatchObject({ status: 400 })
-  expect(await call('PUT', 'settings/source:feishu', { value: {}, revision: 0 })).toEqual({ status: 404, body: { error: 'Source not found' } })
+  expect(await call('PUT', 'settings/source:unknown', { value: {}, revision: 0 })).toEqual({ status: 404, body: { error: 'Source not found' } })
   expect(saves).toHaveLength(4)
   expect(await call('POST', 'tickets/t9/retry')).toEqual({ status: 404, body: { error: 'Ticket not found' } })
   expect(await call('GET', 'nothing/here')).toEqual({ status: 404, body: { error: 'Unknown operation' } })

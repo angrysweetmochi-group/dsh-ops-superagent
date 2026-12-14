@@ -16,7 +16,17 @@ import type { EffectKind, EffectPayloads } from './effects.ts'
 import { promptsNotice, settingsNotice, subscriptionNotice } from './notices.ts'
 import type { SettingsVersion, Store } from './store.ts'
 import { Versions } from './versions.ts'
-import { KV, type Key } from '../kv.ts'
+import { KV, family, record, type Key } from '../kv.ts'
+
+const LEGACY_FEISHU = {
+  chats: record<Record<string, boolean>>('feishu-chats'),
+  history: family<string, [chat: string]>('feishu-history:'),
+  topics: family<Record<string, string>, [chat: string]>('feishu-history-threads:'),
+}
+const LEGACY_GITHUB = {
+  retries: record<Record<string, { since: string; pr: boolean }>>('github-retry'),
+  cursor: family<string, [number: number]>('github-cursor:'),
+}
 
 export const SCHEMA_VERSION = 11
 /** The oldest database schema version this build can open and migrate directly. */
@@ -529,19 +539,15 @@ function migrateSourceRecords(store: Store): void {
 }
 /** Convert legacy Feishu topic ID arrays into maps keyed by topic ID with the chat's last recovery timestamp. */
 function feishuTopics(store: Store): void {
-  for (const name of store.keys(KV.feishu.topics)) {
+  for (const name of store.keys(LEGACY_FEISHU.topics)) {
     const topics: unknown = store.get(name)
     if (!Array.isArray(topics)) continue
-    const seen = store.get(KV.feishu.history(name.slice(KV.feishu.topics.prefix.length))) ?? new Date().toISOString()
+    const seen = store.get(LEGACY_FEISHU.history(name.slice(LEGACY_FEISHU.topics.prefix.length))) ?? new Date().toISOString()
     store.set(name, Object.fromEntries(topics.map(id => [String(id), seen])))
   }
 }
-/**
- * Backfill `direct: 'true'` onto Feishu channel addresses from `KV.feishu.chats`, because Feishu `oc_` chat IDs do not
- * distinguish direct messages from group chats on their own.
- */
 function feishuDirectAddresses(store: Store): void {
-  const chats = store.get(KV.feishu.chats) ?? {}
+  const chats = store.get(LEGACY_FEISHU.chats) ?? {}
   const direct = (channel: unknown): channel is ChannelRef => isObject(channel) && channel.source === 'feishu' && isObject(channel.address)
     && chats[String(channel.address.chatId)] === true && channel.address.direct === undefined
   const marked = (channel: ChannelRef): ChannelRef => direct(channel)
@@ -576,21 +582,20 @@ function feishuThreadLinks(store: Store): void {
 function issueSourceRecords(store: Store): void {
   store.db.exec(`UPDATE trigger SET value = json_set(value, '$.source', 'github') WHERE value ->> '$.source' = 'github-issue'`)
   const pending = store.get('github-issue-pending' as Key<Record<string, { number: number; at: string }>>) ?? {}
-  const retries = { ...store.get(KV.github.retries) }
+  const retries = { ...(store.get(LEGACY_GITHUB.retries) ?? {}) }
   for (const { number, at } of Object.values(pending)) {
     if (!(Date.now() - Date.parse(at) < POLL_HORIZON_MS)) continue
     const retry = retries[number]
     retries[number] = { ...retry, since: retry && retry.since < at ? retry.since : at, pr: retry?.pr ?? false }
   }
-  if (Object.keys(retries).length) store.set(KV.github.retries, retries)
+  if (Object.keys(retries).length) store.set(LEGACY_GITHUB.retries, retries)
   const kept = ['github-issue-pending', 'github-issues-since', 'github-issues-started-at', ...store.keys('github-issue-eligibility:')]
   for (const name of kept) store.delete(name)
 }
-/** Consolidate per-issue/PR notification and thread subscription cursors into a single cursor holding the later timestamp. */
 function githubCursors(store: Store): void {
   for (const name of [...store.keys('github-thread:'), ...store.keys('thread-since:github:')]) {
     const at = store.get<string>(name as Key<string>)
-    const cursor = KV.github.cursor(Number(name.slice(name.lastIndexOf(':') + 1)))
+    const cursor = LEGACY_GITHUB.cursor(Number(name.slice(name.lastIndexOf(':') + 1)))
     const current = store.get(cursor)
     if (at && !(current && current >= at)) store.set(cursor, at)
     store.delete(name)

@@ -33,7 +33,7 @@ it('explains what can be searched when nothing matches', async () => {
   await mount()
   await type(field<HTMLInputElement>(zh.searchLabel), 'nothing')
   await act(async () => { field<HTMLInputElement>(zh.searchLabel).closest('form')!.requestSubmit() }); await settle()
-  expect(text()).toContain('没有找到。可以输入触发文字')
+  expect(text()).toContain(zh.searchNone)
 })
 
 it('returns to the exact page after a remount of the main panel', async () => {

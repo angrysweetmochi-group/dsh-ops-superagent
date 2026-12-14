@@ -11,8 +11,11 @@ import { CliError } from './commands.ts'
 /** Reserved commands that cannot be placed in blockedCommands. */
 export const WORKER_COMMANDS: readonly string[] = ['pwsh', 'powershell', 'bash', 'sh', 'node', 'git']
 
-export const workRoot = (stateDir: string): string => join(stateDir, 'work')
-export const defaultSkillsDir = (stateDir: string): string => join(stateDir, 'skills')
+const childDir = (base: string, child: string): string =>
+  base.startsWith('/') ? `${base.replace(/\/+$/, '')}/${child}` : join(base, child)
+
+export const workRoot = (stateDir: string): string => childDir(stateDir, 'work')
+export const defaultSkillsDir = (stateDir: string): string => childDir(stateDir, 'skills')
 
 export function sameDirectory(a: string, b: string): boolean {
   const real = (path: string): string => { try { return realpathSync(path) } catch { return resolve(path) } }
