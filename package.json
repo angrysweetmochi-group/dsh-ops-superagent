@@ -29,7 +29,10 @@
     "prompts",
     "skills",
     "scripts",
-    "examples"
+    "launcher",
+    "DSH工单启动器.vbs",
+    "examples",
+    "docs"
   ],
   "dsh": {
     "bundle": {

@@ -38,24 +38,23 @@ ops-platform-v3 (HTTPS / WSS / SSE)
 └───────────────────────────┴──────────────────────────────┘
 ```
 
-## 快速上手（Windows）
+## 快速上手（Windows 前台 GUI 启动器 · 无需 cmd）
 
-```powershell
-# 1. 从内部 Git 组织克隆并安装依赖、构建产物
-git clone <your-git-org>/dsh-ops-superagent.git
-cd dsh-ops-superagent
-corepack pnpm install
-corepack pnpm check
+1. 克隆仓库并安装/构建（首次部署执行一次，或在启动器界面点击「构建插件」）：
+   ```powershell
+   git clone <your-git-org>/dsh-ops-superagent.git
+   cd dsh-ops-superagent
+   corepack pnpm install
+   corepack pnpm build
+   ```
+2. **双击仓库根目录的 `DSH工单启动器.vbs`**（全程无 cmd 黑框，首次双击自动调用 Windows 内置 `.NET Framework 4.x` 静默编译原生 GUI 程序 `.artifacts\launcher\DshOpsLauncher.exe` 并立即拉起主窗口）：
+   - **完整生命周期管理**：图形化一键「启动 / 重启 / 停止 / 打开 Web 面板 / 初始化 DSH Profile / 一键构建插件 / 创建桌面快捷方式 / Windows 开机自启」；
+   - **无 cmd 壳直启 + Windows Job Object**：直接解析 `dsh` 并托管 `node.exe` 子进程，关闭启动器时由系统内核保证无孤儿残留；
+   - **自动重启看门狗**：支持崩溃指数退避自动重启、稳定运行自动重置计数、连续异常熔断保护、HTTP 健康检查失联自动重启僵死进程，以及系统托盘常驻守护；
+   - **实时彩色日志与快捷目录**：内置实时滚动日志与关键词筛选，一键直达日志文件、`stateDir` 与共享外置 `skillsDir`。
+3. 点击启动器右上角 **「打开 Web 面板」**（默认 `http://127.0.0.1:3082`）→ 左侧「工单 Superagent」→「设置 › 来源」，填入工单平台 HTTPS 地址与 `bot:resolver` 主控令牌即可上线！
 
-# 2. 初始化目录与 DSH Profile（默认 Profile: ops-superagent，端口 3082）
-.\scripts\dsh-ops-superagent.ps1 install -StateDir D:\dsh-ops-state
-
-# 3. 启动服务
-.\scripts\dsh-ops-superagent.ps1 start
-
-# 4. 打开浏览器访问 http://127.0.0.1:3082 -> 左侧「工单 Superagent」-> 设置 › 来源
-#    填入工单平台 HTTPS 地址与 bot:resolver 主控令牌即可上线！
-```
+> 如需在无界面服务器或 CI 中通过命令行控制，仓库同样保留 [scripts/dsh-ops-superagent.ps1](scripts/dsh-ops-superagent.ps1)（Windows）与 [scripts/dsh-ops-superagent](scripts/dsh-ops-superagent)（Linux/macOS）。
 
 ## 文档导航
 

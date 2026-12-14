@@ -54,6 +54,7 @@ describe('documentation and repository hygiene', () => {
       ...entries.map(f => join(ROOT, f)),
       ...walkFiles('src'),
       ...walkFiles('scripts'),
+      ...walkFiles('launcher'),
       ...walkFiles('docs'),
       ...walkFiles('prompts'),
       ...walkFiles('skills'),
