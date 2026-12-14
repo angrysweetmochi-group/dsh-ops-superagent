@@ -14,10 +14,13 @@ export interface PersistedWorkerLease {
   workerSuffix: string
   workerDisplayName: string
   runId: string
+  roundNo?: number
   workerToken: string
   workerRole: 'worker' | 'kb_summary'
   divisionVersion: number
   status: 'active' | 'paused' | 'stopped' | 'completed' | 'revoked'
+  adminOverrideStopped?: boolean
+  removedFromOrder?: boolean
   expiresAt: string
   updatedAt: string
 }

@@ -15,11 +15,22 @@ function isExpiringSoon(expiresAt: string): boolean {
   return Number.isFinite(ts) && ts - Date.now() <= RENEW_SKEW_MS
 }
 
+const NON_FALLBACK_RENEW_CODES = new Set([
+  'admin_override_stop',
+  'agent_must_reinvite',
+  'agent_membership_revoked',
+  'platform_bug_bot_forbidden',
+  'newer_run_exists',
+  'control_halted',
+  'run_stopped_use_restart',
+])
+
 function parseDispatchLease(
   woId: string,
   ticketId: string,
   role: 'worker' | 'kb_summary',
   resp: Record<string, unknown>,
+  fallbackRoundNo?: number,
 ): PersistedWorkerLease {
   const lease = (resp.lease && typeof resp.lease === 'object' ? resp.lease : resp) as Record<string, unknown>
   const run = (resp.run && typeof resp.run === 'object' ? resp.run : {}) as Record<string, unknown>
@@ -29,6 +40,8 @@ function parseDispatchLease(
   }
   const rawDiv = run.division_version ?? resp.division_version ?? lease.division_version ?? 1
   const divisionVersion = typeof rawDiv === 'number' && Number.isFinite(rawDiv) && rawDiv >= 1 ? Math.trunc(rawDiv) : 1
+  const rawRound = run.round_no ?? resp.round_no ?? lease.round_no ?? fallbackRoundNo
+  const roundNo = typeof rawRound === 'number' && Number.isFinite(rawRound) && rawRound >= 1 ? Math.trunc(rawRound) : undefined
   return {
     woId,
     ticketId,
@@ -37,10 +50,13 @@ function parseDispatchLease(
     workerSuffix: String(lease.worker_suffix ?? resp.worker_suffix ?? (role === 'kb_summary' ? 'KB1' : 'W1')).trim(),
     workerDisplayName: String(lease.worker_display_name ?? resp.worker_display_name ?? '').trim(),
     runId: String(run.run_id ?? lease.run_id ?? resp.run_id ?? '').trim(),
+    ...(roundNo !== undefined ? { roundNo } : {}),
     workerToken,
     workerRole: role,
     divisionVersion,
     status: 'active',
+    adminOverrideStopped: false,
+    removedFromOrder: false,
     expiresAt: String(lease.expires_at ?? resp.expires_at ?? '').trim(),
     updatedAt: new Date().toISOString(),
   }
@@ -88,6 +104,19 @@ export class WorkerLeaseManager {
     return this.listAll().filter(row => row.status === 'stopped')
   }
 
+  /**
+   * Lists all non-`kb_summary` leases that are not currently active/paused and have not been removed from
+   * the work order, so host reconciliation detects engineer restarts from `stopped`, `completed`, or `revoked`
+   * (e.g. after offline convergence) states.
+   */
+  listRestartEligible(): PersistedWorkerLease[] {
+    return this.listAll().filter(
+      row => row.workerRole !== 'kb_summary'
+        && !row.removedFromOrder
+        && (row.status === 'stopped' || row.status === 'completed' || row.status === 'revoked'),
+    )
+  }
+
   bindTicket(woId: string, ticketId: string, mode: 'work' | 'kb_summary' = 'work'): void {
     this.store.atomic(() => {
       this.store.set(KV.ops.ticketByWo(woId), ticketId)
@@ -115,7 +144,7 @@ export class WorkerLeaseManager {
   async ensureWorkLease(
     woId: string,
     ticketId: string,
-    opts: { taskScope?: string; workerSuffix?: string; ttlMinutes?: number } = {},
+    opts: { taskScope?: string; workerSuffix?: string; ttlMinutes?: number; targetRunId?: string; reuseExisting?: boolean; roundNo?: number } = {},
     signal?: AbortSignal,
   ): Promise<PersistedWorkerLease> {
     const existing = this.get(woId)
@@ -124,11 +153,50 @@ export class WorkerLeaseManager {
       && existing.workerRole === 'worker'
       && existing.status === 'active'
       && existing.workerToken
+      && (!opts.targetRunId || existing.runId === opts.targetRunId)
       && !isExpiringSoon(existing.expiresAt)
     ) {
       if (existing.ticketId !== ticketId) this.save({ ...existing, ticketId, updatedAt: new Date().toISOString() })
       return this.get(woId)!
     }
+
+    // If an active #W1 lease is merely nearing expiry (and not switching to a new targetRunId), renew it in-place rather than minting a duplicate #W2.
+    if (existing && existing.workerRole === 'worker' && existing.status === 'active' && existing.leaseId && !opts.targetRunId) {
+      try {
+        const extended = await this.masterClient().renewWorker(woId, existing.leaseId, opts.ttlMinutes ?? 180, signal)
+        const nextExpires = String(
+          (extended.lease && typeof extended.lease === 'object' ? (extended.lease as Record<string, unknown>).expires_at : undefined)
+          ?? extended.expires_at
+          ?? existing.expiresAt,
+        ).trim()
+        return this.save({
+          ...existing,
+          ticketId,
+          expiresAt: nextExpires,
+          updatedAt: new Date().toISOString(),
+        })
+      } catch (error) {
+        if (error instanceof OpsApiError && NON_FALLBACK_RENEW_CODES.has(error.code)) {
+          this.recordLeaseGuardError(woId, error)
+          throw error
+        }
+        // Fall through to in-place dispatch-worker renewal reusing the same suffix & runId.
+      }
+      const inPlace = await this.masterClient().dispatchWorker(
+        woId,
+        {
+          workerRole: 'worker',
+          workerSuffix: existing.workerSuffix || opts.workerSuffix || 'W1',
+          taskScope: opts.taskScope ?? `Renewed DSH Worker #${existing.workerSuffix || 'W1'} for ${woId}`,
+          ttlMinutes: opts.ttlMinutes ?? 180,
+          reuseExisting: true,
+          ...(existing.runId ? { targetRunId: existing.runId } : {}),
+        },
+        signal,
+      )
+      return this.save(parseDispatchLease(woId, ticketId, 'worker', inPlace, existing.roundNo))
+    }
+
     const resp = await this.masterClient().dispatchWorker(
       woId,
       {
@@ -136,54 +204,77 @@ export class WorkerLeaseManager {
         workerSuffix: opts.workerSuffix ?? '',
         taskScope: opts.taskScope ?? `DSH Worker for ${woId}`,
         ttlMinutes: opts.ttlMinutes ?? 180,
-        reuseExisting: false,
+        reuseExisting: opts.reuseExisting ?? Boolean(opts.workerSuffix || opts.targetRunId),
+        ...(opts.targetRunId ? { targetRunId: opts.targetRunId } : {}),
       },
       signal,
     )
-    return this.save(parseDispatchLease(woId, ticketId, 'worker', resp))
+    return this.save(parseDispatchLease(woId, ticketId, 'worker', resp, opts.roundNo))
+  }
+
+  private recordLeaseGuardError(woId: string, error: OpsApiError): void {
+    if (error.code === 'admin_override_stop') {
+      this.updateControlState(woId, { status: 'stopped', adminOverrideStopped: true, workerToken: '' })
+    } else if (error.code === 'agent_must_reinvite' || error.code === 'agent_membership_revoked') {
+      this.updateControlState(woId, { status: 'revoked', removedFromOrder: true, workerToken: '' })
+    }
   }
 
   /**
-   * Renews a stopped Worker's lease when an engineer clicks Restart in the workbench (`agent.worker_restart_requested`).
-   * Uses `reuseExisting=true` + `targetRunId` when Role M's compatibility patch is active, and gracefully degrades
-   * to minting a fresh successor lease (`reuseExisting=false`) against unpatched `ops-api` v3.1.0.
+   * Renews an existing Worker's lease in-place when an engineer clicks Restart (`agent.worker_restart_requested`).
+   * Strictly passes `reuse_existing: true`, `worker_suffix`, and `target_run_id` so the server renews `#W1`
+   * on the engineer-created run without spawning `#W2`. Never bypasses `admin_override_stop`,
+   * `agent_must_reinvite`, `platform_bug_bot_forbidden`, or `newer_run_exists` guards.
    */
   async renewForRestart(
     woId: string,
     ticketId: string,
     workerSuffix: string,
     targetRunId?: string,
-    signal?: AbortSignal,
+    signalOrOpts?: AbortSignal | { taskScope?: string; roundNo?: number; signal?: AbortSignal },
+    maybeSignal?: AbortSignal,
   ): Promise<PersistedWorkerLease> {
+    const opts = signalOrOpts && typeof signalOrOpts === 'object' && !('aborted' in signalOrOpts)
+      ? signalOrOpts
+      : {}
+    const signal = maybeSignal ?? (signalOrOpts && 'aborted' in signalOrOpts ? signalOrOpts : opts.signal)
+    const suffix = workerSuffix.trim() || this.get(woId)?.workerSuffix || 'W1'
     try {
       const resp = await this.masterClient().dispatchWorker(
         woId,
         {
           workerRole: 'worker',
-          workerSuffix,
-          taskScope: `Restarted DSH Worker #${workerSuffix || 'W1'} for ${woId}`,
+          workerSuffix: suffix,
+          taskScope: (opts.taskScope ?? `Restarted DSH Worker #${suffix} for ${woId}`).slice(0, 400),
           ttlMinutes: 180,
           reuseExisting: true,
           ...(targetRunId ? { targetRunId } : {}),
         },
         signal,
       )
-      return this.save(parseDispatchLease(woId, ticketId, 'worker', resp))
+      return this.save(parseDispatchLease(woId, ticketId, 'worker', resp, opts.roundNo))
     } catch (error) {
-      const status = error instanceof OpsApiError ? error.status : 0
-      if (status !== 400 && status !== 409 && status !== 422) throw error
-      // Graceful degraded fallback when Role M's 25-line patch is not yet deployed.
-      const fallback = await this.masterClient().dispatchWorker(
-        woId,
-        {
-          workerRole: 'worker',
-          taskScope: `Successor DSH Worker for ${woId}`,
-          ttlMinutes: 180,
-          reuseExisting: false,
-        },
-        signal,
-      )
-      return this.save(parseDispatchLease(woId, ticketId, 'worker', fallback))
+      if (error instanceof OpsApiError) {
+        this.recordLeaseGuardError(woId, error)
+        if (error.status === 403 || NON_FALLBACK_RENEW_CODES.has(error.code)) {
+          throw error
+        }
+        // Only degrade when talking to an ancient pre-patch server that rejects target_run_id (400/422 or legacy 409 lease_not_active).
+        if (error.status === 400 || error.status === 422 || (error.status === 409 && error.code === 'lease_not_active')) {
+          const fallback = await this.masterClient().dispatchWorker(
+            woId,
+            {
+              workerRole: 'worker',
+              taskScope: (opts.taskScope ?? `Successor DSH Worker for ${woId}`).slice(0, 400),
+              ttlMinutes: 180,
+              reuseExisting: false,
+            },
+            signal,
+          )
+          return this.save(parseDispatchLease(woId, ticketId, 'worker', fallback, opts.roundNo))
+        }
+      }
+      throw error
     }
   }
 
@@ -218,7 +309,7 @@ export class WorkerLeaseManager {
 
   updateControlState(
     woId: string,
-    patch: Partial<Pick<PersistedWorkerLease, 'status' | 'divisionVersion' | 'runId'>>,
+    patch: Partial<Pick<PersistedWorkerLease, 'status' | 'divisionVersion' | 'runId' | 'roundNo' | 'adminOverrideStopped' | 'removedFromOrder' | 'workerToken' | 'expiresAt'>>,
   ): PersistedWorkerLease | undefined {
     const current = this.get(woId)
     if (!current) return undefined

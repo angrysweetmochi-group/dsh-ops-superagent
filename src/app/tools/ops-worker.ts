@@ -10,7 +10,7 @@ import { z } from 'zod'
 import type { Ticket } from '../../core/index.ts'
 import { workerSessionId } from '../../executor/dsh.ts'
 import type { PersistedWorkerLease } from '../../kv.ts'
-import type { F2Action } from '../../ops/client.ts'
+import { OpsApiError, type F2Action } from '../../ops/client.ts'
 import type { ContextArchiver } from '../../ops/context-archive.ts'
 import type { WorkerLeaseManager } from '../../ops/leases.ts'
 import { tool, type Tool } from './tool.ts'
@@ -39,16 +39,84 @@ function assertWritableWorkMode(lease: PersistedWorkerLease): void {
   }
 }
 
-function assertF2Allowed(lease: PersistedWorkerLease, requestedDivision?: number): number {
+function assertActiveWorkRun(lease: PersistedWorkerLease, actionLabel: string): void {
   assertWritableWorkMode(lease)
-  if (HALTED_LEASE_STATUSES.has(lease.status)) {
-    throw new Error(`control_halted: 当前 Worker 运行态为 ${lease.status}，已暂停/停止调用 F2 现场机台工具`)
+  if (lease.adminOverrideStopped) {
+    throw new Error(`admin_override_stop: 管理员裁决停止未解除，禁止${actionLabel}，请等待管理员解除后由工程师重新拉起`)
   }
+  if (lease.removedFromOrder) {
+    throw new Error(`agent_must_reinvite: 当前 Worker 已被移出工单，禁止${actionLabel}`)
+  }
+  if (HALTED_LEASE_STATUSES.has(lease.status)) {
+    throw new Error(`control_halted: 当前 Worker 运行态为 ${lease.status}，已暂停/停止${actionLabel}`)
+  }
+}
+
+function assertF2Allowed(lease: PersistedWorkerLease, requestedDivision?: number): number {
+  assertActiveWorkRun(lease, '调用 F2 现场机台工具')
   const bound = lease.divisionVersion
   if (requestedDivision !== undefined && requestedDivision !== bound) {
     throw new Error(`analysis_division_required: F2 调用必须绑定本轮分析启动时的 division_version=${bound}，传入了 ${requestedDivision}`)
   }
   return bound
+}
+
+async function handleToolControlError(
+  host: OpsWorkerToolsHost,
+  woId: string,
+  error: unknown,
+  signal?: AbortSignal,
+): Promise<never> {
+  if (!(error instanceof OpsApiError)) throw error
+  const lease = host.leases.get(woId)
+  if (error.status === 401) {
+    host.leases.updateControlState(woId, { status: 'revoked', workerToken: '' })
+    throw new Error(`lease_revoked (401): 当前工单租约已失效或已被停止/离线收敛吊销，请立即停止操作，勿重试旧令牌。(${error.message})`)
+  }
+  if (error.status === 403 && (error.code === 'agent_membership_revoked' || error.code === 'agent_must_reinvite')) {
+    host.leases.updateControlState(woId, { status: 'revoked', removedFromOrder: true, workerToken: '' })
+    throw new Error(`agent_must_reinvite (403): 当前 Worker 已被移出本工单，禁止继续操作。(${error.message})`)
+  }
+  if (error.status === 409) {
+    const code = error.code.toLowerCase()
+    if (code === 'admin_override_stop') {
+      host.leases.updateControlState(woId, { status: 'stopped', adminOverrideStopped: true })
+      throw new Error(`admin_override_stop (409): 管理员已裁决停止当前轮次，请立即停手等待解除后重拉。(${error.message})`)
+    }
+    if (code === 'control_halted') {
+      let syncedState = String((error.detail as Record<string, unknown> | undefined)?.control_state ?? '').toLowerCase()
+      if (lease?.runId && lease.workerToken) {
+        try {
+          const remote = await host.leases.clientFor(woId).getRunState(lease.runId, signal)
+          const runObj = (remote.run && typeof remote.run === 'object' ? remote.run : remote) as Record<string, unknown>
+          syncedState = String(runObj.status ?? syncedState).toLowerCase()
+          if (Number(runObj.admin_override_stop ?? 0) === 1) {
+            host.leases.updateControlState(woId, { status: 'stopped', adminOverrideStopped: true })
+          }
+        } catch { /* Best-effort sync. */ }
+      }
+      if (syncedState.startsWith('stop')) {
+        host.leases.updateControlState(woId, { status: 'stopped' })
+      } else if (syncedState.startsWith('pause')) {
+        host.leases.updateControlState(woId, { status: 'paused' })
+      }
+      throw new Error(`control_halted (409): 当前轮次已被服务端控制面暂停/停止（${syncedState || 'halted'}），请立刻停止工具调用并等待控制指令/新分工。(${error.message})`)
+    }
+    if (code === 'division_version_conflict' && lease?.runId && lease.workerToken) {
+      try {
+        const remote = await host.leases.clientFor(woId).getRunState(lease.runId, signal)
+        const runObj = (remote.run && typeof remote.run === 'object' ? remote.run : remote) as Record<string, unknown>
+        const nextDiv = Number(runObj.division_version ?? 0)
+        if (Number.isFinite(nextDiv) && nextDiv >= 1) {
+          host.leases.updateControlState(woId, { divisionVersion: Math.trunc(nextDiv) })
+          throw new Error(`division_version_conflict (409): 分工版本已更新为 v${Math.trunc(nextDiv)}（已自动对齐本地版本号），请先调用 ops_get_work_order 核对最新分工后再继续。`)
+        }
+      } catch (inner) {
+        if (inner instanceof Error && inner.message.startsWith('division_version_conflict')) throw inner
+      }
+    }
+  }
+  throw error
 }
 
 function sanitizeFilename(raw: string): string {
@@ -77,7 +145,12 @@ export function opsWorkerTools(host: OpsWorkerToolsHost, ticket: Ticket): Tool[]
       division_version: divisionVersion,
     }
     const client = host.leases.clientFor(woId)
-    const result = await client.callF2(action, payload, signal)
+    let result: Record<string, unknown>
+    try {
+      result = await client.callF2(action, payload, signal)
+    } catch (error) {
+      return await handleToolControlError(host, woId, error, signal)
+    }
     return {
       ...result,
       _untrusted_diagnostic_data: true,
@@ -167,20 +240,28 @@ export function opsWorkerTools(host: OpsWorkerToolsHost, ticket: Ticket): Tool[]
       }).strict(),
       execute: async (args, signal) => {
         const lease = requireLease(host, woId)
-        assertWritableWorkMode(lease)
-        return host.leases.clientFor(woId).reportProgress(
-          lease.runId,
-          {
-            tool_name: args.tool_name,
-            target_name: args.target_name,
-            step: args.step,
-            total: args.total,
-            action_text: args.action_text,
-            completed: args.completed,
-            division_version: lease.divisionVersion,
-          },
-          signal,
-        )
+        assertActiveWorkRun(lease, '上报执行进度')
+        try {
+          const res = await host.leases.clientFor(woId).reportProgress(
+            lease.runId,
+            {
+              tool_name: args.tool_name,
+              target_name: args.target_name,
+              step: args.step,
+              total: args.total,
+              action_text: args.action_text,
+              completed: args.completed,
+              division_version: lease.divisionVersion,
+            },
+            signal,
+          )
+          if (args.completed) {
+            host.leases.markCompleted(woId)
+          }
+          return res
+        } catch (error) {
+          return await handleToolControlError(host, woId, error, signal)
+        }
       },
     }),
 
@@ -196,19 +277,23 @@ export function opsWorkerTools(host: OpsWorkerToolsHost, ticket: Ticket): Tool[]
       }).strict(),
       execute: async (args, signal) => {
         const lease = requireLease(host, woId)
-        assertWritableWorkMode(lease)
-        return host.leases.clientFor(woId).uploadArtifact(
-          lease.runId,
-          args.file_path,
-          {
-            artifactRole: args.artifact_role,
-            sourceBatchId: args.source_batch_id,
-            compareLabel: args.compare_label,
-            note: args.note,
-            divisionVersion: lease.divisionVersion,
-          },
-          signal,
-        )
+        assertActiveWorkRun(lease, '上传分析产物')
+        try {
+          return await host.leases.clientFor(woId).uploadArtifact(
+            lease.runId,
+            args.file_path,
+            {
+              artifactRole: args.artifact_role,
+              sourceBatchId: args.source_batch_id,
+              compareLabel: args.compare_label,
+              note: args.note,
+              divisionVersion: lease.divisionVersion,
+            },
+            signal,
+          )
+        } catch (error) {
+          return await handleToolControlError(host, woId, error, signal)
+        }
       },
     }),
 
@@ -243,9 +328,31 @@ export function opsWorkerTools(host: OpsWorkerToolsHost, ticket: Ticket): Tool[]
       }).strict(),
       execute: async (args, signal) => {
         const lease = requireLease(host, woId)
-        const res = await host.leases.clientFor(woId).ackControl(lease.runId, args, signal)
-        host.leases.updateControlState(woId, { status: args.status })
-        return res
+        try {
+          const res = await host.leases.clientFor(woId).ackControl(lease.runId, args, signal)
+          host.leases.updateControlState(woId, {
+            status: args.status,
+            ...(args.status === 'stopped' ? { workerToken: '' } : {}),
+          })
+          return res
+        } catch (error) {
+          if (error instanceof OpsApiError && error.status === 409 && error.code === 'stop_takes_precedence' && args.status === 'paused') {
+            host.leases.updateControlState(woId, { status: 'stopped' })
+            const stopRes = await host.leases.clientFor(woId).ackControl(
+              lease.runId,
+              {
+                ...args,
+                status: 'stopped',
+                ask_division: false,
+                done_summary: args.done_summary || '检测到停止指令覆盖暂停，已立即确认停止。',
+              },
+              signal,
+            )
+            host.leases.updateControlState(woId, { status: 'stopped', workerToken: '' })
+            return { ...stopRes, upgraded_to_stopped: true }
+          }
+          return await handleToolControlError(host, woId, error, signal)
+        }
       },
     }),
 

@@ -203,4 +203,79 @@ describe('WorkerLeaseManager & ContextArchiver', () => {
     expect(await archiver.cleanupWorkspace(dir, dir)).toBe(false)
     expect(existsSync(dir)).toBe(true)
   })
+
+  it('never falls back to #W2 on admin_override_stop, agent_must_reinvite, or platform_bug_bot_forbidden, and renews expiring #W1 in-place', async () => {
+    const { store } = makeStore()
+    let calls = 0
+    let failMode: 'none' | 'admin_override_stop' | 'agent_must_reinvite' | 'platform_bug_bot_forbidden' = 'none'
+    let renewedInPlace = 0
+    const master = new OpsApiClient({
+      baseUrl: 'https://127.0.0.1:8443/machine-hub/v2',
+      token: 'opsbot_master_secret_999',
+      envScope: 'prod',
+      analysisHost: 'AG-07',
+      fetchImpl: async (url) => {
+        calls++
+        if (String(url).includes('/workers/wl-exp/renew')) {
+          renewedInPlace++
+          return new Response(JSON.stringify({ ok: true, expires_at: new Date(Date.now() + 7200_000).toISOString() }), { status: 200 })
+        }
+        if (failMode === 'admin_override_stop') {
+          return new Response(JSON.stringify({ detail: { code: 'admin_override_stop', message: 'admin locked' } }), { status: 409 })
+        }
+        if (failMode === 'agent_must_reinvite') {
+          return new Response(JSON.stringify({ detail: { code: 'agent_must_reinvite', message: 'removed' } }), { status: 409 })
+        }
+        if (failMode === 'platform_bug_bot_forbidden') {
+          return new Response(JSON.stringify({ detail: { code: 'platform_bug_bot_forbidden', message: 'bug isolated' } }), { status: 403 })
+        }
+        return new Response(JSON.stringify({
+          ok: true,
+          lease_id: 'wl-exp',
+          work_order_id: 'WO-20261214-010',
+          run_id: 'run-wo10-r1',
+          round_no: 1,
+          worker_actor_id: 'worker:WO-20261214-010:W1',
+          worker_suffix: 'W1',
+          worker_display_name: 'DSH SuperAgent #W1',
+          worker_role: 'worker',
+          status: 'active',
+          expires_at: new Date(Date.now() + 60_000).toISOString(), // expiring within 10 min!
+          worker_token_once: 'opsworker_expiring_w1',
+          division_version: 1,
+          run: { run_id: 'run-wo10-r1', round_no: 1, division_version: 1 },
+        }), { status: 200 })
+      },
+    })
+
+    const leases = new WorkerLeaseManager(store, () => master)
+    const first = await leases.ensureWorkLease('WO-20261214-010', 't-10')
+    expect(first.roundNo).toBe(1)
+
+    // Expiring active #W1 renews in-place via /workers/{lease_id}/renew (never spawns #W2)
+    const refreshed = await leases.ensureWorkLease('WO-20261214-010', 't-10')
+    expect(renewedInPlace).toBe(1)
+    expect(refreshed.workerSuffix).toBe('W1')
+
+    // 409 admin_override_stop -> 1 call only (no #W2 fallback), records adminOverrideStopped
+    calls = 0
+    failMode = 'admin_override_stop'
+    await expect(leases.renewForRestart('WO-20261214-010', 't-10', 'W1', 'run-r2')).rejects.toThrow(OpsApiError)
+    expect(calls).toBe(1)
+    expect(leases.get('WO-20261214-010')!.adminOverrideStopped).toBe(true)
+
+    // 409 agent_must_reinvite -> 1 call only (no #W2 fallback), records removedFromOrder & excludes from listRestartEligible
+    calls = 0
+    failMode = 'agent_must_reinvite'
+    await expect(leases.renewForRestart('WO-20261214-010', 't-10', 'W1', 'run-r2')).rejects.toThrow(OpsApiError)
+    expect(calls).toBe(1)
+    expect(leases.get('WO-20261214-010')!.removedFromOrder).toBe(true)
+    expect(leases.listRestartEligible().some(r => r.woId === 'WO-20261214-010')).toBe(false)
+
+    // 403 platform_bug_bot_forbidden -> 1 call only (no #W2 fallback)
+    calls = 0
+    failMode = 'platform_bug_bot_forbidden'
+    await expect(leases.renewForRestart('WO-20261214-010', 't-10', 'W1', 'run-r2')).rejects.toThrow(OpsApiError)
+    expect(calls).toBe(1)
+  })
 })

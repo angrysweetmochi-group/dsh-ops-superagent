@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { Store } from '../src/app/store.ts'
+import { opsWorkerTools } from '../src/app/tools/ops-worker.ts'
 import { Engine, liveTicket, type Policy, type SourceScope } from '../src/core/index.ts'
 import { ticketExecution } from '../src/executor/dsh.ts'
 import { resolveWorkOrderFolderName, sanitizeFolderSegment } from '../src/infra/environment.ts'
@@ -17,6 +18,8 @@ interface MockOrder {
   work_order_id: string
   folder_key?: string
   issue_title: string
+  source_app?: string
+  external_ref?: string
   stage: string
   status: string
   is_demo: number
@@ -53,10 +56,15 @@ describe('Task 6: OpsWorkOrderSource full lifecycle (pool, messages, hold vs pau
       masterClaims: 0,
       masterJoins: 0,
       dispatches: [] as Array<{ woId: string; body: Record<string, unknown> }>,
+      heartbeats: [] as Array<{ runId: string; body: Record<string, unknown> }>,
       acks: [] as Array<{ runId: string; body: Record<string, unknown> }>,
       archives: [] as Array<{ woId: string; body: Record<string, unknown> }>,
       kbSubmits: [] as Array<{ woId: string; body: Record<string, unknown> }>,
     }
+    const ackOverrideStatusByRun = new Map<string, { status: number; code: string }>()
+    const heartbeatOverrideByRun = new Map<string, { status: number; code: string; control_state?: string }>()
+    const progressOverrideByRun = new Map<string, { status: number; code: string }>()
+    const runStateByRun = new Map<string, Record<string, unknown>>()
     let leaseSeq = 0
 
     const srv = createServer((req: IncomingMessage, res: ServerResponse) => {
@@ -77,6 +85,8 @@ describe('Task 6: OpsWorkOrderSource full lifecycle (pool, messages, hold vs pau
           const workOrders = [...orders.values()].filter(o => o.status !== 'closed').map(o => ({
             work_order_id: o.work_order_id,
             ...(o.folder_key ? { folder_key: o.folder_key } : {}),
+            ...(o.source_app ? { source_app: o.source_app } : {}),
+            ...(o.external_ref ? { external_ref: o.external_ref } : {}),
             issue_title: o.issue_title,
             stage: o.stage,
             status: o.status,
@@ -133,6 +143,8 @@ describe('Task 6: OpsWorkOrderSource full lifecycle (pool, messages, hold vs pau
             work_order: {
               work_order_id: order.work_order_id,
               ...(order.folder_key ? { folder_key: order.folder_key } : {}),
+              ...(order.source_app ? { source_app: order.source_app } : {}),
+              ...(order.external_ref ? { external_ref: order.external_ref } : {}),
               issue_title: order.issue_title,
               stage: order.stage,
               status: order.status,
@@ -154,12 +166,41 @@ describe('Task 6: OpsWorkOrderSource full lifecycle (pool, messages, hold vs pau
           })
         }
 
+        const hbMatch = /^\/v3\/agent\/runs\/([^/]+)\/heartbeat$/.exec(path)
+        if (hbMatch) {
+          const runId = decodeURIComponent(hbMatch[1]!)
+          const ov = heartbeatOverrideByRun.get(runId)
+          if (ov) {
+            return json(ov.status, { detail: { code: ov.code, control_state: ov.control_state ?? 'pause_requested', message: ov.code } })
+          }
+          log.heartbeats.push({ runId, body })
+          return json(200, { ok: true, run: { run_id: runId, status: 'running', liveness_state: 'active' } })
+        }
+
+        const progMatch = /^\/v3\/agent\/runs\/([^/]+)\/progress$/.exec(path)
+        if (progMatch) {
+          const runId = decodeURIComponent(progMatch[1]!)
+          const ov = progressOverrideByRun.get(runId)
+          if (ov) return json(ov.status, { detail: { code: ov.code, message: ov.code } })
+          return json(200, { ok: true, run: { run_id: runId, status: body.completed ? 'completed' : 'running' } })
+        }
+
+        const runGetMatch = /^\/v3\/agent\/runs\/([^/]+)$/.exec(path)
+        if (runGetMatch && req.method === 'GET') {
+          const runId = decodeURIComponent(runGetMatch[1]!)
+          return json(200, { ok: true, env_scope: 'prod', run: runStateByRun.get(runId) ?? { run_id: runId, status: 'running', division_version: 1 } })
+        }
+
         const ackMatch = /^\/v3\/agent\/runs\/([^/]+)\/ack$/.exec(path)
         if (ackMatch) {
           if (body.status !== 'paused' && body.status !== 'stopped') {
             return json(422, { detail: 'V3AgentAckRequest.status only accepts paused|stopped' })
           }
           const runId = decodeURIComponent(ackMatch[1]!)
+          const ov = ackOverrideStatusByRun.get(runId)
+          if (ov && body.status === 'paused') {
+            return json(ov.status, { detail: { code: ov.code, message: ov.code } })
+          }
           log.acks.push({ runId, body })
           pendingByActor.set(token, [])
           return json(200, { ok: true })
@@ -263,7 +304,11 @@ describe('Task 6: OpsWorkOrderSource full lifecycle (pool, messages, hold vs pau
       killResidualJobs: async (ticketId) => { killedJobs.push(ticketId) },
     })
 
-    return { dir, store, engine, leases, controller, orders, archiveJobs, pendingByActor, runsByActor, log, started, delivered, halted, killedJobs, activeTurns }
+    return {
+      dir, store, engine, leases, archiver, controller, orders, archiveJobs, pendingByActor, runsByActor,
+      ackOverrideStatusByRun, heartbeatOverrideByRun, progressOverrideByRun, runStateByRun,
+      log, started, delivered, halted, killedJobs, activeTurns,
+    }
   }
 
   it('auto-dispatches open-pool work orders with #W1 (never master /claim or /join) and routes machine/human message deltas', async () => {
@@ -479,5 +524,169 @@ describe('Task 6: OpsWorkOrderSource full lifecycle (pool, messages, hold vs pau
       .toBe('WO-20261212-005__第三方-MES客户端__条码接口504超时')
     expect(sanitizeFolderSegment('CON', 110, 'WO')).toBe('WO')
     expect(sanitizeFolderSegment('../bad/path:name*', 110, 'WO')).toBe('bad_path_name')
+  })
+
+  it('satisfies M-to-D full lifecycle rules: initial/periodic heartbeats, offline_converged stop, stop_takes_precedence, completed/revoked restart with prev_run_id & round_no, member removal, platform-BUG isolation, and 409 division_version self-sync', async () => {
+    const h = await createHarness()
+
+    // 1) Clean platform-BUG work order in /pool & WS is strictly ignored (Section 7)
+    h.orders.set('WO-BUG-CLEAN-001', {
+      work_order_id: 'WO-BUG-CLEAN-001',
+      issue_title: '看板导出按钮异常',
+      source_app: '平台BUG反馈箱',
+      external_ref: 'bug_dispatch:99',
+      stage: 'open',
+      status: 'open',
+      is_demo: 0,
+      messages: [],
+    })
+    h.orders.set('WO-20261214-301', {
+      work_order_id: 'WO-20261214-301',
+      folder_key: 'WO-20261214-301__PYCCD__离线收敛与重拉联测',
+      issue_title: '离线收敛与重拉联测',
+      stage: 'open',
+      status: 'open',
+      is_demo: 0,
+      messages: [],
+    })
+
+    await h.controller.syncOnce()
+    expect(h.leases.ticketIdFor('WO-BUG-CLEAN-001')).toBeUndefined()
+    const ticketId = h.leases.ticketIdFor('WO-20261214-301')!
+    expect(ticketId).toBeTruthy()
+    // Initial liveness heartbeat sent immediately upon dispatch so workbench leaves `waiting_executor` -> `active`
+    expect(h.log.heartbeats.length).toBeGreaterThanOrEqual(1)
+    const run1 = h.leases.get('WO-20261214-301')!.runId
+
+    // Periodic heartbeat sends while active
+    const hbBefore = h.log.heartbeats.length
+    expect(await h.controller.sendActiveHeartbeats()).toBe(1)
+    expect(h.log.heartbeats.length).toBe(hbBefore + 1)
+
+    // 2) `offline_converged: true` (`force-offline-stop`): halts turn, skips /worker-context & /ack, clears dead token, stops ticket
+    const archivesBefore = h.log.archives.length
+    const acksBefore = h.log.acks.length
+    await h.controller.handleControlEvent({
+      seqId: 11,
+      event: 'agent.stop',
+      hubInstanceId: 'hub-mock',
+      envScope: 'prod',
+      runId: run1,
+      workOrderId: 'WO-20261214-301',
+      commandId: '',
+      action: 'stop',
+      data: { offline_converged: true, run_id: run1, worker_suffix: 'W1' },
+    })
+    expect(h.log.archives.length).toBe(archivesBefore)
+    expect(h.log.acks.length).toBe(acksBefore)
+    expect(h.leases.get('WO-20261214-301')!.status).toBe('stopped')
+    expect(h.leases.get('WO-20261214-301')!.workerToken).toBe('')
+    expect(liveTicket(h.store.tickets.get(ticketId)!)).toBe(false)
+
+    // 3) Engineer clicks Restart -> `agent.worker_restart_requested` with exact M payload (`prev_run_id`, `round_no`, `agent_task`, `human_task`, `restarted_by_name`)
+    await h.controller.handleControlEvent({
+      seqId: 12,
+      event: 'agent.worker_restart_requested',
+      hubInstanceId: 'hub-mock',
+      envScope: 'prod',
+      runId: 'run-WO-20261214-301-r2-deadbeef',
+      workOrderId: 'WO-20261214-301',
+      commandId: '',
+      action: 'restart',
+      divisionVersion: 1,
+      data: {
+        work_order_id: 'WO-20261214-301',
+        prev_run_id: run1,
+        run_id: 'run-WO-20261214-301-r2-deadbeef',
+        worker_actor_id: 'worker:WO-20261214-301:W1',
+        worker_suffix: 'W1',
+        action: 'restart',
+        restarted_by: 'human:eng01',
+        restarted_by_name: '程庆宇',
+        division_version: 1,
+        round_no: 2,
+        agent_task: '复核最新日志',
+        human_task: '协同核对结论与后续处理',
+      },
+    })
+    const afterRestart = h.leases.get('WO-20261214-301')!
+    expect(afterRestart.status).toBe('active')
+    expect(afterRestart.runId).toBe('run-WO-20261214-301-r2-deadbeef')
+    expect(afterRestart.roundNo).toBe(2)
+    expect(h.log.dispatches.at(-1)!.body).toMatchObject({
+      reuse_existing: true,
+      worker_suffix: 'W1',
+      target_run_id: 'run-WO-20261214-301-r2-deadbeef',
+      task_scope: '复核最新日志',
+    })
+    // Immediate heartbeat sent on new run_id
+    expect(h.log.heartbeats.at(-1)!.runId).toBe('run-WO-20261214-301-r2-deadbeef')
+    expect(liveTicket(h.store.tickets.get(ticketId)!)).toBe(true)
+
+    // 4) Tool `ops_report_progress` handles `409 division_version_conflict` by syncing latest division_version,
+    //    and `completed: true` transitions local lease to `completed` (eligible for future engineer restart!)
+    const tools = opsWorkerTools(
+      { leases: h.leases, archiver: h.archiver, stateDir: h.dir, cleanupWorkspaceOnClose: () => true },
+      h.store.tickets.get(ticketId)!,
+    )
+    const reportProgTool = tools.find(t => t.name === 'ops_report_progress')!
+    h.progressOverrideByRun.set(afterRestart.runId, { status: 409, code: 'division_version_conflict' })
+    h.runStateByRun.set(afterRestart.runId, { run_id: afterRestart.runId, status: 'running', division_version: 4 })
+    await expect(reportProgTool.execute({ action_text: 'step 1', tool_name: 'DSH-Worker', target_name: '', completed: false }, new AbortController().signal))
+      .rejects.toThrow(/division_version_conflict/)
+    expect(h.leases.get('WO-20261214-301')!.divisionVersion).toBe(4)
+
+    h.progressOverrideByRun.delete(afterRestart.runId)
+    await reportProgTool.execute({ action_text: 'done', tool_name: 'DSH-Worker', target_name: '', completed: true }, new AbortController().signal)
+    expect(h.leases.get('WO-20261214-301')!.status).toBe('completed')
+
+    // 5) Fallback reconciliation detects engineer restart from `completed` state (round_no 3 > round_no 2)
+    h.orders.get('WO-20261214-301')!.runs = [{
+      run_id: 'run-WO-20261214-301-r3-cafebabe',
+      round_no: 3,
+      agent_actor_id: afterRestart.workerActorId,
+      status: 'running',
+      started_by: 'human:eng01',
+      executor_acked_at: null,
+      division_version: 1,
+      agent_task: '二次复测确认',
+    }]
+    await h.controller.syncOnce()
+    expect(h.leases.get('WO-20261214-301')!.status).toBe('active')
+    expect(h.leases.get('WO-20261214-301')!.runId).toBe('run-WO-20261214-301-r3-cafebabe')
+    expect(h.leases.get('WO-20261214-301')!.roundNo).toBe(3)
+
+    // 6) `409 stop_takes_precedence` during `agent.pause` ack upgrades immediately to `stopped` + ack(stopped)
+    const run3 = h.leases.get('WO-20261214-301')!.runId
+    h.ackOverrideStatusByRun.set(run3, { status: 409, code: 'stop_takes_precedence' })
+    await h.controller.handleControlEvent({
+      seqId: 13,
+      event: 'agent.pause',
+      hubInstanceId: 'hub-mock',
+      envScope: 'prod',
+      runId: run3,
+      workOrderId: 'WO-20261214-301',
+      commandId: 'cmd-pause-superseded',
+      action: 'pause',
+      data: { run_id: run3 },
+    })
+    expect(h.log.acks.at(-1)!.body.status).toBe('stopped')
+    expect(h.leases.get('WO-20261214-301')!.status).toBe('stopped')
+    expect(liveTicket(h.store.tickets.get(ticketId)!)).toBe(false)
+
+    // 7) `member_removed_from_order` marks `removedFromOrder: true` and stops restart polling
+    await h.controller.handleControlEvent({
+      seqId: 14,
+      event: 'agent.stop',
+      hubInstanceId: 'hub-mock',
+      envScope: 'prod',
+      runId: run3,
+      workOrderId: 'WO-20261214-301',
+      commandId: 'cmd-remove-1',
+      action: 'stop',
+      data: { run_id: run3, reason: 'member_removed_from_order' },
+    })
+    expect(h.leases.get('WO-20261214-301')!.removedFromOrder).toBe(true)
+    expect(h.leases.listRestartEligible().some(r => r.woId === 'WO-20261214-301')).toBe(false)
   })
 })

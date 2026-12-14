@@ -21,11 +21,12 @@
 
 | 平台指令 / 事件 | 宿主行为 | Worker 行为 |
 |---|---|---|
-| `agent.invited` / 开放池新单 | 签发 `opsworker_...`（`#W1`），不占主控 `/claim` | 唤醒专属 Worker，读取工单与附件开始排查 |
+| `agent.invited` / 开放池新单 | 跳过平台级 BUG 单（`source_app=平台BUG反馈箱` / `bug_dispatch:`）；签发 `opsworker_...`（`#W1`）并**立即发送首次心跳**（后续每 45 秒保活），使工作台即刻变绿 `active` | 唤醒专属 Worker，读取工单与附件开始排查 |
 | 协商挂起（`active_hold`） | 等待当前分析轮自然结束后置为挂起并归档上下文，释放槽位 | 完成本轮回复后立刻 `orchestrator_report(state="waiting")` 并退出 |
-| 硬暂停（`agent.pause`） | 立即取消正在运行的轮次并终止残留后台作业，回执 `ack` | 暂停 F2/写操作直至平台恢复 |
-| 硬停止（`agent.stop`） | 立即终止并停止 Ticket、归档上下文、释放槽位 | 停止推进，保留完整上下文备查 |
-| 平台重开（`restart`） | 复用原工单 Worker 历史会话并续签租约（兼容降级新签） | 读取增量消息继续排查 |
+| 硬暂停（`agent.pause` / `pause_unconfirmed`） | 立即取消正在运行的轮次并终止残留后台作业，存盘并回执 `ack(paused)`；若返回 `409 stop_takes_precedence` 自动升级为 `ack(stopped)` | 暂停进展上报、产物上传与 F2 调用直至平台恢复 |
+| 分工恢复（`agent.division_confirmed`） | 更新本地 `division_version`、**立即发送恢复后首次心跳**，将 `agent_task` / `human_task` 投递给原 Worker | 读取最新分工与版本号继续排查（`409 division_version_conflict` 自动对齐） |
+| 硬停止 / 裁决停止 / 移出工单（`agent.stop`） | 立即终止并停止 Ticket；正常停止存盘并 `ack(stopped)` 后清空旧令牌；**离线收敛停止（`offline_converged: true`）跳过已吊销的归档/ack 直接清空旧令牌并收敛本地状态**；移出工单（`member_removed_from_order`）或管理员裁决锁（`admin_override_stop`）绝不静默续签或新开 `#W2` | 立即停止推进，不再重试已吊销令牌 |
+| 任意停止态重拉（`agent.worker_restart_requested` / 轮询兜底） | 实时解析 `prev_run_id`、`round_no`、`agent_task`、`human_task`、`restarted_by_name`、`folder_key`，并对 `stopped` / `completed` / `revoked`（非移出）租约兜底比对 `round_no`；携带 `reuse_existing: true` + `worker_suffix` + `target_run_id` 原地续签并立即发心跳唤醒原 Worker（历史平台 BUG 单仅在 `started_by=human:*` 时放行） | 复用原会话按新轮次任务范围继续排查 |
 | 归档总结（`work_order.archive_knowledge_summary`） | 强制切换至 `kb_summary` 模式（复用原 Worker，纯人工单则新建 `#KB1`） | 写工具与 F2 硬锁禁止；仅允许只读回溯并调用 `ops_submit_knowledge_summary` |
 
 ## 3. 内置 16 个原生 Worker 工具
@@ -53,5 +54,6 @@
 | `src/app/setup.ts` / `src/deployment.ts` | Windows/POSIX 路径校验、三步启动核验与 `botToken` 脱敏工具 |
 | `src/client/*` | DSH Web 侧边栏管理面板（概览、本地对话入口、来源、工单、提示词、部署） |
 | `prompts/*` & `skills/dsh-ops-workorder/SKILL.md` | 中文化主控/Worker 系统提示词与内置工单技能 |
-| `scripts/dsh-ops-superagent.ps1` | Windows PowerShell 5.1/7 服务管理脚本 |
+| `DSH工单启动器.vbs` / `launcher/windows/*` | Windows 原生前台 GUI 启动器（零 cmd、Job Object 防孤儿、崩溃/失联自动重启与托盘守护） |
+| `scripts/dsh-ops-superagent.ps1` | Windows PowerShell 5.1/7 无界面 CLI 服务管理脚本 |
 | `scripts/dsh-ops-superagent` | Linux/macOS 服务管理脚本 |

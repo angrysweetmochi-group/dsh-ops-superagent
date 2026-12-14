@@ -40,6 +40,15 @@ export const OpsSourceConfigSchema = z.object({
 
 export type OpsSourceConfig = z.infer<typeof OpsSourceConfigSchema>
 
+const HEARTBEAT_INTERVAL_MS = 45_000
+
+/** Client-side defense matching `ops-api/v3_db.py:is_platform_bug_order_row`. */
+export function isPlatformBugOrder(row: Record<string, unknown>): boolean {
+  const app = String(row.source_app ?? '').trim()
+  const extRef = String(row.external_ref ?? '').trim()
+  return app === '平台BUG反馈箱' || extRef.startsWith('bug_dispatch:')
+}
+
 export interface OpsControllerHost {
   readonly store: Pick<Store, 'get' | 'set' | 'delete' | 'keys' | 'tickets' | 'atomic'>
   readonly engine: Pick<EngineForSources, 'dispatchDirect' | 'deliverDirect' | 'wakeForSummary'> & Pick<EngineForPeople, 'stopTicket'>
@@ -120,13 +129,40 @@ export class OpsWorkOrderController {
     woId: string,
     title: string,
     initialText: string,
-    opts: { actorId?: string; human?: boolean; note?: string; triggerKey?: string; folderKey?: string; signal?: AbortSignal } = {},
+    opts: {
+      actorId?: string
+      human?: boolean
+      note?: string
+      triggerKey?: string
+      folderKey?: string
+      reinvite?: boolean
+      workerSuffix?: string
+      targetRunId?: string
+      reuseExisting?: boolean
+      roundNo?: number
+      taskScope?: string
+      signal?: AbortSignal
+    } = {},
   ): Promise<{ woId: string; ticketId: string; leaseId: string; workerSuffix: string; created: boolean }> {
     const existingTicketId = this.host.leases.ticketIdFor(woId)
     if (existingTicketId) {
       const priorLease = this.host.leases.get(woId)
-      if (priorLease?.status === 'stopped') {
-        const renewed = await this.host.leases.renewForRestart(woId, existingTicketId, priorLease.workerSuffix || 'W1', '', opts.signal)
+      if (
+        priorLease
+        && (priorLease.status === 'stopped' || priorLease.status === 'completed' || priorLease.status === 'revoked')
+        && (opts.reinvite || !priorLease.removedFromOrder)
+      ) {
+        if (opts.reinvite && priorLease.removedFromOrder) {
+          this.host.leases.updateControlState(woId, { removedFromOrder: false })
+        }
+        const renewed = await this.host.leases.renewForRestart(
+          woId,
+          existingTicketId,
+          priorLease.workerSuffix || 'W1',
+          '',
+          { taskScope: title, signal: opts.signal },
+        )
+        await this.sendHeartbeat(woId, 'DSH Worker 受邀重新上线', 'DSH-Worker', woId, opts.signal)
         const wakeTrig = this.buildTrigger(
           opts.triggerKey || key('ops', 'reinvite', woId, renewed.runId || String(Date.now())),
           woId,
@@ -177,7 +213,18 @@ export class OpsWorkOrderController {
       )
       // Mint lease BEFORE starting the Worker turn so native ops/F2 tools are immediately authorized on first step!
       const tempTicketId = key('ticket', key('decision', 'direct', trigger.id))
-      const lease = await this.host.leases.ensureWorkLease(woId, tempTicketId, { taskScope: title }, opts.signal)
+      const lease = await this.host.leases.ensureWorkLease(
+        woId,
+        tempTicketId,
+        {
+          taskScope: opts.taskScope ?? title,
+          ...(opts.workerSuffix ? { workerSuffix: opts.workerSuffix } : {}),
+          ...(opts.targetRunId ? { targetRunId: opts.targetRunId } : {}),
+          ...(opts.reuseExisting !== undefined ? { reuseExisting: opts.reuseExisting } : {}),
+          ...(opts.roundNo !== undefined ? { roundNo: opts.roundNo } : {}),
+        },
+        opts.signal,
+      )
       // Seed initial message cursor and resolve exact server `folder_key` so DSH session folder matches vault/<folder_key>/ 1:1.
       let resolvedFolderKey = String(opts.folderKey ?? '').trim()
       try {
@@ -206,6 +253,8 @@ export class OpsWorkOrderController {
       } else {
         this.host.leases.bindTicket(woId, ticket.id, 'work')
       }
+      // Immediately send initial liveness heartbeat so workbench transitions from `waiting_executor` -> green `active`.
+      await this.sendHeartbeat(woId, 'DSH Worker 已接单上线，正在读取工单上下文', 'DSH-Worker', woId, opts.signal)
       return {
         woId,
         ticketId: ticket.id,
@@ -241,18 +290,27 @@ export class OpsWorkOrderController {
         if (!woId) continue
         const itemScope = String(item.env_scope ?? '').trim().toLowerCase()
         if (itemScope ? itemScope !== cfg.envScope : Boolean(item.is_demo) !== wantDemo) continue
+        if (isPlatformBugOrder(item)) continue
         const status = String(item.status ?? '').trim().toLowerCase()
         const stage = String(item.stage ?? '').trim().toLowerCase()
         if (status === 'closed' || status === 'merged' || status === 'cancelled' || stage === 'closed' || stage === 'merged') continue
         if (this.host.leases.ticketIdFor(woId)) continue
         const title = String(item.issue_title ?? woId).trim()
-        const res = await this.ensureDispatchedWorkOrder(
-          woId,
-          title,
-          `开放池新工单 ${woId}（${title}）。请调用 ops_get_work_order 拉取完整信息与附件，开始排查并直接通过 ops_post_message 汇报进展。`,
-          { folderKey: String(item.folder_key ?? '').trim() || undefined, signal },
-        )
-        if (res.created) dispatched++
+        try {
+          const res = await this.ensureDispatchedWorkOrder(
+            woId,
+            title,
+            `开放池新工单 ${woId}（${title}）。请调用 ops_get_work_order 拉取完整信息与附件，开始排查并直接通过 ops_post_message 汇报进展。`,
+            { folderKey: String(item.folder_key ?? '').trim() || undefined, signal },
+          )
+          if (res.created) dispatched++
+        } catch (error) {
+          if (error instanceof OpsApiError && (error.status === 403 || error.code === 'platform_bug_bot_forbidden')) {
+            this.host.logger?.warn('Skipped forbidden open-pool work order %s (%s)', woId, error.code)
+            continue
+          }
+          throw error
+        }
       }
     }
 
@@ -261,32 +319,100 @@ export class OpsWorkOrderController {
       messages += await this.syncWorkOrderMessagesAndHold(lease.woId, lease.ticketId, lease.workerActorId, signal)
     }
 
-    // Reconcile stopped local leases against remote work-order runs so engineer "Restart" works even on unpatched ops-api
-    for (const stoppedLease of this.host.leases.listStopped()) {
-      if (stoppedLease.workerRole === 'kb_summary') continue
-      await this.reconcileStoppedLeaseRestart(stoppedLease.woId, stoppedLease.runId, stoppedLease.workerActorId, stoppedLease.workerSuffix, signal)
+    // Reconcile stopped / completed / revoked local leases against remote work-order runs (fallback for missed SSE restart events)
+    for (const stoppedLease of this.host.leases.listRestartEligible()) {
+      await this.reconcileStoppedLeaseRestart(stoppedLease, signal)
     }
     return { dispatched, messages }
   }
 
-  private async reconcileStoppedLeaseRestart(
+  /**
+   * Sends a single liveness heartbeat (`POST /v3/agent/runs/{run_id}/heartbeat`) for an active Worker lease.
+   * Handles `409 control_halted`, `401` revoked lease, and `403 agent_membership_revoked` deterministically.
+   */
+  async sendHeartbeat(
     woId: string,
-    stoppedRunId: string,
-    workerActorId: string,
-    workerSuffix: string,
+    actionText = '',
+    toolName = 'DSH-Worker',
+    targetName = '',
+    signal?: AbortSignal,
+  ): Promise<boolean> {
+    const lease = this.host.leases.get(woId)
+    if (!lease || lease.workerRole !== 'worker' || lease.status !== 'active' || !lease.runId || !lease.workerToken) {
+      return false
+    }
+    try {
+      await this.host.leases.clientFor(woId).reportHeartbeat(
+        lease.runId,
+        { action_text: actionText, tool_name: toolName, target_name: targetName || woId },
+        signal,
+      )
+      return true
+    } catch (error) {
+      if (error instanceof OpsApiError) {
+        if (error.status === 401) {
+          this.host.leases.updateControlState(woId, { status: 'revoked', workerToken: '' })
+          if (lease.ticketId) await this.host.haltWorkerTurn(lease.ticketId, 'lease_revoked').catch(() => {})
+          return false
+        }
+        if (error.status === 403 && (error.code === 'agent_membership_revoked' || error.code === 'agent_must_reinvite')) {
+          this.host.leases.updateControlState(woId, { status: 'revoked', removedFromOrder: true, workerToken: '' })
+          if (lease.ticketId) {
+            await this.host.haltWorkerTurn(lease.ticketId, 'member_removed_from_order').catch(() => {})
+            const ticket = this.host.store.tickets.get(lease.ticketId)
+            if (ticket && liveTicket(ticket)) this.host.engine.stopTicket(lease.ticketId, 'member_removed_from_order')
+          }
+          return false
+        }
+        if (error.status === 409 && (error.code === 'control_halted' || error.code === 'admin_override_stop')) {
+          // Immediately reconcile authoritative control state so pause/stop/admin-override takes effect without waiting for next poll.
+          await this.pollSingleLeaseControl(lease, signal).catch(() => {})
+          return false
+        }
+      }
+      return false
+    }
+  }
+
+  /** Sends periodic liveness heartbeats (45s cadence < 120s server threshold) for all active Worker leases. */
+  async sendActiveHeartbeats(signal?: AbortSignal): Promise<number> {
+    let sent = 0
+    for (const lease of this.host.leases.listActive()) {
+      if (lease.workerRole !== 'worker' || lease.status !== 'active' || !lease.runId || !lease.workerToken) continue
+      const running = this.host.isTurnRunning(lease.ticketId)
+      const ok = await this.sendHeartbeat(
+        lease.woId,
+        running ? 'DSH Worker 正在执行分析任务' : 'DSH Worker 在线待命（等待新消息或指令）',
+        'DSH-Worker',
+        lease.woId,
+        signal,
+      )
+      if (ok) sent++
+    }
+    return sent
+  }
+
+  private async reconcileStoppedLeaseRestart(
+    lease: ReturnType<WorkerLeaseManager['listRestartEligible']>[number],
     signal?: AbortSignal,
   ): Promise<void> {
+    const { woId, runId: stoppedRunId, workerActorId, workerSuffix, roundNo: lastRoundNo } = lease
     const client = this.host.masterClient()
     if (!client) return
     let detail: Record<string, unknown>
     try {
       detail = await client.getWorkOrder(woId, 0, signal)
-    } catch {
+    } catch (error) {
+      if (error instanceof OpsApiError && error.status === 403 && error.code === 'agent_must_reinvite') {
+        this.host.leases.updateControlState(woId, { status: 'revoked', removedFromOrder: true, workerToken: '' })
+      }
       return
     }
     const wo = (detail.work_order && typeof detail.work_order === 'object' ? detail.work_order : detail) as Record<string, unknown>
     const status = String(wo.status ?? '').trim().toLowerCase()
     if (status === 'closed' || status === 'merged' || status === 'cancelled') return
+    const platformBug = isPlatformBugOrder(wo)
+
     const candidates: Array<Record<string, unknown>> = []
     if (wo.latest_run && typeof wo.latest_run === 'object') candidates.push(wo.latest_run as Record<string, unknown>)
     if (wo.active_run && typeof wo.active_run === 'object') candidates.push(wo.active_run as Record<string, unknown>)
@@ -296,18 +422,38 @@ export class OpsWorkOrderController {
         for (const r of list) if (r && typeof r === 'object') candidates.push(r as Record<string, unknown>)
       }
     }
-    const restartedRun = candidates.find(r => {
+    const eligible = candidates.filter(r => {
       const runId = String(r.run_id ?? '').trim()
       const runStatus = String(r.status ?? '').trim().toLowerCase()
       const actor = String(r.agent_actor_id ?? r.actor_id ?? '').trim()
-      const matchesActor = !actor || actor === workerActorId || actor.startsWith(`worker:${woId}:`) || actor.startsWith(`sim:worker:${woId}:`)
-      return Boolean(runId && runId !== stoppedRunId && runStatus === 'running' && matchesActor)
+      if (!runId || runId === stoppedRunId || runStatus !== 'running') return false
+      if (Number(r.admin_override_stop ?? 0) === 1) return false
+      const matchesActor = !actor
+        || actor === workerActorId
+        || actor === `worker:${woId}:${workerSuffix}`
+        || actor.startsWith(`worker:${woId}:`)
+        || actor.startsWith(`sim:worker:${woId}:`)
+      if (!matchesActor) return false
+      const remoteRound = typeof r.round_no === 'number' && Number.isFinite(r.round_no) ? Math.trunc(r.round_no) : undefined
+      if (lastRoundNo !== undefined && remoteRound !== undefined && remoteRound <= lastRoundNo) return false
+      // Section 7 rule: on historical platform-BUG orders with an existing Worker, only renew when an engineer explicitly restarted (`started_by LIKE 'human:%'`).
+      if (platformBug && !String(r.started_by ?? '').trim().startsWith('human:')) return false
+      return true
     })
-    if (!restartedRun) return
+    if (!eligible.length) return
+    eligible.sort((a, b) => {
+      const ra = typeof a.round_no === 'number' ? a.round_no : 0
+      const rb = typeof b.round_no === 'number' ? b.round_no : 0
+      if (rb !== ra) return rb - ra
+      const aUnacked = a.executor_acked_at == null ? 1 : 0
+      const bUnacked = b.executor_acked_at == null ? 1 : 0
+      return bUnacked - aUnacked
+    })
+    const restartedRun = eligible[0]!
     const newRunId = String(restartedRun.run_id ?? '').trim()
     await this.handleControlEvent({
       seqId: 0,
-      event: 'agent.restart',
+      event: 'agent.worker_restart_requested',
       hubInstanceId: '',
       envScope: this.host.config()?.envScope ?? 'prod',
       runId: newRunId,
@@ -315,7 +461,15 @@ export class OpsWorkOrderController {
       commandId: '',
       action: 'restart',
       divisionVersion: typeof restartedRun.division_version === 'number' ? restartedRun.division_version : undefined,
-      data: { ...restartedRun, worker_suffix: workerSuffix, run_id: newRunId },
+      data: {
+        ...restartedRun,
+        prev_run_id: stoppedRunId,
+        worker_suffix: workerSuffix,
+        run_id: newRunId,
+        restarted_by: String(restartedRun.started_by ?? restartedRun.restarted_by ?? 'engineer'),
+        issue_title: String(wo.issue_title ?? woId),
+        ...(wo.folder_key ? { folder_key: wo.folder_key } : {}),
+      },
     }, signal)
   }
 
@@ -447,57 +601,143 @@ export class OpsWorkOrderController {
   async pollActiveLeaseControls(signal?: AbortSignal): Promise<void> {
     for (const lease of this.host.leases.listActive()) {
       if (lease.workerRole === 'kb_summary') continue
-      let state: Awaited<ReturnType<OpsApiClient['getControlState']>>
-      try {
-        state = await this.host.leases.clientFor(lease.woId).getControlState(signal)
-      } catch (error) {
-        if (error instanceof OpsApiError && error.status === 401) {
-          this.host.leases.updateControlState(lease.woId, { status: 'revoked' })
-        }
-        continue
-      }
+      await this.pollSingleLeaseControl(lease, signal)
+    }
+  }
 
-      for (const cmd of state.pending_commands ?? []) {
-        const cmdId = String(cmd.command_id ?? '').trim()
-        const cmdType = String(cmd.command_type ?? cmd.action ?? '').trim().toLowerCase()
-        if (!cmdId || this.ackedCommands.has(cmdId) || this.inFlightCommands.has(cmdId)) continue
-        const evName = cmdType === 'stop' ? 'agent.stop' : cmdType === 'pause' ? 'agent.pause' : `agent.${cmdType}`
-        await this.handleControlEvent({
-          seqId: 0,
-          event: evName,
-          hubInstanceId: String(state.hub_instance_id ?? ''),
-          envScope: String(state.env_scope ?? ''),
-          runId: String(cmd.run_id ?? lease.runId),
-          workOrderId: String(cmd.work_order_id ?? lease.woId),
-          commandId: cmdId,
-          action: cmdType,
-          divisionVersion: typeof cmd.division_version === 'number' ? cmd.division_version : lease.divisionVersion,
-          data: cmd,
-        }, signal)
-      }
-
-      // Detect remote division_version bump (both when resuming from paused AND while running)
-      const matchingRun = (state.runs ?? []).find(r => String(r.run_id ?? '') === lease.runId)
-      if (matchingRun) {
-        const remoteDiv = Number(matchingRun.division_version ?? lease.divisionVersion)
-        const remoteStatus = String(matchingRun.status ?? '').toLowerCase()
-        const resumedFromPause = remoteStatus === 'running' && lease.status === 'paused' && remoteDiv >= lease.divisionVersion
-        const liveDivisionBump = remoteStatus === 'running' && remoteDiv > lease.divisionVersion
-        if (resumedFromPause || liveDivisionBump) {
-          await this.handleControlEvent({
-            seqId: 0,
-            event: 'agent.division_confirmed',
-            hubInstanceId: String(state.hub_instance_id ?? ''),
-            envScope: String(state.env_scope ?? ''),
-            runId: lease.runId,
-            workOrderId: lease.woId,
-            commandId: '',
-            action: 'division_confirmed',
-            divisionVersion: remoteDiv,
-            data: matchingRun,
-          }, signal)
+  private async pollSingleLeaseControl(
+    lease: ReturnType<WorkerLeaseManager['listActive']>[number],
+    signal?: AbortSignal,
+  ): Promise<void> {
+    if (!lease.workerToken) return
+    let state: Awaited<ReturnType<OpsApiClient['getControlState']>>
+    try {
+      state = await this.host.leases.clientFor(lease.woId).getControlState(signal)
+    } catch (error) {
+      if (error instanceof OpsApiError && error.status === 401) {
+        this.host.leases.updateControlState(lease.woId, { status: 'revoked', workerToken: '' })
+        if (lease.ticketId) await this.host.haltWorkerTurn(lease.ticketId, 'lease_revoked').catch(() => {})
+      } else if (error instanceof OpsApiError && error.status === 403 && (error.code === 'agent_membership_revoked' || error.code === 'agent_must_reinvite')) {
+        this.host.leases.updateControlState(lease.woId, { status: 'revoked', removedFromOrder: true, workerToken: '' })
+        if (lease.ticketId) {
+          await this.host.haltWorkerTurn(lease.ticketId, 'member_removed_from_order').catch(() => {})
+          const ticket = this.host.store.tickets.get(lease.ticketId)
+          if (ticket && liveTicket(ticket)) this.host.engine.stopTicket(lease.ticketId, 'member_removed_from_order')
         }
       }
+      return
+    }
+
+    let handledPauseCmd = false
+    let handledStopCmd = false
+    for (const cmd of state.pending_commands ?? []) {
+      const cmdId = String(cmd.command_id ?? '').trim()
+      const cmdType = String(cmd.command_type ?? cmd.action ?? '').trim().toLowerCase()
+      if (!cmdId || this.ackedCommands.has(cmdId) || this.inFlightCommands.has(cmdId)) continue
+      const evName = cmdType === 'stop' ? 'agent.stop' : cmdType === 'pause' ? 'agent.pause' : `agent.${cmdType}`
+      if (evName === 'agent.pause') handledPauseCmd = true
+      if (evName === 'agent.stop') handledStopCmd = true
+      await this.handleControlEvent({
+        seqId: 0,
+        event: evName,
+        hubInstanceId: String(state.hub_instance_id ?? ''),
+        envScope: String(state.env_scope ?? ''),
+        runId: String(cmd.run_id ?? lease.runId),
+        workOrderId: String(cmd.work_order_id ?? lease.woId),
+        commandId: cmdId,
+        action: cmdType,
+        divisionVersion: typeof cmd.division_version === 'number' ? cmd.division_version : lease.divisionVersion,
+        data: cmd,
+      }, signal)
+    }
+
+    if (handledPauseCmd || handledStopCmd) return
+
+    // Reconcile authoritative run state (`pause_unconfirmed`, `stop_unconfirmed`, `stopped`, `completed`, `admin_override_stop`, division bumps)
+    const freshLease = this.host.leases.get(lease.woId) ?? lease
+    const matchingRun = (state.runs ?? []).find(r => String(r.run_id ?? '') === freshLease.runId)
+    if (!matchingRun) return
+
+    const remoteDiv = Number(matchingRun.division_version ?? freshLease.divisionVersion)
+    const remoteStatus = String(matchingRun.status ?? '').toLowerCase()
+    const adminOverride = Number(matchingRun.admin_override_stop ?? 0) === 1
+
+    if (adminOverride && freshLease.status !== 'stopped') {
+      await this.handleControlEvent({
+        seqId: 0,
+        event: 'agent.stop',
+        hubInstanceId: String(state.hub_instance_id ?? ''),
+        envScope: String(state.env_scope ?? ''),
+        runId: freshLease.runId,
+        workOrderId: freshLease.woId,
+        commandId: '',
+        action: 'stop',
+        data: { ...matchingRun, is_admin_override: true, offline_converged: remoteStatus === 'stopped' },
+      }, signal)
+      return
+    }
+    if (remoteStatus === 'stopped' && freshLease.status !== 'stopped') {
+      await this.handleControlEvent({
+        seqId: 0,
+        event: 'agent.stop',
+        hubInstanceId: String(state.hub_instance_id ?? ''),
+        envScope: String(state.env_scope ?? ''),
+        runId: freshLease.runId,
+        workOrderId: freshLease.woId,
+        commandId: '',
+        action: 'stop',
+        data: { ...matchingRun, offline_converged: true },
+      }, signal)
+      return
+    }
+    if (remoteStatus === 'completed' && freshLease.status !== 'completed') {
+      this.host.leases.markCompleted(freshLease.woId)
+      return
+    }
+    if (!handledStopCmd && (remoteStatus === 'stop_requested' || remoteStatus === 'stop_unconfirmed') && freshLease.status !== 'stopped') {
+      await this.handleControlEvent({
+        seqId: 0,
+        event: 'agent.stop',
+        hubInstanceId: String(state.hub_instance_id ?? ''),
+        envScope: String(state.env_scope ?? ''),
+        runId: freshLease.runId,
+        workOrderId: freshLease.woId,
+        commandId: '',
+        action: 'stop',
+        data: matchingRun,
+      }, signal)
+      return
+    }
+    if (!handledPauseCmd && (remoteStatus === 'pause_requested' || remoteStatus === 'pause_unconfirmed') && freshLease.status !== 'paused') {
+      await this.handleControlEvent({
+        seqId: 0,
+        event: 'agent.pause',
+        hubInstanceId: String(state.hub_instance_id ?? ''),
+        envScope: String(state.env_scope ?? ''),
+        runId: freshLease.runId,
+        workOrderId: freshLease.woId,
+        commandId: '',
+        action: 'pause',
+        data: matchingRun,
+      }, signal)
+      return
+    }
+
+    const resumedFromPause = remoteStatus === 'running' && freshLease.status === 'paused' && remoteDiv >= freshLease.divisionVersion
+    const liveDivisionBump = remoteStatus === 'running' && remoteDiv > freshLease.divisionVersion
+    if (resumedFromPause || liveDivisionBump) {
+      await this.handleControlEvent({
+        seqId: 0,
+        event: 'agent.division_confirmed',
+        hubInstanceId: String(state.hub_instance_id ?? ''),
+        envScope: String(state.env_scope ?? ''),
+        runId: freshLease.runId,
+        workOrderId: freshLease.woId,
+        commandId: '',
+        action: 'division_confirmed',
+        divisionVersion: remoteDiv,
+        data: matchingRun,
+      }, signal)
     }
   }
 
@@ -516,6 +756,7 @@ export class OpsWorkOrderController {
           actorId: String(ev.data.invited_by ?? 'engineer'),
           human: true,
           folderKey: String(ev.data.folder_key ?? '').trim() || undefined,
+          reinvite: true,
           signal,
         },
       )
@@ -530,35 +771,106 @@ export class OpsWorkOrderController {
           const lease = this.host.leases.get(woId)
           const ticketId = lease?.ticketId ?? this.host.leases.ticketIdFor(woId)
           if (!lease || !ticketId) return
+          const targetRunId = ev.runId || lease.runId
           const isStop = ev.event === 'agent.stop'
+          const offlineConverged = Boolean(ev.data.offline_converged)
+          const stopReason = String(ev.data.reason ?? '').trim()
+          const removedFromOrder = isStop && stopReason === 'member_removed_from_order'
+          const isAdminOverride = Boolean(ev.data.is_admin_override) || Number(ev.data.admin_override_stop ?? 0) === 1
+
+          // Deduplicate duplicate offline-converged / stop notifications for an already-stopped run
+          if (isStop && !ev.commandId && (lease.status === 'stopped' || lease.status === 'revoked') && lease.runId === targetRunId) {
+            if (removedFromOrder && !lease.removedFromOrder) {
+              this.host.leases.updateControlState(woId, { status: 'revoked', removedFromOrder: true, workerToken: '' })
+            } else if (isAdminOverride && !lease.adminOverrideStopped) {
+              this.host.leases.updateControlState(woId, { adminOverrideStopped: true, workerToken: '' })
+            }
+            return
+          }
+
           await this.host.haltWorkerTurn(ticketId, ev.event)
-          this.host.leases.updateControlState(woId, { status: isStop ? 'stopped' : 'paused' })
-          try {
-            // V3WorkerContextArchiveRequest.checkpoint_reason accepts Literal["hold", "archive", "handoff", "manual"]
-            await this.host.archiver.archive(woId, isStop ? 'archive' : 'hold', {
-              sessionId: workerSessionId(ticketId),
-              contextSummary: isStop ? '收到工程师停止指令，已保存终止前真实上下文并释放槽位' : '收到工程师暂停指令，已保存暂停检查点并等待新分工',
-              signal,
+
+          // Section 5.3: `force-offline-stop` (`offline_converged: true`) has ALREADY set run='stopped' and revoked the lease.
+          // Do NOT call `/worker-context` or `/ack` with the dead token; immediately clear local state and stop the ticket.
+          if (isStop && offlineConverged) {
+            this.host.leases.updateControlState(woId, {
+              status: removedFromOrder ? 'revoked' : 'stopped',
+              workerToken: '',
+              ...(isAdminOverride ? { adminOverrideStopped: true } : {}),
+              ...(removedFromOrder ? { removedFromOrder: true } : {}),
             })
-          } catch { /* Best-effort archive even if lease is being revoked. */ }
-          if (lease.runId) {
+            if (ev.commandId) this.ackedCommands.add(ev.commandId)
+            const ticket = this.host.store.tickets.get(ticketId)
+            if (ticket && liveTicket(ticket)) this.host.engine.stopTicket(ticketId, 'offline_converged_stop')
+            return
+          }
+
+          let finalStatus: 'paused' | 'stopped' = isStop ? 'stopped' : 'paused'
+          this.host.leases.updateControlState(woId, {
+            status: finalStatus,
+            ...(isAdminOverride ? { adminOverrideStopped: true } : {}),
+            ...(removedFromOrder ? { removedFromOrder: true } : {}),
+          })
+
+          if (lease.workerToken) {
+            try {
+              // V3WorkerContextArchiveRequest.checkpoint_reason accepts Literal["hold", "archive", "handoff", "manual"]
+              await this.host.archiver.archive(woId, isStop ? 'archive' : 'hold', {
+                sessionId: workerSessionId(ticketId),
+                contextSummary: isStop ? '收到工程师停止指令，已保存终止前真实上下文并释放槽位' : '收到工程师暂停指令，已保存暂停检查点并等待新分工',
+                signal,
+              })
+            } catch { /* Best-effort archive even if lease is being revoked. */ }
+          }
+
+          if (targetRunId && lease.workerToken) {
             try {
               await this.host.leases.clientFor(woId).ackControl(
-                lease.runId,
+                targetRunId,
                 {
-                  status: isStop ? 'stopped' : 'paused',
+                  status: finalStatus,
                   command_id: ev.commandId || undefined,
-                  done_summary: isStop ? '已立即中止当前分析并保存上下文检查点。' : '已立即暂停当前分析并释放执行槽位，等待新分工指令。',
-                  ask_division: !isStop,
+                  done_summary: finalStatus === 'stopped'
+                    ? '已立即中止当前分析并保存上下文检查点。'
+                    : '已立即暂停当前分析并释放执行槽位，等待新分工指令。',
+                  ask_division: finalStatus === 'paused',
                 },
                 signal,
               )
-            } catch { /* Already acked or revoked. */ }
+            } catch (error) {
+              // Section 4.3 / 8.2: stop ALWAYS takes precedence over pause (`409 stop_takes_precedence`).
+              if (!isStop && error instanceof OpsApiError && error.status === 409 && error.code === 'stop_takes_precedence') {
+                finalStatus = 'stopped'
+                this.host.leases.updateControlState(woId, { status: 'stopped' })
+                try {
+                  await this.host.leases.clientFor(woId).ackControl(
+                    targetRunId,
+                    {
+                      status: 'stopped',
+                      done_summary: '检测到停止指令覆盖暂停，已立即停止并释放槽位。',
+                      ask_division: false,
+                    },
+                    signal,
+                  )
+                } catch { /* Already stopped/revoked. */ }
+              }
+            }
           }
+
           if (ev.commandId) this.ackedCommands.add(ev.commandId)
-          if (isStop) {
+
+          if (finalStatus === 'stopped') {
+            // Section 5.1: server immediately revokes lease upon `ack(stopped)`; clear dead token locally.
+            this.host.leases.updateControlState(woId, {
+              status: removedFromOrder ? 'revoked' : 'stopped',
+              workerToken: '',
+              ...(isAdminOverride ? { adminOverrideStopped: true } : {}),
+              ...(removedFromOrder ? { removedFromOrder: true } : {}),
+            })
             const ticket = this.host.store.tickets.get(ticketId)
-            if (ticket && liveTicket(ticket)) this.host.engine.stopTicket(ticketId, 'engineer_stop')
+            if (ticket && liveTicket(ticket)) {
+              this.host.engine.stopTicket(ticketId, removedFromOrder ? 'member_removed_from_order' : 'engineer_stop')
+            }
           }
         })
       } finally {
@@ -572,18 +884,29 @@ export class OpsWorkOrderController {
         const lease = this.host.leases.get(woId)
         const ticketId = lease?.ticketId ?? this.host.leases.ticketIdFor(woId)
         if (!lease || !ticketId) return
+        if (lease.adminOverrideStopped || lease.removedFromOrder) return
         const nextDiv = ev.divisionVersion ?? Number(ev.data.division_version ?? lease.divisionVersion + 1)
         if (lease.status === 'active' && nextDiv <= lease.divisionVersion) return
         this.host.leases.updateControlState(woId, { status: 'active', divisionVersion: nextDiv })
-        const divisionText = String(ev.data.division_text ?? ev.data.note ?? '工程师已确认最新分工，请继续处理。').trim()
+        // Section 4.4: server resets `executor_acked_at = NULL` on /division resume; send immediate heartbeat so card turns green.
+        await this.sendHeartbeat(woId, `已确认分工 (v${nextDiv})，恢复分析执行`, 'DSH-Worker', woId, signal)
+        const agentTask = String(ev.data.agent_task ?? '').trim()
+        const humanTask = String(ev.data.human_task ?? '').trim()
+        const divisionText = String(ev.data.division_text ?? ev.data.note ?? '').trim()
+        const summaryLines = [
+          `[分工已更新 division_version=${nextDiv}]`,
+          agentTask ? `Agent 任务范围：${agentTask}` : '',
+          humanTask ? `工程师协同分工：${humanTask}` : '',
+          divisionText || (!agentTask && !humanTask ? '工程师已确认最新分工，请继续处理。' : ''),
+        ].filter(Boolean).join('\n')
         const trig = this.buildTrigger(
           key('ops', 'division', woId, String(nextDiv), String(ev.seqId || Date.now())),
           woId,
           String(ev.data.engineer_id ?? 'engineer'),
           true,
-          `[分工已更新 division_version=${nextDiv}] ${divisionText}`,
+          summaryLines,
           new Date().toISOString(),
-          { divisionVersion: nextDiv },
+          { divisionVersion: nextDiv, ...(agentTask ? { agentTask } : {}), ...(humanTask ? { humanTask } : {}) },
         )
         this.host.engine.deliverDirect(ticketId, trig, `division_version=${nextDiv}`)
       })
@@ -592,31 +915,109 @@ export class OpsWorkOrderController {
 
     if (ev.event === 'agent.worker_restart_requested' || ev.event === 'agent.restart') {
       await this.withWoLock(woId, async () => {
+        const currentLease = this.host.leases.get(woId)
         const ticketId = this.host.leases.ticketIdFor(woId)
-        const suffix = String(ev.data.worker_suffix ?? this.host.leases.get(woId)?.workerSuffix ?? 'W1').trim()
+        const suffix = String(ev.data.worker_suffix ?? currentLease?.workerSuffix ?? 'W1').trim() || 'W1'
         const targetRunId = ev.runId || String(ev.data.run_id ?? '').trim()
+        const prevRunId = String(ev.data.prev_run_id ?? '').trim()
+        const roundNo = typeof ev.data.round_no === 'number' && Number.isFinite(ev.data.round_no)
+          ? Math.trunc(ev.data.round_no)
+          : undefined
+        const agentTask = String(ev.data.agent_task ?? '').trim()
+        const humanTask = String(ev.data.human_task ?? '').trim()
+        const restartedBy = String(ev.data.restarted_by ?? 'engineer').trim()
+        const restartedByName = String(ev.data.restarted_by_name ?? restartedBy).trim()
+        const reason = String(ev.data.reason ?? '').trim()
+
+        // Deduplicate if this exact restarted run_id is already active on a valid lease
+        if (currentLease && currentLease.status === 'active' && targetRunId && currentLease.runId === targetRunId && currentLease.workerToken) {
+          return
+        }
+
         if (ticketId) {
-          const renewed = await this.host.leases.renewForRestart(woId, ticketId, suffix, targetRunId, signal)
+          let renewed: Awaited<ReturnType<WorkerLeaseManager['renewForRestart']>>
+          try {
+            renewed = await this.host.leases.renewForRestart(
+              woId,
+              ticketId,
+              suffix,
+              targetRunId,
+              {
+                taskScope: agentTask || `Restarted DSH Worker #${suffix} for ${woId}`,
+                roundNo,
+                signal,
+              },
+            )
+          } catch (error) {
+            if (error instanceof OpsApiError && (error.status === 403 || error.status === 409)) {
+              this.host.logger?.warn('Restart renewal for %s refused by server (%d %s): %s', woId, error.status, error.code, error.message)
+              return
+            }
+            throw error
+          }
           if (ev.divisionVersion && ev.divisionVersion > renewed.divisionVersion) {
             this.host.leases.updateControlState(woId, { divisionVersion: ev.divisionVersion })
           }
+          // Section 6.3 step 4: immediately report liveness heartbeat on new run_id so workbench switches from `waiting_executor` -> green `active`.
+          await this.sendHeartbeat(woId, agentTask ? `新一轮任务已拉起：${agentTask}` : '新一轮 Worker 已续签上线', 'DSH-Worker', woId, signal)
+
+          const wakeLines = [
+            `工程师 ${restartedByName} 已重新拉起本工单 Worker（#${renewed.workerSuffix}${roundNo ? ` · 第 ${roundNo} 轮` : ''}，新租约已续签，run_id=${renewed.runId}${prevRunId ? `，接续自 ${prevRunId}` : ''}）。`,
+            agentTask ? `本轮 Agent 任务范围：${agentTask}` : '',
+            humanTask ? `本轮工程师分工：${humanTask}` : '',
+            reason ? `重拉说明：${reason}` : '',
+            '请先调用 ops_get_work_order 核对最新工单状态与分工后继续处理。',
+          ].filter(Boolean).join('\n')
+
           const trig = this.buildTrigger(
-            key('ops', 'restart', woId, targetRunId || String(Date.now())),
+            key('ops', 'restart', woId, targetRunId || renewed.runId || String(Date.now())),
             woId,
-            String(ev.data.restarted_by ?? 'engineer'),
+            restartedBy,
             true,
-            `工程师已重新拉起本工单 Worker（#${renewed.workerSuffix}，新租约已续签）。请调用 ops_get_work_order 查看最新说明后继续处理。`,
+            wakeLines,
             new Date().toISOString(),
-            { restarted: true, runId: renewed.runId },
+            {
+              restarted: true,
+              runId: renewed.runId,
+              ...(prevRunId ? { prevRunId } : {}),
+              ...(roundNo !== undefined ? { roundNo } : {}),
+              ...(agentTask ? { agentTask } : {}),
+              ...(humanTask ? { humanTask } : {}),
+            },
           )
           this.host.engine.wakeForSummary(ticketId, trig, 'engineer_restart')
         } else {
-          await this.ensureDispatchedWorkOrder(
-            woId,
-            String(ev.data.issue_title ?? woId),
-            `工单 ${woId} 已重新拉起，请接手处理。`,
-            { folderKey: String(ev.data.folder_key ?? '').trim() || undefined, signal },
-          )
+          // Fresh local state taking over an existing server-restarted Worker (e.g. after host migration or historical platform-BUG order restart):
+          // pass workerSuffix + targetRunId + reuseExisting=true so server renews #W1 on the engineer-restarted run directly!
+          try {
+            await this.ensureDispatchedWorkOrder(
+              woId,
+              String(ev.data.issue_title ?? woId),
+              [
+                `工程师 ${restartedByName} 已重新拉起工单 ${woId}（#${suffix}${roundNo ? ` · 第 ${roundNo} 轮` : ''}，run_id=${targetRunId}${prevRunId ? `，接续自 ${prevRunId}` : ''}）。`,
+                agentTask ? `本轮 Agent 任务范围：${agentTask}` : '',
+                humanTask ? `本轮工程师分工：${humanTask}` : '',
+                '请调用 ops_get_work_order 拉取最新上下文并开始处理。',
+              ].filter(Boolean).join('\n'),
+              {
+                actorId: restartedBy,
+                human: true,
+                folderKey: String(ev.data.folder_key ?? '').trim() || undefined,
+                workerSuffix: suffix,
+                targetRunId: targetRunId || undefined,
+                reuseExisting: true,
+                roundNo,
+                taskScope: agentTask || `Restarted DSH Worker #${suffix} for ${woId}`,
+                signal,
+              },
+            )
+          } catch (error) {
+            if (error instanceof OpsApiError && (error.status === 403 || error.status === 409)) {
+              this.host.logger?.warn('Fresh restart takeover for %s refused by server (%d %s): %s', woId, error.status, error.code, error.message)
+              return
+            }
+            throw error
+          }
         }
       })
       return
@@ -662,13 +1063,21 @@ export class OpsWorkOrderController {
     if (ev.event === 'work_order.created' && cfg?.autoClaimPool) {
       const woId = String(ev.data.work_order_id ?? '').trim()
       if (!woId || (Boolean(ev.data.is_demo) && cfg.envScope === 'prod')) return
+      if (isPlatformBugOrder(ev.data)) return
       const title = String(ev.data.issue_title ?? woId).trim()
-      await this.ensureDispatchedWorkOrder(
-        woId,
-        title,
-        `新工单 ${woId}（${title}）已创建。请调用 ops_get_work_order 拉取完整信息并开始排查。`,
-        { folderKey: String(ev.data.folder_key ?? '').trim() || undefined, signal },
-      )
+      try {
+        await this.ensureDispatchedWorkOrder(
+          woId,
+          title,
+          `新工单 ${woId}（${title}）已创建。请调用 ops_get_work_order 拉取完整信息并开始排查。`,
+          { folderKey: String(ev.data.folder_key ?? '').trim() || undefined, signal },
+        )
+      } catch (error) {
+        if (error instanceof OpsApiError && (error.status === 403 || error.code === 'platform_bug_bot_forbidden')) {
+          return
+        }
+        throw error
+      }
     }
   }
 
@@ -952,6 +1361,7 @@ async function watchSyncAndControl(ctx: Context, source: SourceContext, signal: 
   await source.ready
   if (!source.configured()) { source.report('ops', health('paused', 'setupPending')); return }
   let lastFullSync = 0
+  let lastHeartbeat = 0
   let failures = 0
   while (!signal.aborted) {
     const cfg = source.config<OpsSourceConfig>('ops')
@@ -964,6 +1374,10 @@ async function watchSyncAndControl(ctx: Context, source: SourceContext, signal: 
     try {
       await opsController.pollActiveLeaseControls(signal)
       const nowMs = Date.now()
+      if (nowMs - lastHeartbeat >= HEARTBEAT_INTERVAL_MS) {
+        await opsController.sendActiveHeartbeats(signal)
+        lastHeartbeat = nowMs
+      }
       if (nowMs - lastFullSync >= cfg.pollSeconds * 1000) {
         const stats = await opsController.syncOnce(signal)
         const kbCount = await opsController.reconcilePendingArchives(signal)

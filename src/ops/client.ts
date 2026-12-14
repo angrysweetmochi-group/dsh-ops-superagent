@@ -135,6 +135,9 @@ export function extractControlEvent(frame: ParsedSseFrame): ControlEventEnvelope
   const seqId = Number.isFinite(parsedSeq) && parsedSeq > 0 ? Math.trunc(parsedSeq) : 0
   const rawDiv = inner.division_version ?? payload.division_version
   const divisionVersion = typeof rawDiv === 'number' && Number.isFinite(rawDiv) ? rawDiv : undefined
+  const mergedData: Record<string, unknown> = Object.keys(inner).length
+    ? { ...payload, ...inner }
+    : payload
   return {
     seqId,
     event,
@@ -145,7 +148,7 @@ export function extractControlEvent(frame: ParsedSseFrame): ControlEventEnvelope
     commandId: String(inner.command_id ?? payload.command_id ?? '').trim(),
     action: String(inner.action ?? inner.command_type ?? payload.action ?? payload.command_type ?? '').trim().toLowerCase(),
     ...(divisionVersion !== undefined ? { divisionVersion } : {}),
-    data: Object.keys(inner).length ? inner : payload,
+    data: mergedData,
   }
 }
 
@@ -363,6 +366,25 @@ export class OpsApiClient {
     })
   }
 
+  reportHeartbeat(
+    runId: string,
+    payload: {
+      action_text?: string
+      tool_name?: string
+      target_name?: string
+    } = {},
+    signal?: AbortSignal,
+  ) {
+    return this.request<Record<string, unknown>>('POST', `/v3/agent/runs/${encodeURIComponent(runId)}/heartbeat`, {
+      body: {
+        action_text: (payload.action_text ?? '').slice(0, 400),
+        tool_name: (payload.tool_name ?? 'DSH-Worker').slice(0, 80),
+        target_name: (payload.target_name ?? '').slice(0, 200),
+      },
+      signal,
+    })
+  }
+
   reportProgress(
     runId: string,
     payload: {
@@ -502,6 +524,14 @@ export class OpsApiClient {
       'POST',
       `/v3/work-orders/${encodeURIComponent(woId)}/workers/${encodeURIComponent(leaseId)}/revoke`,
       { body: { reason }, signal },
+    )
+  }
+
+  renewWorker(woId: string, leaseId: string, extendMinutes = 180, signal?: AbortSignal) {
+    return this.request<Record<string, unknown>>(
+      'POST',
+      `/v3/work-orders/${encodeURIComponent(woId)}/workers/${encodeURIComponent(leaseId)}/renew`,
+      { body: { extend_minutes: Math.max(10, Math.min(1440, Math.trunc(extendMinutes))) }, signal },
     )
   }
 
