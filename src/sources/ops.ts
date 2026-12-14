@@ -1,0 +1,803 @@
+/**
+ * First-class `ops` Source for ops-platform-v3 (`ops-api` v3.1.0+):
+ * - Maintains 1 master `/bots/ws` WebSocket (green online presence + durable `bot_event_outbox` replay)
+ * - Maintains 1 master `/v3/agent/stream` SSE stream (real-time invites, restarts, and closure summaries)
+ * - Runs host-side incremental message sync & active-lease control polling (ZERO background `ctx.jobs` in Workers)
+ * - Enforces single-order `opsworker_...` lease isolation, negotiated `hold` idle checkpointing,
+ *   hard `agent.pause`/`agent.stop` turn cancellation, and mandatory `kb_summary` dual archiving.
+ */
+import type { Context } from '@deepseek-ai/cordis'
+import { setTimeout as delay } from 'node:timers/promises'
+import { z } from 'zod'
+import {
+  key,
+  liveTicket,
+  type EngineForSources,
+  type EngineForPeople,
+  type OutboundMessage,
+  type Trigger,
+} from '../core/index.ts'
+import type { Store } from '../app/store.ts'
+import { workerSessionId } from '../executor/dsh.ts'
+import { KV } from '../kv.ts'
+import { OpsApiError, type BotWsEvent, type ControlEventEnvelope, type OpsApiClient } from '../ops/client.ts'
+import type { ContextArchiver } from '../ops/context-archive.ts'
+import type { WorkerLeaseManager } from '../ops/leases.ts'
+import { health, sourceContext, type SourceContext } from './host.ts'
+import type { SourceKind } from './kind.ts'
+
+export const OpsSourceConfigSchema = z.object({
+  baseUrl: z.string().trim().default('https://110.42.211.132:8080/machine-hub/v2'),
+  botToken: z.string().trim().default(''),
+  envScope: z.enum(['prod', 'demo']).default('prod'),
+  analysisHost: z.string().trim().default(''),
+  autoClaimPool: z.boolean().default(true),
+  pollSeconds: z.number().int().min(5).max(300).default(15),
+  controlPollSeconds: z.number().int().min(2).max(60).default(5),
+  cleanupWorkspaceOnClose: z.boolean().default(true),
+  tlsRejectUnauthorized: z.boolean().default(true),
+}).strict()
+
+export type OpsSourceConfig = z.infer<typeof OpsSourceConfigSchema>
+
+function safeWorktreeSlug(woId: string): string {
+  const clean = woId.toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '')
+  return (clean || 'work-order').slice(0, 48)
+}
+
+export interface OpsControllerHost {
+  readonly store: Pick<Store, 'get' | 'set' | 'delete' | 'keys' | 'tickets' | 'atomic'>
+  readonly engine: Pick<EngineForSources, 'dispatchDirect' | 'deliverDirect' | 'wakeForSummary'> & Pick<EngineForPeople, 'stopTicket'>
+  readonly leases: WorkerLeaseManager
+  readonly archiver: ContextArchiver
+  masterClient(): OpsApiClient | undefined
+  config(): OpsSourceConfig | undefined
+  isTurnRunning(ticketId: string): boolean
+  haltWorkerTurn(ticketId: string, reason: string): Promise<void>
+  killResidualJobs(ticketId: string): Promise<void>
+  logger?: { info(msg: string, ...args: unknown[]): void; warn(msg: string, ...args: unknown[]): void }
+}
+
+/**
+ * Pure, unit-testable orchestrator controller for the `ops` work-order Source.
+ */
+export class OpsWorkOrderController {
+  /** Tracks work orders currently in negotiated `active_hold` (`status === 'active'`), mapped to hold reason/token. */
+  private readonly activeHolds = new Map<string, string>()
+  private readonly ackedCommands = new Set<string>()
+  private readonly inflightWo = new Set<string>()
+
+  constructor(private readonly host: OpsControllerHost) {}
+
+  private buildTrigger(
+    id: string,
+    woId: string,
+    actorId: string,
+    human: boolean,
+    text: string,
+    at: string,
+    extraMeta: Record<string, unknown> = {},
+  ): Trigger {
+    const baseUrl = this.host.config()?.baseUrl ?? ''
+    return {
+      id,
+      source: 'ops',
+      threads: [{ source: 'ops', id: woId }],
+      actor: { source: 'ops', id: actorId || 'ops-platform' },
+      human,
+      addressed: 'direct',
+      at: at || new Date().toISOString(),
+      text,
+      channel: {
+        source: 'ops',
+        thread: `ops:${woId}`,
+        address: { workOrderId: woId, ...(baseUrl ? { url: `${baseUrl}/workbench?wo=${encodeURIComponent(woId)}` } : {}) },
+      },
+      ...(baseUrl ? { url: `${baseUrl}/workbench?wo=${encodeURIComponent(woId)}` } : {}),
+      meta: { workOrderId: woId, ...extraMeta },
+    }
+  }
+
+  /**
+   * Deterministically ensures a work order has both a dedicated Ticket (`worker-<ticketId>`)
+   * and an active scoped `opsworker_...` lease. Never calls `/claim` or `/join` as master bot.
+   */
+  async ensureDispatchedWorkOrder(
+    woId: string,
+    title: string,
+    initialText: string,
+    opts: { actorId?: string; human?: boolean; note?: string; triggerKey?: string; signal?: AbortSignal } = {},
+  ): Promise<{ woId: string; ticketId: string; leaseId: string; workerSuffix: string; created: boolean }> {
+    const existingTicketId = this.host.leases.ticketIdFor(woId)
+    if (existingTicketId) {
+      const existingLease = await this.host.leases.ensureWorkLease(woId, existingTicketId, { taskScope: title }, opts.signal)
+      return {
+        woId,
+        ticketId: existingTicketId,
+        leaseId: existingLease.leaseId,
+        workerSuffix: existingLease.workerSuffix,
+        created: false,
+      }
+    }
+    if (this.inflightWo.has(woId)) {
+      const lease = this.host.leases.get(woId)
+      return {
+        woId,
+        ticketId: lease?.ticketId ?? '',
+        leaseId: lease?.leaseId ?? '',
+        workerSuffix: lease?.workerSuffix ?? 'W1',
+        created: false,
+      }
+    }
+    this.inflightWo.add(woId)
+    try {
+      const trigger = this.buildTrigger(
+        opts.triggerKey || key('ops', 'dispatch', woId),
+        woId,
+        opts.actorId || 'ops-platform',
+        opts.human ?? true,
+        initialText || `新工单 ${woId}：${title}。请调用 ops_get_work_order 获取完整上下文并开始处理。`,
+        new Date().toISOString(),
+        { dispatch: true },
+      )
+      // Mint lease BEFORE starting the Worker turn so native ops/F2 tools are immediately authorized on first step!
+      const tempTicketId = key('ticket', key('decision', 'direct', trigger.id))
+      const lease = await this.host.leases.ensureWorkLease(woId, tempTicketId, { taskScope: title }, opts.signal)
+      // Seed initial message cursor so pre-existing opening messages are read cleanly via ops_get_work_order
+      // rather than double-triggered as follow-ups in the same sync tick.
+      try {
+        const initDetail = await this.host.leases.clientFor(woId).getWorkOrder(woId, 0, opts.signal)
+        const initMsgs = Array.isArray(initDetail.messages) ? (initDetail.messages as Array<Record<string, unknown>>) : []
+        const initMaxSeq = initMsgs.reduce((acc, m) => Math.max(acc, Number(m.seq ?? 0) || 0), 0)
+        if (initMaxSeq > 0) this.host.store.set(KV.ops.lastSeqByWo(woId), initMaxSeq)
+      } catch { /* Initial cursor defaults to 0 if detail fetch fails transiently. */ }
+      const ticket = this.host.engine.dispatchDirect(trigger, {
+        title: `${woId} ${title}`.trim().slice(0, 200),
+        scope: woId,
+        worktreeName: safeWorktreeSlug(woId),
+        ...(opts.note ? { note: opts.note } : {}),
+      })
+      if (ticket.id !== tempTicketId) {
+        this.host.leases.save({ ...lease, ticketId: ticket.id, updatedAt: new Date().toISOString() })
+      } else {
+        this.host.leases.bindTicket(woId, ticket.id, 'work')
+      }
+      return {
+        woId,
+        ticketId: ticket.id,
+        leaseId: lease.leaseId,
+        workerSuffix: lease.workerSuffix,
+        created: true,
+      }
+    } finally {
+      this.inflightWo.delete(woId)
+    }
+  }
+
+  /**
+   * Periodic sync pass:
+   * 1) If `autoClaimPool` is enabled, discovers open work orders in `/v3/work-orders/pool` matching `envScope`
+   *    and deterministically dispatches a dedicated `#W1` Worker for each.
+   * 2) For every active leased work order, pulls incremental messages (`after_seq`) and `active_hold` status.
+   */
+  async syncOnce(signal?: AbortSignal): Promise<{ dispatched: number; messages: number }> {
+    const client = this.host.masterClient()
+    const cfg = this.host.config()
+    if (!client || !cfg) return { dispatched: 0, messages: 0 }
+
+    let dispatched = 0
+    let messages = 0
+
+    if (cfg.autoClaimPool) {
+      const pool = await client.listPool({ stage: 'all' }, signal)
+      const wantDemo = cfg.envScope === 'demo'
+      for (const item of pool.items ?? []) {
+        const woId = String(item.work_order_id ?? '').trim()
+        if (!woId) continue
+        const isDemo = Boolean(item.is_demo)
+        if (isDemo !== wantDemo) continue
+        const status = String(item.status ?? '').trim().toLowerCase()
+        const stage = String(item.stage ?? '').trim().toLowerCase()
+        if (status === 'closed' || status === 'merged' || status === 'cancelled' || stage === 'closed' || stage === 'merged') continue
+        if (this.host.leases.ticketIdFor(woId)) continue
+        const title = String(item.issue_title ?? woId).trim()
+        const res = await this.ensureDispatchedWorkOrder(
+          woId,
+          title,
+          `开放池新工单 ${woId}（${title}）。请调用 ops_get_work_order 拉取完整信息与附件，开始排查并直接通过 ops_post_message 汇报进展。`,
+          { signal },
+        )
+        if (res.created) dispatched++
+      }
+    }
+
+    for (const lease of this.host.leases.listActive()) {
+      if (lease.workerRole === 'kb_summary') continue
+      messages += await this.syncWorkOrderMessagesAndHold(lease.woId, lease.ticketId, lease.workerActorId, signal)
+    }
+    return { dispatched, messages }
+  }
+
+  private async syncWorkOrderMessagesAndHold(
+    woId: string,
+    ticketId: string,
+    workerActorId: string,
+    signal?: AbortSignal,
+  ): Promise<number> {
+    let detail: Record<string, unknown>
+    try {
+      const lastSeq = this.host.store.get(KV.ops.lastSeqByWo(woId)) ?? 0
+      detail = await this.host.leases.clientFor(woId).getWorkOrder(woId, lastSeq, signal)
+    } catch (error) {
+      if (error instanceof OpsApiError && (error.status === 401 || error.status === 403 || error.status === 404)) {
+        return 0
+      }
+      throw error
+    }
+
+    const wo = (detail.work_order && typeof detail.work_order === 'object' ? detail.work_order : detail) as Record<string, unknown>
+    const hold = wo.active_hold && typeof wo.active_hold === 'object' ? (wo.active_hold as Record<string, unknown>) : null
+    if (hold && String(hold.status ?? '').toLowerCase() === 'active') {
+      const holdSig = String(hold.hold_id ?? hold.updated_at ?? hold.reason ?? 'active')
+      this.activeHolds.set(woId, holdSig)
+      // Negotiated hold does NOT interrupt an in-flight turn (Review Focus #3).
+      // Only checkpoint immediately if the Worker is already idle right now.
+      if (!this.host.isTurnRunning(ticketId)) {
+        await this.checkpointNegotiatedHoldIfIdle(woId, ticketId, holdSig, signal)
+      }
+    } else {
+      this.activeHolds.delete(woId)
+    }
+
+    const rawMessages = Array.isArray(detail.messages) ? (detail.messages as Array<Record<string, unknown>>) : []
+    let maxSeq = this.host.store.get(KV.ops.lastSeqByWo(woId)) ?? 0
+    let deliveredCount = 0
+    for (const msg of rawMessages) {
+      const seq = Number(msg.seq ?? 0)
+      if (!Number.isFinite(seq) || seq <= maxSeq) continue
+      maxSeq = seq
+      const senderId = String(msg.sender_actor_id ?? msg.sender_id ?? '').trim()
+      const senderType = String(msg.sender_type ?? '').trim().toLowerCase()
+      const text = String(msg.text ?? msg.content ?? '').trim()
+      if (!text) continue
+      // Never feed our own Worker's messages or master bot's own messages back as Triggers
+      if (senderId === workerActorId || senderId === 'bot:resolver' || senderId.startsWith(`worker:${woId}:`)) continue
+      const senderName = String(msg.sender_name ?? senderId ?? '用户').trim()
+      const isHuman = senderType !== 'bot' && senderType !== 'system'
+      const trig = this.buildTrigger(
+        key('ops', 'msg', woId, String(seq)),
+        woId,
+        senderId || senderName,
+        isHuman,
+        `[${senderName}] ${text}`,
+        String(msg.created_at ?? new Date().toISOString()),
+        { seq, senderType, senderName },
+      )
+      const ticket = this.host.store.tickets.get(ticketId)
+      if (ticket && liveTicket(ticket)) {
+        this.host.engine.deliverDirect(ticketId, trig)
+        deliveredCount++
+      }
+    }
+    if (maxSeq > (this.host.store.get(KV.ops.lastSeqByWo(woId)) ?? 0)) {
+      this.host.store.set(KV.ops.lastSeqByWo(woId), maxSeq)
+    }
+    return deliveredCount
+  }
+
+  /**
+   * Invoked by `DshExecutor` whenever a Worker session naturally transitions to `idle`.
+   * If the order is in negotiated `hold`, kills any lingering `ctx.jobs` and uploads a real
+   * `snapshotEvents()` checkpoint (`checkpoint_reason='hold'`) once per hold cycle.
+   */
+  async handleWorkerIdle(ticketId: string, signal?: AbortSignal): Promise<void> {
+    const woId = this.host.leases.woIdFor(ticketId)
+    if (!woId) return
+    const holdSig = this.activeHolds.get(woId)
+    if (!holdSig) return
+    await this.checkpointNegotiatedHoldIfIdle(woId, ticketId, holdSig, signal)
+  }
+
+  private async checkpointNegotiatedHoldIfIdle(
+    woId: string,
+    ticketId: string,
+    holdSig: string,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const lastCheckpointed = this.host.store.get(KV.ops.holdCheckpointedByWo(woId))
+    if (lastCheckpointed === holdSig) return
+    await this.host.killResidualJobs(ticketId)
+    await this.host.archiver.archive(woId, 'hold', {
+      sessionId: workerSessionId(ticketId),
+      contextSummary: `工单进入协商挂起（${holdSig}），本轮分析结束后自动存盘真实上下文并释放并发槽位`,
+      signal,
+    })
+    this.host.store.set(KV.ops.holdCheckpointedByWo(woId), holdSig)
+  }
+
+  /**
+   * Polls `/v3/agent/control-state` under each active leased Worker's scoped token so engineer
+   * Pause/Stop/Division commands aimed at `worker:<wo_id>:W1` are handled promptly in host Node.js
+   * without running any background shell job inside the Worker.
+   */
+  async pollActiveLeaseControls(signal?: AbortSignal): Promise<void> {
+    for (const lease of this.host.leases.listActive()) {
+      if (lease.workerRole === 'kb_summary') continue
+      let state: Awaited<ReturnType<OpsApiClient['getControlState']>>
+      try {
+        state = await this.host.leases.clientFor(lease.woId).getControlState(signal)
+      } catch (error) {
+        if (error instanceof OpsApiError && error.status === 401) {
+          this.host.leases.updateControlState(lease.woId, { status: 'revoked' })
+        }
+        continue
+      }
+
+      for (const cmd of state.pending_commands ?? []) {
+        const cmdId = String(cmd.command_id ?? '').trim()
+        const cmdType = String(cmd.command_type ?? cmd.action ?? '').trim().toLowerCase()
+        if (!cmdId || this.ackedCommands.has(cmdId)) continue
+        const evName = cmdType === 'stop' ? 'agent.stop' : cmdType === 'pause' ? 'agent.pause' : `agent.${cmdType}`
+        await this.handleControlEvent({
+          seqId: 0,
+          event: evName,
+          hubInstanceId: String(state.hub_instance_id ?? ''),
+          envScope: String(state.env_scope ?? ''),
+          runId: String(cmd.run_id ?? lease.runId),
+          workOrderId: String(cmd.work_order_id ?? lease.woId),
+          commandId: cmdId,
+          action: cmdType,
+          divisionVersion: typeof cmd.division_version === 'number' ? cmd.division_version : lease.divisionVersion,
+          data: cmd,
+        }, signal)
+      }
+
+      // Detect remote division_version bump even if an SSE frame was missed
+      const matchingRun = (state.runs ?? []).find(r => String(r.run_id ?? '') === lease.runId)
+      if (matchingRun) {
+        const remoteDiv = Number(matchingRun.division_version ?? lease.divisionVersion)
+        const remoteStatus = String(matchingRun.status ?? '').toLowerCase()
+        if (remoteStatus === 'running' && lease.status === 'paused' && remoteDiv >= lease.divisionVersion) {
+          await this.handleControlEvent({
+            seqId: 0,
+            event: 'agent.division_confirmed',
+            hubInstanceId: String(state.hub_instance_id ?? ''),
+            envScope: String(state.env_scope ?? ''),
+            runId: lease.runId,
+            workOrderId: lease.woId,
+            commandId: '',
+            action: 'division_confirmed',
+            divisionVersion: remoteDiv,
+            data: matchingRun,
+          }, signal)
+        }
+      }
+    }
+  }
+
+  /** Handles normalized control events from master SSE, master WS, or active-lease control polling. */
+  async handleControlEvent(ev: ControlEventEnvelope, signal?: AbortSignal): Promise<void> {
+    const woId = ev.workOrderId || String(ev.data.work_order_id ?? '').trim()
+    if (!woId && ev.event !== 'connected') return
+
+    if (ev.event === 'agent.invited') {
+      const title = String(ev.data.issue_title ?? woId).trim()
+      await this.ensureDispatchedWorkOrder(
+        woId,
+        title,
+        `工程师已邀请接入工单 ${woId}（${title}）。请调用 ops_get_work_order 拉取工单详情、附件与已有协作记录并开始处理。`,
+        { actorId: String(ev.data.invited_by ?? 'engineer'), human: true, signal },
+      )
+      return
+    }
+
+    if (ev.event === 'agent.pause' || ev.event === 'agent.stop') {
+      const lease = this.host.leases.get(woId)
+      const ticketId = lease?.ticketId ?? this.host.leases.ticketIdFor(woId)
+      if (!lease || !ticketId) return
+      const isStop = ev.event === 'agent.stop'
+      await this.host.haltWorkerTurn(ticketId, ev.event)
+      this.host.leases.updateControlState(woId, { status: isStop ? 'stopped' : 'paused' })
+      try {
+        await this.host.archiver.archive(woId, isStop ? 'stop' : 'pause', {
+          sessionId: workerSessionId(ticketId),
+          contextSummary: isStop ? '收到工程师停止指令，已保存终止前真实上下文并释放槽位' : '收到工程师暂停指令，已保存暂停检查点并等待新分工',
+          signal,
+        })
+      } catch { /* Best-effort archive even if lease is being revoked. */ }
+      if (lease.runId) {
+        try {
+          await this.host.leases.clientFor(woId).ackControl(
+            lease.runId,
+            {
+              status: isStop ? 'stopped' : 'paused',
+              command_id: ev.commandId || undefined,
+              done_summary: isStop ? '已立即中止当前分析并保存上下文检查点。' : '已立即暂停当前分析并释放执行槽位，等待新分工指令。',
+              ask_division: !isStop,
+            },
+            signal,
+          )
+        } catch { /* Already acked or revoked. */ }
+      }
+      if (ev.commandId) this.ackedCommands.add(ev.commandId)
+      if (isStop) {
+        const ticket = this.host.store.tickets.get(ticketId)
+        if (ticket && liveTicket(ticket)) this.host.engine.stopTicket(ticketId, 'engineer_stop')
+      }
+      return
+    }
+
+    if (ev.event === 'agent.division_confirmed') {
+      const lease = this.host.leases.get(woId)
+      const ticketId = lease?.ticketId ?? this.host.leases.ticketIdFor(woId)
+      if (!lease || !ticketId) return
+      const nextDiv = ev.divisionVersion ?? Number(ev.data.division_version ?? lease.divisionVersion + 1)
+      this.host.leases.updateControlState(woId, { status: 'active', divisionVersion: nextDiv })
+      const divisionText = String(ev.data.division_text ?? ev.data.note ?? '工程师已确认最新分工，请继续处理。').trim()
+      const trig = this.buildTrigger(
+        key('ops', 'division', woId, String(nextDiv), String(ev.seqId || Date.now())),
+        woId,
+        String(ev.data.engineer_id ?? 'engineer'),
+        true,
+        `[分工已更新 division_version=${nextDiv}] ${divisionText}`,
+        new Date().toISOString(),
+        { divisionVersion: nextDiv },
+      )
+      this.host.engine.deliverDirect(ticketId, trig, `division_version=${nextDiv}`)
+      return
+    }
+
+    if (ev.event === 'agent.worker_restart_requested' || ev.event === 'agent.restart') {
+      const ticketId = this.host.leases.ticketIdFor(woId)
+      const suffix = String(ev.data.worker_suffix ?? this.host.leases.get(woId)?.workerSuffix ?? 'W1').trim()
+      const targetRunId = ev.runId || String(ev.data.run_id ?? '').trim()
+      if (ticketId) {
+        const renewed = await this.host.leases.renewForRestart(woId, ticketId, suffix, targetRunId, signal)
+        if (ev.divisionVersion && ev.divisionVersion > renewed.divisionVersion) {
+          this.host.leases.updateControlState(woId, { divisionVersion: ev.divisionVersion })
+        }
+        const trig = this.buildTrigger(
+          key('ops', 'restart', woId, targetRunId || String(Date.now())),
+          woId,
+          String(ev.data.restarted_by ?? 'engineer'),
+          true,
+          `工程师已重新拉起本工单 Worker（#${renewed.workerSuffix}，新租约已续签）。请调用 ops_get_work_order 查看最新说明后继续处理。`,
+          new Date().toISOString(),
+          { restarted: true, runId: renewed.runId },
+        )
+        this.host.engine.wakeForSummary(ticketId, trig, 'engineer_restart')
+      } else {
+        await this.ensureDispatchedWorkOrder(woId, String(ev.data.issue_title ?? woId), `工单 ${woId} 已重新拉起，请接手处理。`, { signal })
+      }
+      return
+    }
+
+    if (ev.event === 'archive.knowledge_summary_required' || ev.event === 'work_order.archive_knowledge_summary') {
+      await this.handleArchiveSummaryEvent(ev.data, signal)
+      return
+    }
+
+    if (ev.event === 'machine.tools_changed') {
+      const ticketId = this.host.leases.ticketIdFor(woId)
+      if (!ticketId) return
+      const ticket = this.host.store.tickets.get(ticketId)
+      if (!ticket || !liveTicket(ticket)) return
+      const trig = this.buildTrigger(
+        key('ops', 'tools-changed', woId, String(ev.seqId || Date.now())),
+        woId,
+        'ops-platform',
+        false,
+        `现场机台工具目录或授权已更新，请重新调用 f2_machine_get_access 获取最新 revision 与 catalog_version。`,
+        new Date().toISOString(),
+        { toolsChanged: true },
+      )
+      this.host.engine.deliverDirect(ticketId, trig)
+    }
+  }
+
+  /** Handles a Bot WS event from `/bots/ws`. */
+  async handleBotWsEvent(ev: BotWsEvent, signal?: AbortSignal): Promise<void> {
+    if (ev.eventId > 0) {
+      const prev = this.host.store.get(KV.ops.wsLastEventId) ?? 0
+      if (ev.eventId <= prev) return
+      this.host.store.set(KV.ops.wsLastEventId, ev.eventId)
+    }
+    const cfg = this.host.config()
+    if (ev.sandbox && cfg?.envScope === 'prod') return
+
+    if (ev.event === 'work_order.archive_knowledge_summary') {
+      await this.handleArchiveSummaryEvent(ev.data, signal)
+      return
+    }
+    if (ev.event === 'work_order.created' && cfg?.autoClaimPool) {
+      const woId = String(ev.data.work_order_id ?? '').trim()
+      if (!woId || (Boolean(ev.data.is_demo) && cfg.envScope === 'prod')) return
+      const title = String(ev.data.issue_title ?? woId).trim()
+      await this.ensureDispatchedWorkOrder(
+        woId,
+        title,
+        `新工单 ${woId}（${title}）已创建。请调用 ops_get_work_order 拉取完整信息并开始排查。`,
+        { signal },
+      )
+    }
+  }
+
+  /**
+   * Mandatory closure knowledge summary & real Worker context dual-archive handler.
+   * Reuses the existing `worker-<ticketId>` session if this order had one (even if previously stopped),
+   * or creates a dedicated `#KB1` summary Ticket for pure-human orders.
+   */
+  async handleArchiveSummaryEvent(data: Record<string, unknown>, signal?: AbortSignal): Promise<void> {
+    const woId = String(data.work_order_id ?? '').trim()
+    const jobId = String(data.job_id ?? woId).trim()
+    if (!woId) return
+    if (this.host.store.get(KV.ops.kbCompletedByJob(jobId))) return
+    const cfg = this.host.config()
+    if (Boolean(data.is_demo) && cfg?.envScope === 'prod') return
+
+    const title = String(data.issue_title ?? woId).trim()
+    const closureNote = String(data.closure_summary ?? data.resolution ?? '').trim()
+    const summaryPrompt = [
+      `【结案强制知识总结（只读模式）】工单 ${woId}（${title}）已结案进入归档（job_id=${jobId}）。`,
+      closureNote ? `结案摘要参考：${closureNote}` : '',
+      '请先调用 ops_get_work_order(include_worker_context=true) 核对全量对话、根因、措施及合并副单记录，',
+      '随后编写结构化中文 Markdown 总结稿并调用 ops_submit_knowledge_summary 提交（系统将自动附带你的完整会话上下文双归档进工单文件夹）。',
+      '注意：结案只读模式下禁止调用 F2 机台工具或 ops_post_message。',
+    ].filter(Boolean).join('\n')
+
+    const existingTicketId = this.host.leases.ticketIdFor(woId)
+    const trig = this.buildTrigger(
+      key('ops', 'kb', woId, jobId),
+      woId,
+      'ops-archive',
+      true,
+      summaryPrompt,
+      new Date().toISOString(),
+      { jobId, kbSummary: true },
+    )
+
+    if (existingTicketId && this.host.store.tickets.get(existingTicketId)) {
+      await this.host.leases.ensureKbSummaryLease(woId, existingTicketId, signal)
+      this.host.engine.wakeForSummary(existingTicketId, trig, `kb_summary:${jobId}`)
+    } else {
+      const predictedTicketId = key('ticket', key('decision', 'direct', trig.id))
+      const lease = await this.host.leases.ensureKbSummaryLease(woId, predictedTicketId, signal)
+      const ticket = this.host.engine.dispatchDirect(trig, {
+        title: `[结案总结] ${woId} ${title}`.trim().slice(0, 200),
+        scope: `${woId}:kb_summary`,
+        worktreeName: safeWorktreeSlug(`kb-${woId}`),
+        note: `kb_summary:${jobId}`,
+      })
+      if (ticket.id !== predictedTicketId) {
+        this.host.leases.save({ ...lease, ticketId: ticket.id, updatedAt: new Date().toISOString() })
+      } else {
+        this.host.leases.bindTicket(woId, ticket.id, 'kb_summary')
+      }
+    }
+  }
+
+  /**
+   * Fallback reconciliation against `GET /v3/archive/overview` so no mandatory closure summary job
+   * is ever lost across an `ops-api` restart or transient disconnect.
+   */
+  async reconcilePendingArchives(signal?: AbortSignal): Promise<number> {
+    const client = this.host.masterClient()
+    const cfg = this.host.config()
+    if (!client || !cfg) return 0
+    let overview: Record<string, unknown>
+    try {
+      overview = await client.getArchiveOverview(signal)
+    } catch {
+      return 0
+    }
+    const jobs = Array.isArray(overview.jobs) ? (overview.jobs as Array<Record<string, unknown>>) : []
+    const wantDemo = cfg.envScope === 'demo'
+    let triggered = 0
+    for (const job of jobs) {
+      if (Boolean(job.is_demo) !== wantDemo) continue
+      const kbStatus = String(job.kb_summary_status ?? '').trim().toLowerCase()
+      if (kbStatus !== 'dispatched' && kbStatus !== 'pending' && kbStatus !== 'required') continue
+      const jobId = String(job.job_id ?? '').trim()
+      const woId = String(job.work_order_id ?? '').trim()
+      if (!woId || !jobId) continue
+      const existingLease = this.host.leases.get(woId)
+      if (existingLease?.workerRole === 'kb_summary' && existingLease.status === 'active') continue
+      if (this.host.store.get(KV.ops.kbCompletedByJob(jobId))) continue
+      await this.handleArchiveSummaryEvent(job, signal)
+      triggered++
+    }
+    return triggered
+  }
+
+  markArchiveJobCompleted(woId: string): void {
+    const ticketId = this.host.leases.ticketIdFor(woId)
+    if (!ticketId) return
+    const ticket = this.host.store.tickets.get(ticketId)
+    const lastTrigger = ticket?.inputs.filter(i => i.kind === 'trigger').at(-1)
+    if (lastTrigger?.kind === 'trigger') {
+      const trig = this.host.store.get(KV.ops.ticketByWo(woId))
+      void trig
+    }
+    if (ticket && liveTicket(ticket)) {
+      this.host.engine.stopTicket(ticketId, 'kb_summary_completed')
+    }
+  }
+}
+
+export const opsKind: SourceKind<OpsSourceConfig> = {
+  kind: 'ops',
+  title: { zh: '工单协作平台 (ops-platform-v3)', en: 'Work-Order Platform (ops-platform-v3)' },
+  description: {
+    zh: '直连工单协作平台 HTTPS/WSS/SSE，为每张工单派驻独立 Worker 租约，内置 16 个工单与 F2 现场机台只读诊断工具。',
+    en: 'Connects directly to ops-platform-v3 over HTTPS/WSS/SSE with per-order scoped Worker leases and 16 native ops/F2 tools.',
+  },
+  schema: OpsSourceConfigSchema,
+  fields: [
+    { key: 'baseUrl', type: 'text', label: { zh: '工单平台地址 (HTTPS)', en: 'Platform Base URL (HTTPS)' } },
+    { key: 'botToken', type: 'text', label: { zh: '主控机器人令牌 (bot:resolver)', en: 'Master Bot Token (bot:resolver)' } },
+    {
+      key: 'envScope',
+      type: 'select',
+      label: { zh: '运行环境', en: 'Environment Scope' },
+      options: [
+        { value: 'prod', label: { zh: '正式生产 (prod)', en: 'Production (prod)' } },
+        { value: 'demo', label: { zh: '演示隔离 (demo)', en: 'Demo (demo)' } },
+      ],
+    },
+    { key: 'analysisHost', type: 'text', label: { zh: '本机分析主机名', en: 'Analysis Host Name' } },
+    { key: 'autoClaimPool', type: 'boolean', label: { zh: '默认自动接开放池新工单', en: 'Auto-dispatch open pool work orders' } },
+    { key: 'cleanupWorkspaceOnClose', type: 'boolean', label: { zh: '结案归档后自动清理本单临时目录', en: 'Clean temporary workspace after closure archive' } },
+    { key: 'pollSeconds', type: 'number', advanced: true, min: 5, max: 300, label: { zh: '工单增量对账间隔 / 秒', en: 'Sync interval / seconds' } },
+    { key: 'controlPollSeconds', type: 'number', advanced: true, min: 2, max: 60, label: { zh: '活跃 Worker 控制面轮询 / 秒', en: 'Control poll interval / seconds' } },
+  ],
+  health: ['ops', 'ops-ws', 'ops-sse'],
+  find: query => {
+    const ids = [...new Set(query.match(/\bWO-[A-Z0-9-]+\b/g) ?? [])]
+    return { threads: ids.map(id => `ops:${id}`), terms: ids }
+  },
+  scope: () => ({ listened: true, observed: true, row: 'ops' }),
+  channel: {
+    allowed: () => true,
+    send: async (_host, _message: OutboundMessage) => 'sent',
+    link: address => ({
+      url: address.url ?? '',
+      label: { zh: `工单 ${address.workOrderId ?? ''}`, en: `Work Order ${address.workOrderId ?? ''}` },
+    }),
+  },
+  environment: {
+    variables: [
+      { key: 'DSH_OPS_BASE_URL', description: { zh: '当前接入的工单平台地址（不含凭据）', en: 'Configured work-order platform URL (no credentials)' } },
+      { key: 'DSH_OPS_ENV_SCOPE', description: { zh: '当前绑定运行环境（prod 或 demo）', en: 'Bound environment scope (prod or demo)' } },
+      { key: 'DSH_OPS_WORK_ORDER_ID', description: { zh: '当前 Worker 绑定的工单号（WO-...）', en: 'Work-order ID bound to this Worker' } },
+    ],
+    values: ({ deployment, trigger }) => ({
+      DSH_OPS_BASE_URL: deployment.ops.baseUrl,
+      DSH_OPS_ENV_SCOPE: deployment.ops.envScope,
+      DSH_OPS_WORK_ORDER_ID: trigger?.source === 'ops' ? String(trigger.meta.workOrderId ?? '') : '',
+    }),
+  },
+}
+
+export const name = 'dsh-ops-superagent-ops'
+export const inject = ['orchestrator']
+
+export function apply(ctx: Context): void {
+  ctx.effect(() => ctx.orchestrator.sources.register(opsKind), 'ops: source kind')
+  ctx.effect(() => {
+    const source = sourceContext(ctx.orchestrator, opsKind)
+    const controller = new AbortController()
+    const running = Promise.allSettled([
+      watchBotWs(ctx, source, controller.signal),
+      watchMasterSse(ctx, source, controller.signal),
+      watchSyncAndControl(ctx, source, controller.signal),
+    ])
+    return async () => {
+      controller.abort()
+      await running
+    }
+  })
+}
+
+async function watchBotWs(ctx: Context, source: SourceContext, signal: AbortSignal): Promise<void> {
+  await source.ready
+  if (!source.configured()) { source.report('ops-ws', health('paused', 'setupPending')); return }
+  let backoffMs = 2_000
+  while (!signal.aborted) {
+    const cfg = source.config<OpsSourceConfig>('ops')
+    const opsController = ctx.orchestrator.opsController
+    const client = ctx.orchestrator.opsClient?.()
+    if (!cfg || !opsController || !client) {
+      source.report('ops-ws', health('paused', 'sourceOff'))
+      await delay(5_000, undefined, { signal }).catch(() => {})
+      continue
+    }
+    try {
+      const lastEventId = source.state.get(KV.ops.wsLastEventId) ?? 0
+      await client.connectBotWs(lastEventId, signal, {
+        onAuthOk: info => {
+          backoffMs = 2_000
+          source.report('ops-ws', { state: 'ready', detail: `WS online as ${info.botId}`, at: new Date().toISOString() })
+        },
+        onEvent: ev => opsController.handleBotWsEvent(ev, signal),
+      })
+    } catch (error) {
+      if (!signal.aborted) {
+        source.report('ops-ws', { state: 'error', detail: String(error), at: new Date().toISOString() })
+      }
+    }
+    await delay(backoffMs, undefined, { signal }).catch(() => {})
+    backoffMs = Math.min(backoffMs * 2, 60_000)
+  }
+}
+
+async function watchMasterSse(ctx: Context, source: SourceContext, signal: AbortSignal): Promise<void> {
+  await source.ready
+  if (!source.configured()) { source.report('ops-sse', health('paused', 'setupPending')); return }
+  let backoffMs = 2_000
+  while (!signal.aborted) {
+    const cfg = source.config<OpsSourceConfig>('ops')
+    const opsController = ctx.orchestrator.opsController
+    const client = ctx.orchestrator.opsClient?.()
+    if (!cfg || !opsController || !client) {
+      source.report('ops-sse', health('paused', 'sourceOff'))
+      await delay(5_000, undefined, { signal }).catch(() => {})
+      continue
+    }
+    try {
+      const lastEventId = source.state.get(KV.ops.lastEventId) ?? 0
+      await client.streamAgentEvents(lastEventId, signal, async ev => {
+        if (ev.event === 'connected') {
+          backoffMs = 2_000
+          source.report('ops-sse', { state: 'ready', detail: `SSE connected (${ev.envScope || cfg.envScope})`, at: new Date().toISOString() })
+          await opsController.reconcilePendingArchives(signal)
+          return
+        }
+        if (ev.seqId > 0) source.state.set(KV.ops.lastEventId, ev.seqId)
+        await opsController.handleControlEvent(ev, signal)
+      })
+    } catch (error) {
+      if (!signal.aborted) {
+        source.report('ops-sse', { state: 'error', detail: String(error), at: new Date().toISOString() })
+      }
+    }
+    await delay(backoffMs, undefined, { signal }).catch(() => {})
+    backoffMs = Math.min(backoffMs * 2, 60_000)
+  }
+}
+
+async function watchSyncAndControl(ctx: Context, source: SourceContext, signal: AbortSignal): Promise<void> {
+  await source.ready
+  if (!source.configured()) { source.report('ops', health('paused', 'setupPending')); return }
+  let lastFullSync = 0
+  let failures = 0
+  while (!signal.aborted) {
+    const cfg = source.config<OpsSourceConfig>('ops')
+    const opsController = ctx.orchestrator.opsController
+    if (!cfg || !opsController) {
+      source.report('ops', health('paused', 'sourceOff'))
+      await delay(5_000, undefined, { signal }).catch(() => {})
+      continue
+    }
+    try {
+      await opsController.pollActiveLeaseControls(signal)
+      const nowMs = Date.now()
+      if (nowMs - lastFullSync >= cfg.pollSeconds * 1000) {
+        const stats = await opsController.syncOnce(signal)
+        const kbCount = await opsController.reconcilePendingArchives(signal)
+        lastFullSync = nowMs
+        failures = 0
+        source.report('ops', {
+          state: 'ready',
+          detail: `Synced: +${stats.dispatched} orders, +${stats.messages} msgs, +${kbCount} summaries`,
+          at: new Date().toISOString(),
+        })
+      }
+    } catch (error) {
+      failures++
+      if (!signal.aborted && failures >= 3) {
+        source.report('ops', { state: 'error', detail: `Sync failed (${failures}x): ${String(error)}`, at: new Date().toISOString() })
+      }
+    }
+    await delay(cfg.controlPollSeconds * 1000, undefined, { signal }).catch(() => {})
+  }
+}

@@ -8,7 +8,7 @@ import { key, latestAssignment, latestReport, liveTicket, runningAssignment, thr
 import type { AssessmentOutcome, Assignment, EngineForExecutor, Execution, Executor, Mandate, PolicyEffect, Ticket, TicketInput, Trigger }
   from '../core/index.ts'
 import type { Machine } from '../deployment.ts'
-import { runAsWorker, verifyDirectory } from '../infra/environment.ts'
+import { runAsWorker } from '../infra/environment.ts'
 import type { Settings } from '../policy.ts'
 import type { Store } from '../app/store.ts'
 import { Later, type Effects } from '../app/effects.ts'
@@ -79,6 +79,8 @@ export interface ExecutorHost {
   sourceLink(trigger: Trigger, signal?: AbortSignal): Promise<{ source_url?: string; source_url_read?: string }>
   /** Stored Trigger of the message `trigger` replies to, when it replies to one. */
   repliedTo(trigger: Trigger): Trigger | undefined
+  /** Optional hook notified whenever a Worker transitions cleanly to `idle` (used for negotiated-hold checkpointing). */
+  onWorkerIdle?: (ticketId: string) => void | Promise<void>
 }
 /** Looks up a ticket's origin trigger in Store. */
 export const sourceTrigger = (host: { store: Pick<Store, 'triggers'> }, ticket: Ticket): Trigger | undefined =>
@@ -251,14 +253,39 @@ export class DshExecutor implements Executor {
     const env = Object.fromEntries(this.host.environment(ticket).map(variable => [variable.key, variable.value]))
     // Enforce a timeout so a hung prepare command (such as on a credential prompt) fails the ticket instead of holding a worker slot indefinitely.
     const signal = AbortSignal.any([this.host.lifetime, AbortSignal.timeout(PREPARE_TIMEOUT_MS)])
-    if (command) await runAsWorker(this.host.context.subprocess, ['sh', '-c', command], dirname(directory), signal, env)
+    const shellArgv = process.platform === 'win32'
+      ? ['powershell.exe', '-NoProfile', '-Command', command]
+      : ['sh', '-c', command]
+    if (command) await runAsWorker(this.host.context.subprocess, shellArgv, dirname(directory), signal, env)
       .catch(async (error: unknown) => {
         // Remove an empty directory left by a failed prepare command so a later retry does not treat it as already prepared.
         await rmdir(directory).catch(() => { /* Absent, or holding what the command wrote, which the output explains. */ })
         throw new PrepareFailed(`The prepare command failed: ${error instanceof Error ? error.message : String(error)}`)
       })
     await mkdir(directory, { recursive: true })
-    await verifyDirectory(directory, this.host.context.subprocess, this.host.lifetime)
+  }
+  /** True while `ticketId`'s Worker session is actively running a turn. */
+  isTurnRunning(ticketId: string): boolean {
+    const agent = this.host.context.agents.get(workerSessionId(ticketId) as SessionId)
+    return agent !== undefined && agent.status !== 'idle'
+  }
+  /** Immediately cancels an active turn, kills background jobs & subagents, and releases the worker slot (used by `agent.pause` / `agent.stop`). */
+  async haltWorkerTurn(ticketId: string, reason: string): Promise<void> {
+    const sessionId = workerSessionId(ticketId) as SessionId
+    const agent = this.host.context.agents.get(sessionId)
+    if (agent) {
+      agent.cancel({ kind: 'user' }, { keepInbox: true })
+      await stopBackground(this.host.context, agent, reason, true).catch(() => {})
+    } else {
+      await killJobs(this.host.context, sessionId, reason).catch(() => {})
+    }
+    this.slots.free(ticketId)
+  }
+  /** Kills any residual shell jobs for an idle Worker (used before negotiated-hold context checkpointing). */
+  async killResidualJobs(ticketId: string): Promise<void> {
+    const sessionId = workerSessionId(ticketId) as SessionId
+    await killJobs(this.host.context, sessionId, 'negotiated_hold_checkpoint').catch(() => {})
+    this.slots.free(ticketId)
   }
   /** Enqueues a `launch` effect for an accepted or resumed assignment; launches start in queue order as worker slots free up. */
   start(ticket: Ticket, assignment: Assignment): void {
@@ -624,6 +651,7 @@ export class DshExecutor implements Executor {
     if (handedOff(before) && !(report && person && person > report.at)) {
       this.host.engine.turnEnded(ticket.id, idle.id)
       this.handOff(ticket.id, agent)
+      await this.host.onWorkerIdle?.(ticket.id)
       return
     }
     // Its turn ends once nothing runs for it in the background, which holds its slot meanwhile: at most for the limit from
@@ -655,6 +683,7 @@ export class DshExecutor implements Executor {
         : `Subagents still ran ${minutes} minutes after the worker's turn ended.`
     }
     // The worker may have reported while its turn ended; a blocked or failed report a person's message has lifted is stale.
+    await this.host.onWorkerIdle?.(ticket.id)
     if (handedOff(current)) return
     const last = agent.session.snapshotEvents().filter(event => event.type === 'assistant/message').at(-1)
     const text = last?.type === 'assistant/message'
