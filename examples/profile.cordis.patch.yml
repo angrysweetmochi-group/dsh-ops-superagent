@@ -1,12 +1,24 @@
-# Example profile configuration ($DSH_HOME/profiles/<profile>/cordis.patch.yml).
-# Replace <placeholders> before first start; see docs/006-deployment.md.
+# 示例 Profile 配置（Windows: %USERPROFILE%\.dsh\profiles\ops-superagent\cordis.patch.yml）
+# Linux/macOS: $DSH_HOME/profiles/ops-superagent/cordis.patch.yml
+# 详细部署说明见 docs/002-windows-deploy.md
+
 - id: webserver
   config:
     host: 127.0.0.1
     port: 3082
-- id: dsh-superagent
+
+- id: dsh-ops-superagent
   config:
-    stateDir: <absolute path, for example /home/me/.dsh/state/superagent>
-# Feishu is optional: uncomment to enable its Source, then set the bot's lark-cli on the Feishu Source.
-# - id: dsh-superagent-feishu
-#   disabled: false
+    # === Windows 推荐路径 ===
+    stateDir: 'D:\dsh-ops-state'
+    # 共享外置 Skill 目录（留空时默认为 <stateDir>\skills）；管理员在本地主控对话安装的 Skill 放于此，全部 Worker 自动加载
+    skillsDir: 'D:\dsh-ops-state\skills'
+    # 结案归档与上下文双备份成功后，自动清理 <stateDir>\work\<wo_id> 临时工作区
+    cleanupWorkspaceOnClose: true
+
+    # === Linux / macOS 示例（按需替换上方路径） ===
+    # stateDir: /var/lib/dsh-ops-state
+    # skillsDir: /var/lib/dsh-ops-state/skills
+
+- id: dsh-ops-superagent-ops
+  disabled: false

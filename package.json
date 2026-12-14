@@ -52,7 +52,7 @@
     "build": "tsdown",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "check": "pnpm typecheck && pnpm test && pnpm build"
+    "check": "tsc --noEmit && vitest run && tsdown"
   },
   "engines": {
     "node": "^22.19.0 || >=24.0.0",
