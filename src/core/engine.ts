@@ -63,6 +63,18 @@ export class Engine {
     // Normalize source timestamps (such as GitHub whole seconds) to canonical ISO form.
     this.repo.atomic(() => { this.tickets.threadClosed(thread, outcome, isoTime(at)) })
   }
+  /** Deterministically create a Ticket from an authorized work-order Source trigger (bypassing Policy.gate). */
+  dispatchDirect(trigger: Trigger, options: { title: string; scope: string; worktreeName: string; note?: string }): Ticket {
+    return this.repo.atomic(() => this.tickets.dispatchDirect(trigger, options))
+  }
+  /** Deliver a follow-up work-order Trigger (human or machine) directly to an existing Ticket. */
+  deliverDirect(ticketId: string, trigger: Trigger, note?: string): Ticket {
+    return this.repo.atomic(() => this.tickets.deliverDirect(ticketId, trigger, note))
+  }
+  /** Deterministically wake any Ticket (even human-stopped or completed) for mandatory closure summary or engineer restart. */
+  wakeForSummary(ticketId: string, trigger: Trigger, note?: string): Ticket {
+    return this.repo.atomic(() => this.tickets.wakeForSummary(ticketId, trigger, note))
+  }
 
   // The clock
 
@@ -258,7 +270,7 @@ export class Engine {
 }
 
 /** What Sources ask and tell the Engine. */
-export type EngineForSources = Pick<Engine, 'receive' | 'bindThread' | 'threadClosed'>
+export type EngineForSources = Pick<Engine, 'receive' | 'bindThread' | 'threadClosed' | 'dispatchDirect' | 'deliverDirect' | 'wakeForSummary'>
 /** What the main Session asks of the Engine. */
 export type EngineForMainSession = Pick<Engine, 'candidate' | 'candidateDelivered' | 'decide' | 'attach' | 'reply' | 'requestStatus' | 'note'>
 /** What people ask of the Engine, through the panel or the main Session. */

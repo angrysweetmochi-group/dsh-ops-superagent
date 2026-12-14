@@ -30,6 +30,152 @@ export class Tickets extends EnginePart {
   constructor(options: EngineOptions, private readonly replies: Replies) { super(options) }
 
   /**
+   * Deterministically create a Ticket directly from an authorized work-order Source trigger (bypassing Policy.gate,
+   * eval.mode, and human-only admission checks). Idempotent per trigger ID.
+   */
+  dispatchDirect(
+    trigger: Trigger,
+    options: { title: string; scope: string; worktreeName: string; note?: string },
+  ): Ticket {
+    if (!this.repo.triggers.get(trigger.id)) {
+      this.repo.triggers.save(trigger)
+    }
+    const existingDisposition = this.repo.triggers.disposition(trigger.id)
+    if (existingDisposition?.decisionId) {
+      const existingDecision = this.repo.decisions.get(existingDisposition.decisionId)
+      if (existingDecision?.ticketId) {
+        const existingTicket = this.repo.tickets.get(existingDecision.ticketId)
+        if (existingTicket) return existingTicket
+      }
+    }
+    const at = this.now()
+    const decisionId = key('decision', 'direct', trigger.id)
+    const ticketId = key('ticket', decisionId)
+    const policy = this.policy()
+    const mandate: Mandate = {
+      policyVersion: policy.version,
+      actor: trigger.actor,
+      strength: 'explicit',
+      scope: options.scope,
+      basis: { source: trigger.source, via: 'addressed', meta: trigger.meta },
+    }
+    this.repo.decisions.save({
+      id: decisionId,
+      threadKey: threadKey(trigger.threads[0]!),
+      triggerIds: [trigger.id],
+      kind: 'accept',
+      strength: 'explicit',
+      reason: [{ code: 'explicitRouted' }],
+      policyVersion: policy.version,
+      ticketId,
+      at,
+    })
+    this.repo.triggers.saveDisposition(trigger.id, {
+      ...(existingDisposition ?? { fanout: [], at }),
+      decisionId,
+      fanout: [...new Set([...(existingDisposition?.fanout ?? []), ticketId])],
+      at,
+    })
+    this.create(
+      ticketId,
+      decisionId,
+      mandate,
+      { triggerIds: [trigger.id], primary: trigger.id },
+      {
+        kind: 'accept',
+        title: options.title,
+        scope: options.scope,
+        reason: { code: 'explicitRouted' },
+        name: options.worktreeName,
+        ...(options.note ? { note: options.note } : {}),
+      },
+      at,
+    )
+    return this.require(ticketId)
+  }
+
+  /**
+   * Deliver a work-order follow-up Trigger (human or machine) directly to an existing Ticket,
+   * waking it if it had ended naturally (not stopped by a human).
+   */
+  deliverDirect(ticketId: string, trigger: Trigger, note?: string): Ticket {
+    if (!this.repo.triggers.get(trigger.id)) {
+      this.repo.triggers.save(trigger)
+    }
+    const ticket = this.require(ticketId)
+    for (const ref of trigger.threads) this.subscribe(ticketId, ref)
+    const current = this.repo.triggers.disposition(trigger.id) ?? { fanout: [], at: this.now() }
+    this.repo.triggers.saveDisposition(trigger.id, {
+      ...current,
+      fanout: [...new Set([...current.fanout, ticketId])],
+    })
+    const inputId = key('input', ticketId, 'direct-trigger', trigger.id)
+    if (!ticket.inputs.some(existing => existing.id === inputId)) {
+      const at = this.now()
+      const input: TicketInput = {
+        id: inputId,
+        kind: 'trigger',
+        triggerId: trigger.id,
+        at,
+        human: true, // Treat direct work-order follow-ups (engineer or machine) as wake-eligible inputs
+        ...(note ? { note } : {}),
+      }
+      if (!liveTicket(ticket) && ticket.ended?.by !== 'human') {
+        delete ticket.ended
+        ticket.inputs.push(input)
+        ticket.undelivered.push(input.id)
+        const assignment = this.newAssignment(ticket)
+        ticket.updatedAt = at
+        this.repo.tickets.save(ticket)
+        this.options.executor.start(ticket, assignment)
+        this.emit('ticket.resumed', { ticketId, triggerId: trigger.id })
+        return this.require(ticketId)
+      }
+      this.addInput(ticket, input)
+    }
+    return this.require(ticketId)
+  }
+
+  /**
+   * Deterministically wake ANY Ticket (including previously human-stopped or completed Tickets) for
+   * mandatory closure knowledge summary & worker-context dual archiving, or for an engineer-triggered restart.
+   */
+  wakeForSummary(ticketId: string, trigger: Trigger, note?: string): Ticket {
+    if (!this.repo.triggers.get(trigger.id)) {
+      this.repo.triggers.save(trigger)
+    }
+    const ticket = this.require(ticketId)
+    for (const ref of trigger.threads) this.subscribe(ticketId, ref)
+    const at = this.now()
+    const inputId = key('input', ticketId, 'wake', trigger.id)
+    const input: TicketInput = {
+      id: inputId,
+      kind: 'trigger',
+      triggerId: trigger.id,
+      at,
+      human: true,
+      ...(note ? { note } : {}),
+    }
+    if (!liveTicket(ticket)) {
+      delete ticket.ended
+      delete ticket.attention
+      delete ticket.delivery
+      if (!ticket.inputs.some(existing => existing.id === inputId)) {
+        ticket.inputs.push(input)
+        ticket.undelivered.push(input.id)
+      }
+      const assignment = this.newAssignment(ticket)
+      ticket.updatedAt = at
+      this.repo.tickets.save(ticket)
+      this.options.executor.start(ticket, assignment)
+      this.emit('ticket.resumed', { ticketId, triggerId: trigger.id })
+      return this.require(ticketId)
+    }
+    this.addInput(ticket, input)
+    return this.require(ticketId)
+  }
+
+  /**
    * Create the ticket an accept decided, under `mandate`, with the Channels and Threads of the Eval's Triggers, its first
    * Assignment, and the acknowledgement the accept carries, and queue its launch. Its origin is the admissible Trigger that
    * gave the Eval its strength, or the Eval's last Trigger for an Eval recorded before `primary` existed.

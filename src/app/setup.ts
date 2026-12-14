@@ -1,8 +1,14 @@
-/** Probes repository and account CLIs, configures the worker execution environment and command shims, and tracks setup readiness. */
+/** Probes ops-api credentials, prepares local Windows/POSIX directories, and tracks setup readiness. */
 import type { Context } from '@deepseek-ai/cordis'
 import { UserError } from '../core/index.ts'
-import { SETUP_FIELDS, resolveDeployment, resolveFeishuBot, workerProbe, type Deployment, type Machine } from '../deployment.ts'
-import { agentVariables, applyEnvironment, verifyEnvironment, withoutDirectory, workerBin, writeEnvironment } from '../infra/environment.ts'
+import {
+  SETUP_FIELDS,
+  resolveOpsDeployment,
+  type Deployment,
+  type Machine,
+  type OpsProbeFactory,
+} from '../deployment.ts'
+import { agentVariables, applyEnvironment, prepareWorkDirectories } from '../infra/environment.ts'
 import type { Settings, SettingsBlock } from '../policy.ts'
 import { SetupError, type SetupProblem } from '../setup.ts'
 
@@ -10,6 +16,7 @@ export interface SetupHost {
   readonly context: Context
   readonly machine: Machine
   readonly lifetime: AbortSignal
+  readonly probeFactory: OpsProbeFactory
   restart(): void
 }
 
@@ -18,82 +25,72 @@ const setupFields = (settings: Settings) =>
 export const setupChanged = (before: Settings, after: Settings): boolean => setupFields(before) !== setupFields(after)
 
 /**
- * Resolves the target repository, GitHub account, and optional Feishu bot by probing CLIs, then writes and applies the isolated git and shim environment used by worker processes.
- * `Runtime` runs it at startup to gate orchestration readiness, while `Settings` uses it to validate account changes, update blocked command shims, and schedule restarts.
+ * Resolves the work-order platform master bot identity via 3-step verification (`GET /me` + `GET /actors` +
+ * `GET /v3/agent/control-state`), prepares `<stateDir>/work` and `<skillsDir>`, and strips ambient tokens.
  */
 export class Setup {
   private resolved?: Deployment
   problem?: SetupProblem
-  feishuProblem?: SetupProblem
-  /** PATH with the worker shim directory removed so the host's own CLI calls invoke the real binaries. */
-  private readonly path: string
-  /** Environment variables pointing agent subprocesses at the isolated git config and command shims. */
   private readonly variables: Record<string, string | undefined>
   private restoreEnvironment?: () => void
+
   constructor(private readonly host: SetupHost) {
-    this.path = withoutDirectory(process.env.PATH ?? '', workerBin(host.machine.stateDir))
-    this.variables = agentVariables(host.machine.stateDir)
+    this.variables = agentVariables()
   }
-  /** Host command environment with agent git variables applied and the worker shim directory excluded from PATH. */
-  get commandEnvironment(): Record<string, string | undefined> { return { ...this.variables, PATH: this.path } }
+
+  get commandEnvironment(): Record<string, string | undefined> {
+    return { ...this.variables }
+  }
+
   get deployment(): Deployment {
-    if (!this.resolved) throw new Error(`dsh-superagent is waiting for setup: ${this.problem?.detail ?? 'setup has not run'}`)
+    if (!this.resolved) throw new Error(`dsh-ops-superagent is waiting for setup: ${this.problem?.detail ?? 'setup has not run'}`)
     return this.resolved
   }
+
   configured(): boolean { return this.resolved !== undefined }
-  /** Resolve deployment accounts and apply the worker environment, recording `SetupError` failures in `problem`/`feishuProblem` and rethrowing unexpected errors. */
+
   async run(settings: Settings): Promise<boolean> {
-    try { this.resolved = await this.resolve(settings); return true }
-    catch (error) {
+    try {
+      this.problem = undefined
+      this.resolved = await this.resolve(settings)
+      return true
+    } catch (error) {
       if (!(error instanceof SetupError)) throw error
       this.problem = error.problem
       return false
     }
   }
-  /** Trigger a restart to re-run setup, refusing if setup and Feishu are already healthy so running assignments are not interrupted. */
+
   check(): void {
-    if (this.configured() && !this.feishuProblem) throw new UserError('setupComplete')
+    if (this.configured()) throw new UserError('setupComplete')
     this.restart()
   }
-  /** Defer the restart to the next macrotask so the current HTTP or tool caller receives its response first. */
+
   restart(): void { setTimeout(this.host.restart, 0) }
-  /** Verify account CLIs for a modified source block before saving, ignoring setup errors belonging to other blocks. */
+
   async checkAccounts(block: SettingsBlock, settings: Settings): Promise<void> {
-    const { machine } = this.host
-    const check = block === 'source:feishu' ? resolveFeishuBot(machine, settings.sources.feishu?.config, this.probe())
-      : resolveDeployment(machine, settings.sources.github?.config, this.probe())
-    await check.catch((error: unknown) => { if (!(error instanceof SetupError) || error.place === block.slice(7)) throw error })
+    if (block !== 'source:ops') return
+    await resolveOpsDeployment(this.host.machine, settings.sources.ops?.config, this.host.probeFactory)
   }
-  async blockCommands(blocked: readonly string[]): Promise<void> {
-    if (this.resolved) await writeEnvironment(this.resolved, blocked)
+
+  async blockCommands(_blocked: readonly string[]): Promise<void> {
+    // No POSIX shims written on Windows/POSIX; blockedCommands are enforced via tool guards / environment rules.
   }
-  restore(): void { this.restoreEnvironment?.(); this.restoreEnvironment = undefined }
-  /** Probes CLIs the way worker shells run them, using `stateDir` as `cwd` since it exists even before the repository clone is valid. */
-  private probe() {
-    const { context, machine, lifetime } = this.host
-    return workerProbe(context.subprocess, machine.stateDir, machine.stateDir, lifetime)
+
+  restore(): void {
+    this.restoreEnvironment?.()
+    this.restoreEnvironment = undefined
   }
+
   private async resolve(settings: Settings): Promise<Deployment> {
-    const { context, machine, lifetime } = this.host
-    const probe = this.probe()
-    const deployment = await resolveDeployment(machine, settings.sources.github?.config, probe)
-    const feishu = await resolveFeishuBot(machine, settings.sources.feishu?.config, probe).catch((error: unknown) => {
-      if (!(error instanceof SetupError)) throw error
-      this.feishuProblem = error.problem
-      context.logger.warn('dsh-superagent leaves Feishu out: %s', error.message)
-      return undefined
-    })
-    const resolved = { ...deployment, ...(feishu ? { feishu } : {}) }
-    const machineProblem = (error: unknown): never => {
-      if (error instanceof SetupError) throw error
+    const { machine, probeFactory } = this.host
+    const resolved = await resolveOpsDeployment(machine, settings.sources.ops?.config, probeFactory)
+    try {
+      await prepareWorkDirectories(machine.stateDir, machine.skillsDir)
+    } catch (error) {
       throw new SetupError('environmentFailed', { output: error instanceof Error ? error.message : String(error) })
     }
-    await writeEnvironment(resolved, settings.executor.blockedCommands).catch(machineProblem)
-    this.restoreEnvironment = applyEnvironment(this.variables, machine.stateDir, this.path)
-    await verifyEnvironment(resolved, context.subprocess, lifetime).catch((error: unknown) => {
-      this.restore()
-      machineProblem(error)
-    })
+    this.restoreEnvironment = applyEnvironment(this.variables)
     return resolved
   }
 }

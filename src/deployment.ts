@@ -1,19 +1,24 @@
-/** Plugin configuration and startup verification for repository access and agent CLI identities. */
-import { LIMITS } from './limits.ts'
-import { accessSync, constants, statSync } from 'node:fs'
-import { delimiter, isAbsolute, join } from 'node:path'
+/** Plugin configuration and 3-step ops-api startup verification (Windows & POSIX). */
+import { hostname } from 'node:os'
 import type { Volatile } from '@deepseek-ai/cordis'
 import s from '@deepseek-ai/schemastery'
 import { z } from 'zod'
-import type { SubprocessRuntime } from '@deepseek-ai/dsh-subprocess'
-import { runAsWorker, sameDirectory, withoutDirectory, workerBin } from './infra/environment.ts'
+import { defaultSkillsDir } from './infra/environment.ts'
+import { isAbsolutePath } from './infra/paths.ts'
+import { LIMITS } from './limits.ts'
 import { SetupError } from './setup.ts'
 
 const reason = (error: unknown): string => error instanceof Error ? error.message : String(error)
-const absolute = (description: string) => s.string().pattern(/^\//).description(`${description} Absolute path.`)
-/** Plugin configuration of the dsh-superagent entry. Volatile fields apply without a restart because dsh-superagent reads them on each use; changing `stateDir` remounts the plugin. */
+const ABS_PATTERN = /^(?:\/.+|[A-Za-z]:[\\/].+)/
+const absolute = (description: string) => s.string().pattern(ABS_PATTERN).description(`${description} Absolute path (Windows or POSIX).`)
+
+/** Plugin configuration of the dsh-ops-superagent entry. */
 export const Config = s.object({
-  stateDir: absolute('Directory for the database, locks, worker shims, the agent\'s git configuration and, by default, the ticket directories.').required(),
+  stateDir: absolute('Directory for SQLite database, locks, and ticket work directories (e.g. D:\\dsh-ops-state).').required(),
+  skillsDir: s.string().pattern(/^(?:$|\/.+|[A-Za-z]:[\\/].+)/).default('')
+    .description('Optional shared external skills directory scanned by Router and all Workers (defaults to <stateDir>/skills).'),
+  cleanupWorkspaceOnClose: s.boolean().default(true)
+    .description('Automatically delete <stateDir>/work/<wo_id> after closure summary & context archive succeed.').volatile(),
   promptMaxChars: s.number().min(LIMITS.promptMaxChars.min).max(LIMITS.promptMaxChars.max).step(1).default(100000)
     .description('Largest saved prompt configuration, in characters.').volatile(),
   admissionContextMaxPages: s.number().min(LIMITS.admissionContextMaxPages.min).max(LIMITS.admissionContextMaxPages.max).step(1).default(10)
@@ -21,111 +26,212 @@ export const Config = s.object({
   admissionContextTimeoutMs: s.number().min(LIMITS.admissionContextTimeoutMs.min).max(LIMITS.admissionContextTimeoutMs.max).step(1)
     .default(15000).description('Time limit of one context read during an assessment, in milliseconds.').volatile(),
 })
+
 export type DeploymentConfig = ReturnType<typeof Config>
+
 export interface Machine {
   stateDir: string
+  skillsDir: string
+  cleanupWorkspaceOnClose: Volatile<boolean> | boolean
   promptMaxChars: Volatile<number>
   admissionContextMaxPages: Volatile<number>
   admissionContextTimeoutMs: Volatile<number>
 }
-const MOVED: Record<string, string> = {
-  repository: 'on the GitHub Source', branchPrefix: 'in the prepare command of the Execution settings', github: 'on the GitHub Source',
-  feishu: 'on the Feishu Source', author: 'prompt text', repositoryPath: 'in the prepare command of the Execution settings',
-  worktreeRoot: 'the ticket directory of the Execution settings', blockedCommands: 'in the Execution settings',
-}
 
-/** Read machine settings and reject unknown configuration keys (naming where deprecated keys moved). */
 export function machineOf(config: DeploymentConfig): Machine {
   const unknown = Object.keys(config).filter(key => !(key in (Config.dict ?? {})))
-  if (unknown.length) throw new Error(`dsh-superagent configuration has keys it does not use: ${unknown.map(key => MOVED[key] ? `${key} (now ${MOVED[key]})` : key).join(', ')}; docs/006-deployment.md lists the keys`)
-  const { stateDir, promptMaxChars, admissionContextMaxPages, admissionContextTimeoutMs } = config
-  return { stateDir, promptMaxChars, admissionContextMaxPages, admissionContextTimeoutMs }
+  if (unknown.length) {
+    throw new Error(`dsh-ops-superagent configuration has unknown keys: ${unknown.join(', ')}`)
+  }
+  if (!isAbsolutePath(config.stateDir)) {
+    throw new Error(`dsh-ops-superagent stateDir must be an absolute path (Windows or POSIX): ${config.stateDir}`)
+  }
+  const skillsDir = config.skillsDir?.trim() ? config.skillsDir.trim() : defaultSkillsDir(config.stateDir)
+  if (!isAbsolutePath(skillsDir)) {
+    throw new Error(`dsh-ops-superagent skillsDir must be an absolute path: ${skillsDir}`)
+  }
+  return {
+    stateDir: config.stateDir,
+    skillsDir,
+    cleanupWorkspaceOnClose: config.cleanupWorkspaceOnClose,
+    promptMaxChars: config.promptMaxChars,
+    admissionContextMaxPages: config.admissionContextMaxPages,
+    admissionContextTimeoutMs: config.admissionContextTimeoutMs,
+  }
 }
 
-export const GithubAccountsSchema = z.object({
-  repository: z.string().trim().regex(/^([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)?$/, 'owner/name').default(''),
-  cli: z.string().trim().default(''),
+export const OpsAccountSchema = z.object({
+  baseUrl: z.string().trim().default('https://110.42.211.132:8080/machine-hub/v2'),
+  botToken: z.string().trim().default(''),
+  envScope: z.enum(['prod', 'demo']).default('prod'),
+  analysisHost: z.string().trim().default(''),
+  tlsRejectUnauthorized: z.boolean().default(true),
 })
-export const FeishuBotSchema = z.object({ cli: z.string().trim().default('') })
+export type OpsAccountConfig = z.infer<typeof OpsAccountSchema>
+
 /** Source configuration keys that affect deployment setup and trigger a restart when changed. */
-export const SETUP_FIELDS: Readonly<Record<string, readonly string[]>> = { github: Object.keys(GithubAccountsSchema.shape), feishu: Object.keys(FeishuBotSchema.shape) }
+export const SETUP_FIELDS: Readonly<Record<string, readonly string[]>> = {
+  ops: ['baseUrl', 'botToken', 'envScope', 'analysisHost', 'tlsRejectUnauthorized'],
+}
+
+export interface OpsDeploymentInfo {
+  baseUrl: string
+  botToken: string
+  envScope: 'prod' | 'demo'
+  analysisHost: string
+  tlsRejectUnauthorized: boolean
+  actorId: string
+  username: string
+  displayName: string
+  botRole: string
+  hubInstanceId: string
+}
 
 export interface Deployment extends Machine {
-  repository: string
-  github: { cli: string; login: string; noreply: string }
-  feishu?: FeishuBot
-}
-export interface FeishuBot { cli: string; appId: string; brand: 'feishu' | 'lark'; botId: string; name: string }
-
-/** Resolve a command name or absolute path to an executable file, ignoring the worker shim directory. */
-export function executable(name: string, path: string, exclude?: string): string {
-  if (name.includes('/') && !isAbsolute(name)) throw new Error(`${name} must be a command name or an absolute path`)
-  const candidates = isAbsolute(name) ? [name] : path.split(delimiter).filter(dir => isAbsolute(dir) && !(exclude && sameDirectory(dir, exclude))).map(dir => join(dir, name))
-  for (const candidate of candidates) {
-    try { if (statSync(candidate).isFile()) { accessSync(candidate, constants.X_OK); return candidate } }
-    catch { /* Not an executable file here; try the next PATH directory. */ }
-  }
-  throw new Error(`${name} is not an executable file${isAbsolute(name) ? '' : ' on PATH'}`)
+  ops: OpsDeploymentInfo
 }
 
-export type Probe = (argv: string[]) => Promise<string>
-/** Run startup checks through DSH's worker subprocess service with worker shims removed from PATH so a `gh` wrapper script reaches the real binary. */
-export function workerProbe(subprocess: SubprocessRuntime, stateDir: string, cwd: string, signal: AbortSignal): Probe {
-  const path = withoutDirectory(process.env.PATH ?? '', workerBin(stateDir))
-  return argv => runAsWorker(subprocess, ['env', `PATH=${path}`, ...argv], cwd, AbortSignal.any([signal, AbortSignal.timeout(60_000)]))
+/** Narrow probe client interface matching live ops-api v3.1.0 responses. */
+export interface OpsSetupProbeClient {
+  whoami(): Promise<{
+    ok?: boolean
+    actor_id?: string
+    actor_type?: string
+    username?: string
+    display_name?: string
+    bot_role?: string
+    scoped_work_order_id?: string
+  }>
+  listActors(): Promise<{
+    actors?: Array<{
+      actor_id?: string
+      enabled?: boolean | number
+      publish_status?: string
+      bot_role?: string
+    }>
+  }>
+  getControlState(): Promise<{
+    ok?: boolean
+    env_scope?: string
+    hub_instance_id?: string
+    agent_actor_id?: string
+  }>
 }
 
-const GithubUser = z.object({ login: z.string().regex(/^[A-Za-z0-9-]+$/), id: z.number().int().positive() })
-const RepositoryAccess = z.object({ name: z.string().regex(/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/), push: z.boolean().nullable() })
-function parsed<T>(schema: z.ZodType<T>, text: string): T | undefined {
-  let value: unknown
-  try { value = JSON.parse(text) } catch { return undefined /* Non-JSON output; the caller surfaces the setup failure. */ }
-  const result = schema.safeParse(value)
-  return result.success ? result.data : undefined
-}
-/** Verify the agent's GitHub CLI identity and push access to the configured repository. */
-export async function resolveDeployment(machine: Machine, github: unknown, probe: Probe, path = process.env.PATH ?? ''): Promise<Deployment> {
-  const { stateDir } = machine
-  const accounts = GithubAccountsSchema.parse(github ?? {})
-  const remote = accounts.repository
-  if (!remote) throw new SetupError('repositoryUnset')
-  if (!accounts.cli) throw new SetupError('agentCliUnset')
-  let cli: string
-  try { cli = executable(accounts.cli, path, workerBin(stateDir)) } catch (error) { throw new SetupError('agentCliMissing', { output: reason(error) }) }
-  const text = await probe([cli, 'api', 'user']).catch((error: unknown) => { throw new SetupError('agentCliSignedOut', { output: reason(error) }) })
-  const agent = parsed(GithubUser, text)
-  if (!agent) throw new SetupError('agentCliNoAccount')
-  // Use the canonical repository name returned by GitHub so renamed repositories match incoming notifications.
-  const access = parsed(RepositoryAccess, await probe([cli, 'api', `repos/${remote}`, '--jq', '{name: .full_name, push: .permissions.push}']).catch((error: unknown) => {
-    throw new SetupError('repositoryUnreadable', { account: agent.login, repository: remote, output: reason(error) })
-  }))
-  if (!access) throw new SetupError('repositoryUnreported', { repository: remote })
-  const repository = access.name
-  if (access.push !== true) throw new SetupError('repositoryReadOnly', { account: agent.login, repository })
-  return { ...machine, repository, github: { cli, login: agent.login, noreply: `${agent.id}+${agent.login}@users.noreply.github.com` } }
-}
+export type OpsProbeFactory = (config: {
+  baseUrl: string
+  token: string
+  envScope: 'prod' | 'demo'
+  analysisHost: string
+  tlsRejectUnauthorized: boolean
+}) => OpsSetupProbeClient
 
-const AuthStatus = z.object({ appId: z.string().regex(/^cli_[A-Za-z0-9]+$/), brand: z.enum(['feishu', 'lark']).default('feishu'), identities: z.object({ bot: z.object({ status: z.string() }) }) })
-const BotInfo = z.object({ bot: z.object({ open_id: z.string().regex(/^ou_[A-Za-z0-9]+$/), app_name: z.string().default('') }) })
 /**
- * Verify that the configured Feishu CLI is authenticated as a bot and restricted to strict mode `bot`.
- * Workers invoke this CLI as `lark-cli`, so a CLI that also permits a user identity would let workers act as that user.
+ * Verify ops-platform-v3 master bot connectivity & authorization using real ops-api v3.1.0 fields:
+ * 1) GET /me -> actor_type === 'bot', !scoped_work_order_id, bot_role !== 'triage'
+ * 2) GET /actors -> enabled === true and (for prod) publish_status === 'published'
+ * 3) GET /v3/agent/control-state?env_scope=... -> verifies env_scope alignment
  */
-export async function resolveFeishuBot(machine: Machine, feishu: unknown, probe: Probe, path = process.env.PATH ?? ''): Promise<FeishuBot | undefined> {
-  const { cli: name } = FeishuBotSchema.parse(feishu ?? {})
-  if (!name) return undefined
-  const fail = (error: unknown): never => { throw error instanceof SetupError ? error : new SetupError('feishuCliFailed', { output: reason(error) }) }
-  let cli = ''
-  try { cli = executable(name, path, workerBin(machine.stateDir)) } catch (error) { fail(error) }
-  const run = (...args: string[]): Promise<string> => probe(['env', 'LARKSUITE_CLI_NO_UPDATE_NOTIFIER=1', 'LARKSUITE_CLI_NO_SKILLS_NOTIFIER=1', cli, ...args]).catch(fail)
-  const text = await run('auth', 'status')
-  const status = parsed(AuthStatus, text.slice(text.indexOf('{')))
-  if (!status) return fail(new SetupError('feishuNoApp'))
-  if (status.identities.bot.status !== 'ready') fail(new SetupError('feishuBotNotReady', { app: status.appId, status: status.identities.bot.status }))
-  const mode = /strict-mode:\s*(\w+)/.exec(await run('config', 'strict-mode'))?.[1]
-  if (mode !== 'bot') fail(new SetupError('feishuUserIdentity', { mode: mode ?? 'unknown' }))
-  // `--format json` unwraps only `data`, whereas this endpoint returns the payload under `bot`.
-  const info = parsed(BotInfo, (await run('api', 'GET', '/open-apis/bot/v3/info', '--as', 'bot', '--format', 'ndjson')).split('\n')[0] ?? '')
-  if (!info) return fail(new SetupError('feishuNoBot'))
-  return { cli, appId: status.appId, brand: status.brand, botId: info.bot.open_id, name: info.bot.app_name }
+export async function resolveOpsDeployment(
+  machine: Machine,
+  rawOpsConfig: unknown,
+  createClient: OpsProbeFactory,
+): Promise<Deployment> {
+  const cfg = OpsAccountSchema.parse(rawOpsConfig ?? {})
+  const baseUrl = cfg.baseUrl.replace(/\/+$/, '')
+  if (!baseUrl) throw new SetupError('opsUrlUnset')
+  if (!cfg.botToken) throw new SetupError('opsTokenUnset')
+  if (cfg.envScope === 'prod' && !baseUrl.startsWith('https://')) {
+    throw new SetupError('opsHttpsRequired', { baseUrl })
+  }
+  const analysisHost = cfg.analysisHost || hostname() || 'DSH-OPS'
+  const client = createClient({
+    baseUrl,
+    token: cfg.botToken,
+    envScope: cfg.envScope,
+    analysisHost,
+    tlsRejectUnauthorized: cfg.tlsRejectUnauthorized,
+  })
+
+  // Step 1: GET /me
+  let me: Awaited<ReturnType<OpsSetupProbeClient['whoami']>>
+  try {
+    me = await client.whoami()
+  } catch (error) {
+    const status = (error as { status?: number })?.status
+    if (status === 401 || status === 403) {
+      throw new SetupError('opsAuthFailed', { baseUrl, output: reason(error) })
+    }
+    throw new SetupError('opsUnreachable', { baseUrl, output: reason(error) })
+  }
+
+  const actorType = String(me.actor_type ?? '').trim().toLowerCase()
+  const actorId = String(me.actor_id ?? '').trim()
+  const botRole = String(me.bot_role ?? '').trim().toLowerCase()
+  const scopedWo = String(me.scoped_work_order_id ?? '').trim()
+
+  if (actorType !== 'bot' || !actorId) {
+    throw new SetupError('opsNotBot', { actorType: actorType || 'unknown' })
+  }
+  if (scopedWo || botRole === 'worker') {
+    throw new SetupError('opsScopedWorkerToken', { actorId })
+  }
+  if (actorId === 'bot:triage' || botRole === 'triage') {
+    throw new SetupError('opsTriageForbidden', { actorId })
+  }
+
+  // Step 2: GET /actors (check enabled & publish_status)
+  let actorsResp: Awaited<ReturnType<OpsSetupProbeClient['listActors']>>
+  try {
+    actorsResp = await client.listActors()
+  } catch (error) {
+    throw new SetupError('opsUnreachable', { baseUrl, output: reason(error) })
+  }
+  const actorRecord = (actorsResp.actors ?? []).find(row => row.actor_id === actorId)
+  if (actorRecord) {
+    if (actorRecord.enabled === false || actorRecord.enabled === 0) {
+      throw new SetupError('opsDisabled', { actorId })
+    }
+    const pubStatus = String(actorRecord.publish_status ?? 'sandbox').trim().toLowerCase()
+    if (cfg.envScope === 'prod' && pubStatus !== 'published') {
+      throw new SetupError('opsNotPublished', { actorId, status: pubStatus })
+    }
+  }
+
+  // Step 3: GET /v3/agent/control-state?env_scope=...
+  let control: Awaited<ReturnType<OpsSetupProbeClient['getControlState']>>
+  try {
+    control = await client.getControlState()
+  } catch (error) {
+    throw new SetupError('opsUnreachable', { baseUrl, output: reason(error) })
+  }
+  const actualEnv = String(control.env_scope ?? '').trim().toLowerCase()
+  if (actualEnv && actualEnv !== cfg.envScope) {
+    throw new SetupError('opsEnvMismatch', { actual: actualEnv, expected: cfg.envScope })
+  }
+
+  return {
+    ...machine,
+    ops: {
+      baseUrl,
+      botToken: cfg.botToken,
+      envScope: cfg.envScope,
+      analysisHost,
+      tlsRejectUnauthorized: cfg.tlsRejectUnauthorized,
+      actorId,
+      username: String(me.username ?? actorId),
+      displayName: String(me.display_name ?? me.username ?? actorId),
+      botRole: botRole || 'resolver',
+      hubInstanceId: String(control.hub_instance_id ?? ''),
+    },
+  }
+}
+
+/** Mask secret tokens for panel/API responses and logs. */
+export function maskToken(token: string): string {
+  const clean = (token ?? '').trim()
+  if (!clean) return ''
+  if (clean.length <= 12) return '***'
+  const prefix = clean.includes('_') ? `${clean.slice(0, clean.indexOf('_') + 1)}` : clean.slice(0, 4)
+  return `${prefix}...${clean.slice(-6)}`
 }
