@@ -13,7 +13,7 @@
 ## 第一步：拉取代码并构建校验
 
 ```powershell
-git clone <your-git-org>/dsh-ops-superagent.git
+git clone https://github.com/angrysweetmochi-group/dsh-ops-superagent.git
 cd dsh-ops-superagent
 corepack pnpm install
 corepack pnpm check

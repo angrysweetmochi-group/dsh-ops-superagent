@@ -4,6 +4,11 @@
   "license": "MIT",
   "version": "0.2.0",
   "private": false,
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/angrysweetmochi-group/dsh-ops-superagent.git"
+  },
+  "homepage": "https://github.com/angrysweetmochi-group/dsh-ops-superagent#readme",
   "description": "Dedicated DeepSeek Harness (DSH) bundle for ops-platform-v3 work-order collaboration: 1 work order = 1 persistent Worker session with scoped opsworker leases, native ops & F2 read-only machine tools, real snapshotEvents() dual archiving, Windows-first deployment, and local Router/Subagent chat with external Skill support.",
   "type": "module",
   "main": "lib/index.js",

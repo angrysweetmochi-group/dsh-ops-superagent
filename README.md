@@ -42,7 +42,7 @@ ops-platform-v3 (HTTPS / WSS / SSE)
 
 1. 克隆仓库并安装/构建（首次部署执行一次，或在启动器界面点击「构建插件」）：
    ```powershell
-   git clone <your-git-org>/dsh-ops-superagent.git
+   git clone https://github.com/angrysweetmochi-group/dsh-ops-superagent.git
    cd dsh-ops-superagent
    corepack pnpm install
    corepack pnpm build
