@@ -1,0 +1,15 @@
+dsh-ops-superagent
+Copyright (c) 2026 Role D / Machine Ops Team
+
+This project is a derivative work forked and detached from:
+  deepseek-ai/dsh-superagent-prototype
+  Commit: 8c32a9dc5d72c033816c6a8110b37f40cf94fba4
+  License: MIT License (see LICENSE)
+  Original Author: DeepSeek Harness Team <team@dsh.dev>
+
+Modifications include:
+- Removal of mandatory GitHub and Feishu Sources and POSIX git/CLI shims
+- First-class ops-platform-v3 work-order Source (REST + SSE + /bots/ws)
+- Per-work-order scoped opsworker lease management and 16 native ops/F2 tools
+- Automatic redacted DSH session snapshotEvents() context archiving & closure summaries
+- Windows-first paths, pwsh presets, denylist external MCP/Skill pass-through, and PowerShell management scripts

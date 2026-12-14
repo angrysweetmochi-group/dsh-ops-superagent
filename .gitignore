@@ -1,0 +1,11 @@
+node_modules/
+lib/
+.artifacts/
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+*.lock
+.env
+.env.*
+secrets/
+.superpowers/
