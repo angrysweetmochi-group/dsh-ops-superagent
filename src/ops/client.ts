@@ -156,9 +156,18 @@ export interface ParsedSseFrame {
   payload: Record<string, unknown>
 }
 
+export interface ControlEventMachineAuth {
+  request_id?: string
+  decision?: 'approved' | 'rejected' | string
+  hold_id?: string | null
+  hold_revision?: number
+  note?: string
+}
+
 export interface ControlEventEnvelope {
   seqId: number
   event: string
+  eventId?: string
   hubInstanceId: string
   envScope: string
   runId: string
@@ -166,7 +175,134 @@ export interface ControlEventEnvelope {
   commandId: string
   action: string
   divisionVersion?: number
+  /** v1.1 structured targeting, revisions, task & approval fields. */
+  actorId?: string
+  targetWorkerId?: string
+  agentId?: string
+  instanceId?: string
+  bindingRevision?: number
+  runRevision?: number
+  leaseRevision?: number
+  taskRef?: string
+  taskRevision?: number
+  triggerReason?: string
+  parentTaskRef?: string
+  machineAuth?: ControlEventMachineAuth
+  holdId?: string | null
+  holdRevision?: number
   data: Record<string, unknown>
+}
+
+export interface AgentMcpRpcRequest {
+  jsonrpc: '2.0'
+  id: number | string
+  method: string
+  params?: Record<string, unknown>
+}
+
+export interface AgentMcpRpcResponse {
+  jsonrpc?: '2.0'
+  id?: number | string | null
+  result?: {
+    content?: Array<{ type: string; text?: string }>
+    isError?: boolean
+    [key: string]: unknown
+  }
+  error?: {
+    code: number
+    message: string
+    data?: unknown
+  }
+}
+
+export type AgentMcpCatalogSource = 'order' | 'machine' | 'market' | 'forms' | 'trial'
+
+export interface AgentMcpCatalogRelease {
+  release_id: string
+  name: string
+  author?: string
+  version: string
+  digest?: string
+  source: AgentMcpCatalogSource
+  tools: string[]
+  machine_label?: string
+  app_id?: string
+  permissions?: string[]
+}
+
+export interface AgentMcpCatalogResult {
+  revision: string
+  unchanged?: boolean
+  items: AgentMcpCatalogRelease[]
+}
+
+export interface AgentMcpDescribeResult {
+  name: string
+  description: string
+  inputSchema: Record<string, unknown>
+  catalog_revision: string
+  effect?: 'read' | 'write' | 'job'
+  operation_id?: string
+}
+
+export interface AgentMcpExecuteResult {
+  status: string
+  result?: unknown
+  operation_id?: string
+  receipt_id?: string
+  request_id?: string
+  request_revision?: number
+  hold_id?: string | null
+  hold_revision?: number
+  action_kind?: string
+  message_id?: string
+  previous_hold_id?: string | null
+  [key: string]: unknown
+}
+
+export interface AgentMcpLookupOperationResult {
+  operation_id?: string
+  status: string
+  receipt_id?: string
+  result_ref?: string
+  error?: unknown
+  [key: string]: unknown
+}
+
+export function mapMcpErrorCodeToStatus(code: string): number {
+  switch (code.trim().toLowerCase()) {
+    case 'invalid_parameters':
+      return 400
+    case 'auth_expired':
+    case 'unauthorized':
+      return 401
+    case 'denied':
+    case 'machine_access_not_held':
+    case 'forbidden':
+    case 'agent_membership_revoked':
+    case 'agent_must_reinvite':
+      return 403
+    case 'stale_binding':
+    case 'stale_run':
+    case 'stale_hold':
+    case 'stale_catalog':
+    case 'version_conflict':
+    case 'idempotency_conflict':
+    case 'ambiguous_machine':
+    case 'ambiguous_app':
+    case 'control_halted':
+    case 'admin_override_stop':
+      return 409
+    case 'task_expired':
+      return 410
+    case 'busy':
+      return 429
+    case 'unavailable':
+    case 'unknown':
+      return 503
+    default:
+      return 400
+  }
 }
 
 export interface BotWsEvent {
@@ -251,11 +387,17 @@ export function parseSseLines(chunks: Iterable<string>, expectedEnvScope?: EnvSc
   return out
 }
 
+function optionalInt(raw: unknown): number | undefined {
+  if (typeof raw === 'number' && Number.isFinite(raw)) return Math.trunc(raw)
+  if (typeof raw === 'string' && /^\d+$/.test(raw.trim())) return Number.parseInt(raw.trim(), 10)
+  return undefined
+}
+
 /** Normalizes a parsed SSE frame from AgentControlHub into a flat control-event envelope. */
 export function extractControlEvent(frame: ParsedSseFrame): ControlEventEnvelope {
   const payload = frame.payload ?? {}
   const inner = payload.data && typeof payload.data === 'object' ? (payload.data as Record<string, unknown>) : {}
-  const event = String(frame.event || payload.event || '').trim()
+  const event = String(frame.event || payload.event || inner.type || payload.type || '').trim()
   const rawId = frame.id !== '' ? frame.id : payload.id
   const parsedSeq = Number(rawId)
   const seqId = Number.isFinite(parsedSeq) && parsedSeq > 0 ? Math.trunc(parsedSeq) : 0
@@ -264,9 +406,41 @@ export function extractControlEvent(frame: ParsedSseFrame): ControlEventEnvelope
   const mergedData: Record<string, unknown> = Object.keys(inner).length
     ? { ...payload, ...inner }
     : payload
+
+  const eventId = String(inner.event_id ?? payload.event_id ?? '').trim() || undefined
+  const actorId = String(inner.actor_id ?? inner.agent_actor_id ?? payload.actor_id ?? payload.agent_actor_id ?? '').trim() || undefined
+  const targetWorkerId = String(inner.target_worker_id ?? payload.target_worker_id ?? '').trim() || undefined
+  const agentId = String(inner.agent_id ?? payload.agent_id ?? '').trim() || undefined
+  const instanceId = String(inner.instance_id ?? payload.instance_id ?? '').trim() || undefined
+  const bindingRevision = optionalInt(inner.binding_revision ?? payload.binding_revision)
+  const runRevision = optionalInt(inner.run_revision ?? payload.run_revision)
+  const leaseRevision = optionalInt(inner.lease_revision ?? payload.lease_revision)
+  const taskRef = String(inner.task_ref ?? payload.task_ref ?? '').trim() || undefined
+  const taskRevision = optionalInt(inner.task_revision ?? inner.revision ?? payload.task_revision ?? payload.revision)
+  const triggerReason = String(inner.trigger_reason ?? payload.trigger_reason ?? '').trim() || undefined
+  const parentTaskRef = String(inner.parent_task_ref ?? payload.parent_task_ref ?? '').trim() || undefined
+  const rawMachineAuth = (inner.machine_auth && typeof inner.machine_auth === 'object'
+    ? inner.machine_auth
+    : payload.machine_auth && typeof payload.machine_auth === 'object'
+      ? payload.machine_auth
+      : undefined) as Record<string, unknown> | undefined
+  const machineAuth: ControlEventMachineAuth | undefined = rawMachineAuth
+    ? {
+      request_id: String(rawMachineAuth.request_id ?? '').trim() || undefined,
+      decision: String(rawMachineAuth.decision ?? '').trim() || undefined,
+      hold_id: rawMachineAuth.hold_id === null ? null : (String(rawMachineAuth.hold_id ?? '').trim() || undefined),
+      hold_revision: optionalInt(rawMachineAuth.hold_revision),
+      note: typeof rawMachineAuth.note === 'string' ? rawMachineAuth.note : undefined,
+    }
+    : undefined
+  const rawHoldId = inner.hold_id ?? payload.hold_id ?? rawMachineAuth?.hold_id
+  const holdId = rawHoldId === null ? null : (String(rawHoldId ?? '').trim() || undefined)
+  const holdRevision = optionalInt(inner.hold_revision ?? payload.hold_revision ?? rawMachineAuth?.hold_revision)
+
   return {
     seqId,
     event,
+    ...(eventId ? { eventId } : {}),
     hubInstanceId: String(payload.hub_instance_id ?? inner.hub_instance_id ?? '').trim(),
     envScope: String(payload.env_scope ?? inner.env_scope ?? '').trim().toLowerCase(),
     runId: String(inner.run_id ?? payload.run_id ?? '').trim(),
@@ -274,6 +448,20 @@ export function extractControlEvent(frame: ParsedSseFrame): ControlEventEnvelope
     commandId: String(inner.command_id ?? payload.command_id ?? '').trim(),
     action: String(inner.action ?? inner.command_type ?? payload.action ?? payload.command_type ?? '').trim().toLowerCase(),
     ...(divisionVersion !== undefined ? { divisionVersion } : {}),
+    ...(actorId ? { actorId } : {}),
+    ...(targetWorkerId ? { targetWorkerId } : {}),
+    ...(agentId ? { agentId } : {}),
+    ...(instanceId ? { instanceId } : {}),
+    ...(bindingRevision !== undefined ? { bindingRevision } : {}),
+    ...(runRevision !== undefined ? { runRevision } : {}),
+    ...(leaseRevision !== undefined ? { leaseRevision } : {}),
+    ...(taskRef ? { taskRef } : {}),
+    ...(taskRevision !== undefined ? { taskRevision } : {}),
+    ...(triggerReason ? { triggerReason } : {}),
+    ...(parentTaskRef ? { parentTaskRef } : {}),
+    ...(machineAuth ? { machineAuth } : {}),
+    ...(holdId !== undefined ? { holdId } : {}),
+    ...(holdRevision !== undefined ? { holdRevision } : {}),
     data: mergedData,
   }
 }
@@ -288,6 +476,7 @@ export class OpsApiClient {
   private readonly fetchImpl: typeof fetch
   private readonly webSocketImpl: typeof WebSocket
   private readonly wsPingIntervalMs: number
+  private rpcSeq = 0
 
   constructor(options: OpsApiClientOptions) {
     this.baseUrl = options.baseUrl.trim().replace(/\/+$/, '')
@@ -933,6 +1122,8 @@ export class OpsApiClient {
       toolMode?: string
       reuseExisting?: boolean
       targetRunId?: string
+      templateId?: string
+      templateRevision?: number
     } = {},
     signal?: AbortSignal,
   ) {
@@ -946,6 +1137,8 @@ export class OpsApiClient {
         tool_mode: opts.toolMode ?? 'toolkit_managed',
         reuse_existing: opts.reuseExisting ?? true,
         ...(opts.targetRunId ? { target_run_id: opts.targetRunId } : {}),
+        ...(opts.templateId ? { template_id: opts.templateId } : {}),
+        ...(opts.templateRevision !== undefined ? { template_revision: opts.templateRevision } : {}),
       },
       signal,
     })
@@ -1035,7 +1228,179 @@ export class OpsApiClient {
     return this.request<Record<string, unknown>>('GET', '/v3/archive/overview', { signal })
   }
 
-  // ---- F2 Field Machine Read-Only Tools ----
+  // ---- v1.1 Lease-Authenticated Agent MCP JSON-RPC Channel ----
+
+  /**
+   * Sends a single JSON-RPC 2.0 MCP request through M's lease-verified Worker proxy:
+   * `POST /v3/work-orders/{wo_id}/runs/{run_id}/agent-mcp`.
+   * Path parameters (`woId`, `runId`) MUST come solely from verified local lease records (never model input),
+   * and this client MUST carry only the Worker's scoped `opsworker_...` token (never master or personal credentials).
+   */
+  async callAgentMcp(
+    woId: string,
+    runId: string,
+    rpc: AgentMcpRpcRequest,
+    signal?: AbortSignal,
+  ): Promise<AgentMcpRpcResponse> {
+    if (!woId.trim() || !runId.trim()) {
+      throw new OpsApiError(400, 'invalid_binding_path', 'agent-mcp requires verified local work_order_id and run_id')
+    }
+    if (!this.token) {
+      throw new OpsApiError(401, 'auth_expired', 'agent-mcp requires an active scoped worker lease token')
+    }
+    const path = `/v3/work-orders/${encodeURIComponent(woId)}/runs/${encodeURIComponent(runId)}/agent-mcp`
+    return this.request<AgentMcpRpcResponse & Record<string, unknown>>('POST', path, {
+      body: rpc,
+      signal,
+    })
+  }
+
+  /**
+   * Invokes an L1 MCP tool (`get_task`, `claim_task`, `get_context`, `hub_catalog`, `hub_describe`, `hub_execute`,
+   * `finish_task`, `lookup_operation`) over `POST /v3/work-orders/{wo_id}/runs/{run_id}/agent-mcp` and unwraps
+   * the JSON-encoded text content and business error envelope.
+   */
+  async callAgentMcpTool<T extends Record<string, unknown> = Record<string, unknown>>(
+    woId: string,
+    runId: string,
+    toolName: string,
+    args: Record<string, unknown>,
+    signal?: AbortSignal,
+  ): Promise<T> {
+    const rpcId = ++this.rpcSeq
+    const rpcResp = await this.callAgentMcp(
+      woId,
+      runId,
+      {
+        jsonrpc: '2.0',
+        id: rpcId,
+        method: 'tools/call',
+        params: {
+          name: toolName,
+          arguments: args,
+        },
+      },
+      signal,
+    )
+    if (rpcResp.error) {
+      throw new OpsApiError(
+        502,
+        'mcp_protocol_error',
+        String(rpcResp.error.message || `JSON-RPC error ${rpcResp.error.code}`),
+        rpcResp.error,
+      )
+    }
+    const result = rpcResp.result ?? {}
+    let payload: Record<string, unknown> = {}
+    const firstText = Array.isArray(result.content)
+      ? result.content.find(c => c && typeof c === 'object' && typeof c.text === 'string')?.text
+      : undefined
+    if (typeof firstText === 'string' && firstText.trim()) {
+      try {
+        const parsed = JSON.parse(firstText)
+        payload = parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : { value: parsed }
+      } catch {
+        payload = { raw: firstText }
+      }
+    } else if (result && typeof result === 'object') {
+      payload = result as Record<string, unknown>
+    }
+
+    if (result.isError === true || payload.ok === false) {
+      const code = String(payload.code ?? 'mcp_tool_error').trim()
+      const msg = String(payload.message ?? payload.raw ?? `MCP tool ${toolName} failed (${code})`)
+      const status = mapMcpErrorCodeToStatus(code)
+      throw new OpsApiError(status, code, msg, payload)
+    }
+
+    if (payload.ok === true && payload.data && typeof payload.data === 'object' && !Array.isArray(payload.data)) {
+      const dataObj = payload.data as Record<string, unknown>
+      return {
+        ...dataObj,
+        ...(payload.operation_id !== undefined && dataObj.operation_id === undefined ? { operation_id: payload.operation_id } : {}),
+      } as T
+    }
+    return payload as T
+  }
+
+  mcpGetTask(woId: string, runId: string, args: { task_ref: string; revision: number }, signal?: AbortSignal) {
+    return this.callAgentMcpTool<Record<string, unknown>>(woId, runId, 'get_task', args, signal)
+  }
+
+  mcpClaimTask(woId: string, runId: string, args: { task_ref: string; revision: number }, signal?: AbortSignal) {
+    return this.callAgentMcpTool<Record<string, unknown>>(woId, runId, 'claim_task', args, signal)
+  }
+
+  mcpGetContext(
+    woId: string,
+    runId: string,
+    args: { task_ref: string; revision: number; known_cursor?: string; known_catalog?: string },
+    signal?: AbortSignal,
+  ) {
+    return this.callAgentMcpTool<Record<string, unknown>>(woId, runId, 'get_context', args, signal)
+  }
+
+  mcpHubCatalog(
+    woId: string,
+    runId: string,
+    args: { task_ref: string; task_revision: number; revision?: string },
+    signal?: AbortSignal,
+  ) {
+    return this.callAgentMcpTool<AgentMcpCatalogResult & Record<string, unknown>>(woId, runId, 'hub_catalog', args, signal)
+  }
+
+  mcpHubDescribe(
+    woId: string,
+    runId: string,
+    args: { task_ref: string; task_revision: number; release_id: string; tool: string },
+    signal?: AbortSignal,
+  ) {
+    return this.callAgentMcpTool<AgentMcpDescribeResult & Record<string, unknown>>(woId, runId, 'hub_describe', args, signal)
+  }
+
+  mcpHubExecute(
+    woId: string,
+    runId: string,
+    args: {
+      task_ref: string
+      task_revision: number
+      release_id: string
+      tool: string
+      arguments: Record<string, unknown>
+      catalog_revision: string
+      operation_id?: string
+    },
+    signal?: AbortSignal,
+  ) {
+    return this.callAgentMcpTool<AgentMcpExecuteResult>(woId, runId, 'hub_execute', args, signal)
+  }
+
+  mcpFinishTask(
+    woId: string,
+    runId: string,
+    args: {
+      task_ref: string
+      revision: number
+      outcome: 'done' | 'waiting_approval' | 'failed'
+      summary: string
+      artifact_refs?: string[]
+      request_id?: string
+    },
+    signal?: AbortSignal,
+  ) {
+    return this.callAgentMcpTool<Record<string, unknown>>(woId, runId, 'finish_task', args, signal)
+  }
+
+  mcpLookupOperation(
+    woId: string,
+    runId: string,
+    args: { task_ref: string; revision: number; operation_id: string },
+    signal?: AbortSignal,
+  ) {
+    return this.callAgentMcpTool<AgentMcpLookupOperationResult>(woId, runId, 'lookup_operation', args, signal)
+  }
+
+  // ---- F2 Field Machine Read-Only Tools (Legacy v3.1.0 Path) ----
 
   async callF2(action: F2Action, args: Record<string, unknown>, signal?: AbortSignal): Promise<Record<string, unknown>> {
     if (this.envScope !== 'prod' || !this.baseUrl.startsWith('https://')) {

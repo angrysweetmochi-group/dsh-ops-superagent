@@ -5,19 +5,108 @@ import type { PromptVersion } from './app/prompts.ts'
 import type { SettingsVersion } from './app/store.ts'
 import type { SettingsSave } from './policy.ts'
 
-/** Persisted single-work-order lease record managed by WorkerLeaseManager. */
+/** Current machine authorization hold bound strictly to one Worker instance & run. */
+export interface PersistedMachineHold {
+  holdId: string
+  holdRevision: number
+  machine: string
+  machineLabel?: string
+  appId?: string
+  permissions: string[]
+  machineInstanceRevision?: string
+  machineCatalogRevision?: string
+}
+
+/** Durable local task queue item written BEFORE advancing SSE/WS cursors. */
+export interface PersistedTaskQueueItem {
+  eventId: string
+  taskRef: string
+  taskRevision: number
+  triggerReason: string
+  actorId: string
+  instanceId: string
+  runId: string
+  workOrderId: string
+  parentTaskRef?: string
+  requestId?: string
+  decision?: 'approved' | 'rejected'
+  holdId?: string | null
+  holdRevision?: number
+  enqueuedAt: string
+  state: 'queued' | 'claimed' | 'waiting_approval' | 'done' | 'failed' | 'deferred' | 'expired'
+}
+
+/** Tracks an in-flight or completed side-effecting `operation_id` so unknown results ONLY query `lookup_operation`. */
+export interface PersistedOperationRecord {
+  operationId: string
+  taskRef: string
+  taskRevision: number
+  releaseId: string
+  tool: string
+  source: 'order' | 'machine' | 'market'
+  catalogRevision: string
+  argsDigest: string
+  holdId?: string | null
+  holdRevision?: number
+  status: 'described' | 'in_flight' | 'succeeded' | 'pending_approval' | 'failed' | 'unknown' | 'unavailable'
+  receiptId?: string
+  resultRef?: string
+  requestId?: string
+  errorCode?: string
+  updatedAt: string
+}
+
+/** Recorded when legacy `ops-wo-lease:<woId>` cache cannot be unambiguously mapped to one `(actor, run, lease)`. */
+export interface LegacyMigrationConflict {
+  woId: string
+  reason: string
+  preservedTicketId?: string
+  detectedAt: string
+  legacySnapshot: {
+    workerActorId?: string
+    runId?: string
+    leaseId?: string
+    workerRole?: string
+  }
+}
+
+/** Persisted single-instance Worker lease record managed by WorkerLeaseManager. */
 export interface PersistedWorkerLease {
+  /** Composite durable key: `<envScope>|<woId>|<actorId>|<instanceId|pending:...|legacy:...>` */
+  instanceKey?: string
+  envScope?: 'prod' | 'demo'
   woId: string
   ticketId: string
   leaseId: string
+  leaseRevision?: number
   workerActorId: string
   workerSuffix: string
   workerDisplayName: string
   runId: string
+  runRevision?: number
   roundNo?: number
   workerToken: string
   workerRole: 'worker' | 'kb_summary'
   divisionVersion: number
+  /** v1.1 unified protocol binding state; `instanceId` is strictly server-issued (never synthesized locally). */
+  protocolMode?: 'v1.1' | 'legacy'
+  bindingStatus?: 'bound' | 'pending_binding' | 'legacy'
+  agentId?: string
+  instanceId?: string
+  templateId?: string
+  templateRevision?: number
+  bindingRevision?: number
+  policyRevision?: number
+  /** Per-instance dynamic machine authorization hold & catalog snapshot (never shared across instances/restarts). */
+  activeHold?: PersistedMachineHold | null
+  holdRevision?: number
+  catalogRevision?: string
+  /** Per-instance v1.1 task execution state. */
+  activeTaskRef?: string
+  activeTaskRevision?: number
+  activeTaskState?: 'idle' | 'queued' | 'claimed' | 'waiting_approval' | 'done' | 'failed'
+  pendingApprovalRequestId?: string
+  pendingApprovalTaskRef?: string
   status: 'active' | 'paused' | 'stopped' | 'completed' | 'revoked'
   adminOverrideStopped?: boolean
   removedFromOrder?: boolean
@@ -62,6 +151,17 @@ export const KV = {
   sources: { labels: family<Record<string, string>, [source: string]>('source-labels:') },
   /** Ops Work-Order Source & WorkerLeaseManager durable state. */
   ops: {
+    /** Composite per-instance keys (envScope + woId + actorId + instanceId). */
+    leaseByKey: family<PersistedWorkerLease, [instanceKey: string]>('ops-inst-lease:'),
+    instanceKeyByTicket: family<string, [ticketId: string]>('ops-ticket-inst:'),
+    lastSeqByInstance: family<number, [instanceKey: string]>('ops-inst-seq:'),
+    holdCheckpointedByInstance: family<string, [instanceKey: string]>('ops-inst-hold-cp:'),
+    pendingWorkspaceCleanupByTicket: family<string, [ticketId: string]>('ops-ticket-cleanup:'),
+    taskInboxByInstance: family<PersistedTaskQueueItem[], [instanceKey: string]>('ops-inst-tasks:'),
+    processedEventsByInstance: family<string[], [instanceKey: string]>('ops-inst-events:'),
+    operationsByInstance: family<Record<string, PersistedOperationRecord>, [instanceKey: string]>('ops-inst-ops:'),
+    legacyMigrationConflictByWo: family<LegacyMigrationConflict, [woId: string]>('ops-legacy-conflict:'),
+    /** Legacy single-per-work-order keys (retained for safe migration & read-only trace). */
     ticketByWo: family<string, [woId: string]>('ops-wo-ticket:'),
     woByTicket: family<string, [ticketId: string]>('ops-ticket-wo:'),
     leaseByWo: family<PersistedWorkerLease, [woId: string]>('ops-wo-lease:'),

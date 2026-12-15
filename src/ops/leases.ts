@@ -1,11 +1,24 @@
 /**
- * Manages durable per-work-order scoped `opsworker_...` leases in SQLite (`KV.ops`).
- * Ensures the master bot token is only used for dispatching/revoking leases, while all
- * per-order collaboration, F2 calls, and archiving execute under the order's scoped lease token.
+ * Manages durable per-instance scoped `opsworker_...` leases in SQLite (`KV.ops`).
+ *
+ * Keying model (v1.1 multi-instance compliant):
+ * - Primary index: composite key `(envScope, woId, workerActorId, instanceId)` so multiple concurrent
+ *   Workers (`W1`, `W2`) on the same work order remain strictly isolated in lease, ticket, run, hold,
+ *   catalog, task queue, and operation IDs.
+ * - Reverse index: `ticketId -> instanceKey` (`KV.ops.instanceKeyByTicket`) for exact tool & idle binding.
+ * - Legacy single-per-wo cache (`KV.ops.leaseByWo`) is safely migrated ONLY when `(actor, run, lease)` maps
+ *   unambiguously; conflicts are flagged for authoritative re-query from M without guessing "latest by woId".
+ * - Missing Center binding (`instance_id` absent on a v1.1 response) is marked `pending_binding` and NEVER
+ *   synthesized locally.
  */
 import type { Store } from '../app/store.ts'
-import { KV, type PersistedWorkerLease } from '../kv.ts'
-import { OpsApiError, type OpsApiClient } from './client.ts'
+import {
+  KV,
+  type LegacyMigrationConflict,
+  type PersistedMachineHold,
+  type PersistedWorkerLease,
+} from '../kv.ts'
+import { OpsApiError, type EnvScope, type OpsApiClient } from './client.ts'
 
 const RENEW_SKEW_MS = 10 * 60_000
 
@@ -23,37 +36,171 @@ const NON_FALLBACK_RENEW_CODES = new Set([
   'newer_run_exists',
   'control_halted',
   'run_stopped_use_restart',
+  'template_required',
 ])
 
-function parseDispatchLease(
+function positiveIntOrUndefined(raw: unknown): number | undefined {
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw >= 0) return Math.trunc(raw)
+  if (typeof raw === 'string' && /^\d+$/.test(raw.trim())) return Number.parseInt(raw.trim(), 10)
+  return undefined
+}
+
+/** Builds a deterministic composite storage key for a Worker instance (never synthesizes `instanceId`). */
+export function makeWorkerInstanceKey(params: {
+  envScope?: EnvScope
+  woId: string
+  actorId: string
+  instanceId?: string
+  leaseId?: string
+  bindingStatus?: 'bound' | 'pending_binding' | 'legacy'
+}): string {
+  const env = params.envScope ?? 'prod'
+  const wo = params.woId.trim()
+  const actor = params.actorId.trim() || `worker:${wo}:W1`
+  const inst = (params.instanceId ?? '').trim()
+  if (inst) return `${env}|${wo}|${actor}|${inst}`
+  const suffix = params.bindingStatus === 'pending_binding'
+    ? `pending:${(params.leaseId ?? '').trim() || 'unbound'}`
+    : `legacy:${(params.leaseId ?? '').trim() || 'default'}`
+  return `${env}|${wo}|${actor}|${suffix}`
+}
+
+/** Resolves the composite key of a persisted lease record. */
+export function leaseKeyOf(lease: PersistedWorkerLease): string {
+  if (lease.instanceKey && lease.instanceKey.trim()) return lease.instanceKey.trim()
+  return makeWorkerInstanceKey({
+    envScope: lease.envScope,
+    woId: lease.woId,
+    actorId: lease.workerActorId || `worker:${lease.woId}:${lease.workerSuffix || 'W1'}`,
+    instanceId: lease.instanceId,
+    leaseId: lease.leaseId,
+    bindingStatus: lease.bindingStatus,
+  })
+}
+
+export interface WorkerInstanceQuery {
+  envScope?: EnvScope
+  woId: string
+  actorId?: string
+  instanceId?: string
+  runId?: string
+  leaseId?: string
+  workerSuffix?: string
+  ticketId?: string
+  workerRole?: 'worker' | 'kb_summary'
+}
+
+export interface RevisionCheckInput {
+  bindingRevision?: number
+  runRevision?: number
+  leaseRevision?: number
+}
+
+export interface LegacyMigrationResult {
+  migrated: string[]
+  conflicts: LegacyMigrationConflict[]
+  skipped: string[]
+}
+
+/**
+ * Parses M's dispatch or renewal response into a fresh `PersistedWorkerLease`.
+ * Strictly enforces:
+ * - `instance_id` is NEVER synthesized locally; missing Center binding is flagged `bindingStatus='pending_binding'`.
+ * - Reopened/restarted instances never inherit old holds, operation IDs, or task states.
+ */
+export function parseDispatchLease(
   woId: string,
   ticketId: string,
   role: 'worker' | 'kb_summary',
   resp: Record<string, unknown>,
-  fallbackRoundNo?: number,
+  opts: { fallbackRoundNo?: number; envScope?: EnvScope; allowMissingToken?: boolean } = {},
 ): PersistedWorkerLease {
   const lease = (resp.lease && typeof resp.lease === 'object' ? resp.lease : resp) as Record<string, unknown>
   const run = (resp.run && typeof resp.run === 'object' ? resp.run : {}) as Record<string, unknown>
+  const binding = (resp.binding && typeof resp.binding === 'object' ? resp.binding : {}) as Record<string, unknown>
   const workerToken = String(resp.worker_token_once ?? resp.worker_token ?? lease.worker_token_once ?? lease.worker_token ?? '').trim()
-  if (!workerToken) {
+  if (!workerToken && !opts.allowMissingToken) {
     throw new OpsApiError(502, 'missing_worker_token', `dispatch-worker for ${woId} returned no worker_token_once`)
   }
+  const rawEnv = String(resp.env_scope ?? lease.env_scope ?? binding.env_scope ?? opts.envScope ?? 'prod').trim().toLowerCase()
+  const envScope: EnvScope = rawEnv === 'demo' ? 'demo' : 'prod'
   const rawDiv = run.division_version ?? resp.division_version ?? lease.division_version ?? 1
   const divisionVersion = typeof rawDiv === 'number' && Number.isFinite(rawDiv) && rawDiv >= 1 ? Math.trunc(rawDiv) : 1
-  const rawRound = run.round_no ?? resp.round_no ?? lease.round_no ?? fallbackRoundNo
+  const rawRound = run.round_no ?? resp.round_no ?? lease.round_no ?? opts.fallbackRoundNo
   const roundNo = typeof rawRound === 'number' && Number.isFinite(rawRound) && rawRound >= 1 ? Math.trunc(rawRound) : undefined
+
+  const workerSuffix = String(lease.worker_suffix ?? resp.worker_suffix ?? (role === 'kb_summary' ? 'KB1' : 'W1')).trim()
+  const workerActorId = String(
+    lease.actor_id ?? resp.actor_id ?? lease.worker_actor_id ?? resp.worker_actor_id ?? `worker:${woId}:${workerSuffix}`,
+  ).trim()
+  const leaseId = String(lease.lease_id ?? resp.lease_id ?? '').trim()
+  const runId = String(run.run_id ?? lease.run_id ?? resp.run_id ?? '').trim()
+
+  // v1.1 Center binding metadata — strictly server-supplied, never synthesized
+  const instanceId = String(resp.instance_id ?? lease.instance_id ?? binding.instance_id ?? '').trim()
+  const agentId = String(resp.agent_id ?? lease.agent_id ?? binding.agent_id ?? '').trim()
+  const templateId = String(resp.template_id ?? lease.template_id ?? binding.template_id ?? '').trim()
+  const templateRevision = positiveIntOrUndefined(resp.template_revision ?? lease.template_revision ?? binding.template_revision)
+  const bindingRevision = positiveIntOrUndefined(resp.binding_revision ?? lease.binding_revision ?? binding.binding_revision)
+  const policyRevision = positiveIntOrUndefined(resp.policy_revision ?? lease.policy_revision ?? binding.policy_revision)
+  const runRevision = positiveIntOrUndefined(run.run_revision ?? resp.run_revision ?? lease.run_revision)
+  const leaseRevision = positiveIntOrUndefined(lease.lease_revision ?? resp.lease_revision)
+  const rawBindingStatus = String(resp.binding_status ?? lease.binding_status ?? binding.status ?? '').trim().toLowerCase()
+  const explicitPending = rawBindingStatus === 'pending_binding' || rawBindingStatus === 'waiting_binding' || resp.binding_pending === true || lease.binding_pending === true
+
+  const hasV11Metadata = Boolean(
+    instanceId
+    || agentId
+    || templateId
+    || templateRevision !== undefined
+    || bindingRevision !== undefined
+    || runRevision !== undefined
+    || leaseRevision !== undefined
+    || explicitPending,
+  )
+
+  const protocolMode: 'v1.1' | 'legacy' = hasV11Metadata ? 'v1.1' : 'legacy'
+  const bindingStatus: 'bound' | 'pending_binding' | 'legacy' = !hasV11Metadata
+    ? 'legacy'
+    : instanceId
+      ? 'bound'
+      : 'pending_binding'
+
+  const instanceKey = makeWorkerInstanceKey({
+    envScope,
+    woId,
+    actorId: workerActorId,
+    instanceId,
+    leaseId,
+    bindingStatus,
+  })
+
   return {
+    instanceKey,
+    envScope,
     woId,
     ticketId,
-    leaseId: String(lease.lease_id ?? resp.lease_id ?? '').trim(),
-    workerActorId: String(lease.worker_actor_id ?? resp.worker_actor_id ?? '').trim(),
-    workerSuffix: String(lease.worker_suffix ?? resp.worker_suffix ?? (role === 'kb_summary' ? 'KB1' : 'W1')).trim(),
+    leaseId,
+    ...(leaseRevision !== undefined ? { leaseRevision } : {}),
+    workerActorId,
+    workerSuffix,
     workerDisplayName: String(lease.worker_display_name ?? resp.worker_display_name ?? '').trim(),
-    runId: String(run.run_id ?? lease.run_id ?? resp.run_id ?? '').trim(),
+    runId,
+    ...(runRevision !== undefined ? { runRevision } : {}),
     ...(roundNo !== undefined ? { roundNo } : {}),
     workerToken,
     workerRole: role,
     divisionVersion,
+    protocolMode,
+    bindingStatus,
+    ...(agentId ? { agentId } : {}),
+    ...(instanceId ? { instanceId } : {}),
+    ...(templateId ? { templateId } : {}),
+    ...(templateRevision !== undefined ? { templateRevision } : {}),
+    ...(bindingRevision !== undefined ? { bindingRevision } : {}),
+    ...(policyRevision !== undefined ? { policyRevision } : {}),
+    activeHold: null,
+    activeTaskState: 'idle',
     status: 'active',
     adminOverrideStopped: false,
     removedFromOrder: false,
@@ -62,92 +209,486 @@ function parseDispatchLease(
   }
 }
 
-/** Manages per-work-order scoped `opsworker_...` leases, restart renewals, and `kb_summary` lease transitions. */
+export type LeaseControlPatch = Partial<Pick<
+  PersistedWorkerLease,
+  | 'status'
+  | 'divisionVersion'
+  | 'runId'
+  | 'runRevision'
+  | 'roundNo'
+  | 'leaseRevision'
+  | 'bindingRevision'
+  | 'policyRevision'
+  | 'templateId'
+  | 'templateRevision'
+  | 'agentId'
+  | 'instanceId'
+  | 'bindingStatus'
+  | 'activeHold'
+  | 'holdRevision'
+  | 'catalogRevision'
+  | 'activeTaskRef'
+  | 'activeTaskRevision'
+  | 'activeTaskState'
+  | 'pendingApprovalRequestId'
+  | 'pendingApprovalTaskRef'
+  | 'adminOverrideStopped'
+  | 'removedFromOrder'
+  | 'workerToken'
+  | 'expiresAt'
+>>
+
+/** Manages per-instance scoped `opsworker_...` leases, multi-instance isolation, restart renewals, and `kb_summary` transitions. */
 export class WorkerLeaseManager {
   constructor(
     private readonly store: Pick<Store, 'get' | 'set' | 'delete' | 'keys' | 'atomic'>,
     private readonly masterClient: () => OpsApiClient,
   ) {}
 
+  private currentEnvScope(): EnvScope {
+    try {
+      return this.masterClient().envScope
+    } catch {
+      return 'prod'
+    }
+  }
+
+  /** Primary composite lookup by `instanceKey`. */
+  getByInstanceKey(instanceKey: string): PersistedWorkerLease | undefined {
+    const row = this.store.get(KV.ops.leaseByKey(instanceKey))
+    return row ? { ...row, instanceKey: row.instanceKey || instanceKey } : undefined
+  }
+
+  /** Reverse lookup: `ticketId -> instanceKey`. */
+  instanceKeyForTicket(ticketId: string): string | undefined {
+    const direct = this.store.get(KV.ops.instanceKeyByTicket(ticketId))
+    if (direct) return direct
+    const woId = this.store.get(KV.ops.woByTicket(ticketId))
+    if (!woId) return undefined
+    const matches = this.listByWo(woId).filter(row => row.ticketId === ticketId)
+    if (matches.length === 1) return leaseKeyOf(matches[0]!)
+    const legacy = this.store.get(KV.ops.leaseByWo(woId))
+    if (legacy && (!legacy.ticketId || legacy.ticketId === ticketId)) return leaseKeyOf(legacy)
+    return undefined
+  }
+
+  /** Reverse lookup: `ticketId -> PersistedWorkerLease` (exact instance isolation for W1/W2). */
+  getByTicket(ticketId: string): PersistedWorkerLease | undefined {
+    const instKey = this.store.get(KV.ops.instanceKeyByTicket(ticketId))
+    if (instKey) {
+      const exact = this.getByInstanceKey(instKey)
+      if (exact) return exact
+    }
+    const woId = this.woIdFor(ticketId)
+    if (!woId) return undefined
+    const byTicket = this.listByWo(woId).find(row => row.ticketId === ticketId)
+    if (byTicket) return byTicket
+    return this.store.get(KV.ops.leaseByWo(woId))
+  }
+
+  /** Lists all persisted Worker instances across both composite storage and any unmigrated legacy records. */
+  listAll(envScope?: EnvScope): PersistedWorkerLease[] {
+    const byKey = new Map<string, PersistedWorkerLease>()
+    for (const k of this.store.keys(KV.ops.leaseByKey)) {
+      const row = this.store.get(k)
+      if (!row) continue
+      const normalized: PersistedWorkerLease = { ...row, instanceKey: row.instanceKey || k.slice(KV.ops.leaseByKey.prefix.length) }
+      if (envScope && normalized.envScope && normalized.envScope !== envScope) continue
+      byKey.set(normalized.instanceKey!, normalized)
+    }
+    // Include any legacy `leaseByWo` records not yet mirrored under `leaseByKey`
+    for (const k of this.store.keys(KV.ops.leaseByWo)) {
+      const legacy = this.store.get(k)
+      if (!legacy) continue
+      if (envScope && legacy.envScope && legacy.envScope !== envScope) continue
+      const alreadyPresent = [...byKey.values()].some(
+        existing => existing.woId === legacy.woId
+          && (
+            (legacy.instanceKey && existing.instanceKey === legacy.instanceKey)
+            || (legacy.leaseId && existing.leaseId === legacy.leaseId)
+            || (legacy.workerActorId && existing.workerActorId === legacy.workerActorId && legacy.runId === existing.runId)
+          ),
+      )
+      if (!alreadyPresent) {
+        const key = leaseKeyOf(legacy)
+        byKey.set(key, { ...legacy, instanceKey: key })
+      }
+    }
+    return [...byKey.values()]
+  }
+
+  /** Lists all persisted Worker instances belonging to `woId` (e.g. both W1 and W2). */
+  listByWo(woId: string, envScope?: EnvScope): PersistedWorkerLease[] {
+    return this.listAll(envScope).filter(row => row.woId === woId)
+  }
+
+  /**
+   * Exact composite instance finder using `(envScope, woId, actorId, instanceId, runId, leaseId, workerSuffix, ticketId)`.
+   * Returns `undefined` when ambiguous (multiple matching instances) so callers never pick an arbitrary Worker.
+   */
+  findInstance(query: WorkerInstanceQuery): PersistedWorkerLease | undefined {
+    if (query.ticketId) {
+      const byTicket = this.getByTicket(query.ticketId)
+      if (!byTicket) return undefined
+      if (byTicket.woId !== query.woId) return undefined
+      if (query.envScope && byTicket.envScope && byTicket.envScope !== query.envScope) return undefined
+      if (query.instanceId && byTicket.instanceId && byTicket.instanceId !== query.instanceId) return undefined
+      if (query.actorId && byTicket.workerActorId && byTicket.workerActorId.toLowerCase() !== query.actorId.toLowerCase()) return undefined
+      return byTicket
+    }
+    const candidates = this.listByWo(query.woId, query.envScope).filter(row => {
+      if (query.workerRole && row.workerRole !== query.workerRole) return false
+      if (query.instanceId) {
+        if (row.instanceId !== query.instanceId) return false
+      }
+      if (query.actorId) {
+        const want = query.actorId.trim().toLowerCase()
+        const canonical = `worker:${row.woId}:${row.workerSuffix || 'W1'}`.toLowerCase()
+        const rowActor = (row.workerActorId || canonical).toLowerCase()
+        if (rowActor !== want && canonical !== want && `sim:${canonical}` !== want) return false
+      }
+      if (query.runId && row.runId && row.runId !== query.runId) return false
+      if (query.leaseId && row.leaseId && row.leaseId !== query.leaseId) return false
+      if (query.workerSuffix && row.workerSuffix.toLowerCase() !== query.workerSuffix.trim().toLowerCase()) return false
+      return true
+    })
+    if (candidates.length === 1) return candidates[0]
+    // If multiple historical rows match the same actor/suffix, disambiguate ONLY if exactly one is active/paused
+    if (candidates.length > 1 && !query.instanceId && !query.runId && !query.leaseId) {
+      const live = candidates.filter(r => r.status === 'active' || r.status === 'paused')
+      if (live.length === 1) return live[0]
+    }
+    return undefined
+  }
+
+  /**
+   * Verifies incoming control/event revision monotonicity against the persisted instance lease.
+   * Rejects stale events whose `bindingRevision`, `runRevision`, or `leaseRevision` is older than stored state.
+   */
+  verifyRevisions(lease: PersistedWorkerLease, incoming: RevisionCheckInput): { ok: boolean; staleField?: string } {
+    if (
+      incoming.bindingRevision !== undefined
+      && lease.bindingRevision !== undefined
+      && incoming.bindingRevision < lease.bindingRevision
+    ) {
+      return { ok: false, staleField: 'binding_revision' }
+    }
+    if (
+      incoming.runRevision !== undefined
+      && lease.runRevision !== undefined
+      && incoming.runRevision < lease.runRevision
+    ) {
+      return { ok: false, staleField: 'run_revision' }
+    }
+    if (
+      incoming.leaseRevision !== undefined
+      && lease.leaseRevision !== undefined
+      && incoming.leaseRevision < lease.leaseRevision
+    ) {
+      return { ok: false, staleField: 'lease_revision' }
+    }
+    return { ok: true }
+  }
+
+  /**
+   * Backwards-compatible single-work-order getter.
+   * For multi-instance work orders (W1 + W2), prefer `getByTicket(ticketId)`, `getByInstanceKey(key)`, or `findInstance(...)`.
+   */
   get(woId: string): PersistedWorkerLease | undefined {
+    const all = this.listByWo(woId)
+    if (all.length === 1) return all[0]
+    if (all.length > 1) {
+      const legacy = this.store.get(KV.ops.leaseByWo(woId))
+      if (legacy) {
+        const matched = all.find(r => r.instanceKey === legacy.instanceKey || (legacy.instanceId && r.instanceId === legacy.instanceId))
+        if (matched) return matched
+      }
+      const active = all.filter(r => r.status === 'active' || r.status === 'paused')
+      if (active.length === 1) return active[0]
+      return legacy ?? all[0]
+    }
     return this.store.get(KV.ops.leaseByWo(woId))
   }
 
   ticketIdFor(woId: string): string | undefined {
+    const lease = this.get(woId)
+    if (lease?.ticketId) return lease.ticketId
     return this.store.get(KV.ops.ticketByWo(woId))
   }
 
   woIdFor(ticketId: string): string | undefined {
+    const instKey = this.store.get(KV.ops.instanceKeyByTicket(ticketId))
+    if (instKey) {
+      const lease = this.getByInstanceKey(instKey)
+      if (lease?.woId) return lease.woId
+    }
     return this.store.get(KV.ops.woByTicket(ticketId))
   }
 
-  getByTicket(ticketId: string): PersistedWorkerLease | undefined {
-    const woId = this.woIdFor(ticketId)
-    return woId ? this.get(woId) : undefined
-  }
-
   modeOf(ticketId: string): 'work' | 'kb_summary' {
+    const byTicket = this.getByTicket(ticketId)
+    if (byTicket) return byTicket.workerRole === 'kb_summary' ? 'kb_summary' : 'work'
     return this.store.get(KV.ops.modeByTicket(ticketId)) ?? 'work'
   }
 
-  listAll(): PersistedWorkerLease[] {
-    return this.store.keys(KV.ops.leaseByWo)
-      .map(key => this.store.get(key))
-      .filter((row): row is PersistedWorkerLease => row !== undefined)
+  listActive(envScope?: EnvScope): PersistedWorkerLease[] {
+    return this.listAll(envScope).filter(row => row.status === 'active' || row.status === 'paused')
   }
 
-  listActive(): PersistedWorkerLease[] {
-    return this.listAll().filter(row => row.status === 'active' || row.status === 'paused')
+  listStopped(envScope?: EnvScope): PersistedWorkerLease[] {
+    return this.listAll(envScope).filter(row => row.status === 'stopped')
   }
 
-  listStopped(): PersistedWorkerLease[] {
-    return this.listAll().filter(row => row.status === 'stopped')
+  /** Lists instances whose Center `instance_id` binding is pending (surfaces "等待绑定" in UI/health). */
+  listPendingBindings(envScope?: EnvScope): PersistedWorkerLease[] {
+    return this.listAll(envScope).filter(
+      row => row.bindingStatus === 'pending_binding' && (row.status === 'active' || row.status === 'paused'),
+    )
   }
 
   /**
-   * Lists all non-`kb_summary` leases that are not currently active/paused and have not been removed from
-   * the work order, so host reconciliation detects engineer restarts from `stopped`, `completed`, or `revoked`
-   * (e.g. after offline convergence) states.
+   * Lists non-`kb_summary` instances eligible for engineer restart reconciliation (`stopped`, `completed`, or `revoked`).
+   * Deduplicates by `(envScope, woId, workerActorId)` keeping only the latest instance per actor so historical
+   * superseded leases never trigger stale restarts after a newer lease was active, removed, or admin-stopped.
    */
-  listRestartEligible(): PersistedWorkerLease[] {
-    return this.listAll().filter(
+  listRestartEligible(envScope?: EnvScope): PersistedWorkerLease[] {
+    const all = this.listAll(envScope)
+    const latestByActor = new Map<string, PersistedWorkerLease>()
+    for (const row of all) {
+      const actorKey = `${row.envScope ?? 'prod'}|${row.woId}|${(row.workerActorId || row.workerSuffix).toLowerCase()}`
+      const prev = latestByActor.get(actorKey)
+      if (!prev) {
+        latestByActor.set(actorKey, row)
+        continue
+      }
+      const prevActive = prev.status === 'active' || prev.status === 'paused'
+      const rowActive = row.status === 'active' || row.status === 'paused'
+      if (rowActive && !prevActive) {
+        latestByActor.set(actorKey, row)
+      } else if (rowActive === prevActive && (row.updatedAt >= prev.updatedAt || (row.roundNo ?? 0) > (prev.roundNo ?? 0))) {
+        latestByActor.set(actorKey, row)
+      }
+    }
+    return [...latestByActor.values()].filter(
       row => row.workerRole !== 'kb_summary'
         && !row.removedFromOrder
         && (row.status === 'stopped' || row.status === 'completed' || row.status === 'revoked'),
     )
   }
 
-  bindTicket(woId: string, ticketId: string, mode: 'work' | 'kb_summary' = 'work'): void {
+  bindTicket(woId: string, ticketId: string, mode: 'work' | 'kb_summary' = 'work', instanceKey?: string): void {
     this.store.atomic(() => {
-      this.store.set(KV.ops.ticketByWo(woId), ticketId)
+      if (instanceKey) {
+        this.store.set(KV.ops.instanceKeyByTicket(ticketId), instanceKey)
+      }
+      const existingWoTicket = this.store.get(KV.ops.ticketByWo(woId))
+      if (!existingWoTicket || existingWoTicket === ticketId) {
+        this.store.set(KV.ops.ticketByWo(woId), ticketId)
+      }
       this.store.set(KV.ops.woByTicket(ticketId), woId)
       this.store.set(KV.ops.modeByTicket(ticketId), mode)
     })
   }
 
   save(lease: PersistedWorkerLease): PersistedWorkerLease {
+    const normalized: PersistedWorkerLease = {
+      ...lease,
+      envScope: lease.envScope ?? this.currentEnvScope(),
+      instanceKey: lease.instanceKey || leaseKeyOf(lease),
+    }
+    const instKey = normalized.instanceKey!
     this.store.atomic(() => {
-      this.store.set(KV.ops.leaseByWo(lease.woId), lease)
-      if (lease.ticketId) {
-        this.store.set(KV.ops.ticketByWo(lease.woId), lease.ticketId)
-        this.store.set(KV.ops.woByTicket(lease.ticketId), lease.woId)
-        this.store.set(KV.ops.modeByTicket(lease.ticketId), lease.workerRole === 'kb_summary' ? 'kb_summary' : 'work')
+      this.store.set(KV.ops.leaseByKey(instKey), normalized)
+      // Maintain legacy `leaseByWo` / `ticketByWo` ONLY when unambiguous (absent or same instance/actor)
+      const prevLegacy = this.store.get(KV.ops.leaseByWo(normalized.woId))
+      const sameLegacySlot = !prevLegacy
+        || prevLegacy.instanceKey === instKey
+        || (prevLegacy.workerActorId === normalized.workerActorId && (!prevLegacy.instanceId || prevLegacy.instanceId === normalized.instanceId))
+        || (prevLegacy.status !== 'active' && prevLegacy.status !== 'paused' && normalized.status === 'active')
+      if (sameLegacySlot) {
+        this.store.set(KV.ops.leaseByWo(normalized.woId), normalized)
+        if (normalized.ticketId) this.store.set(KV.ops.ticketByWo(normalized.woId), normalized.ticketId)
+      }
+      if (normalized.ticketId) {
+        this.store.set(KV.ops.instanceKeyByTicket(normalized.ticketId), instKey)
+        this.store.set(KV.ops.woByTicket(normalized.ticketId), normalized.woId)
+        this.store.set(KV.ops.modeByTicket(normalized.ticketId), normalized.workerRole === 'kb_summary' ? 'kb_summary' : 'work')
       }
     })
-    return lease
+    return normalized
   }
 
   /**
-   * Ensures an active single-work-order `opsworker_...` lease exists for `woId`.
-   * Reuses an existing active non-expiring lease; otherwise dispatches a fresh lease from the master bot.
+   * Registers a lease directly from an M dispatch/renew payload (e.g. multi-instance W1/W2 or template dispatch).
+   */
+  registerDispatchedLease(
+    woId: string,
+    ticketId: string,
+    role: 'worker' | 'kb_summary',
+    resp: Record<string, unknown>,
+    opts: { fallbackRoundNo?: number; envScope?: EnvScope; allowMissingToken?: boolean } = {},
+  ): PersistedWorkerLease {
+    const parsed = parseDispatchLease(woId, ticketId, role, resp, {
+      envScope: opts.envScope ?? this.currentEnvScope(),
+      fallbackRoundNo: opts.fallbackRoundNo,
+      allowMissingToken: opts.allowMissingToken,
+    })
+    return this.save(parsed)
+  }
+
+  /**
+   * Migrates legacy `KV.ops.leaseByWo` records into composite `KV.ops.leaseByKey` records.
+   * Strictly enforces U2-to-D §1:
+   * - Only records uniquely mapping `(workerActorId, leaseId, runId|kb_summary)` with zero conflict are migrated.
+   * - Ambiguous or conflicting records are NEVER guessed by "latest woId" — they are flagged in
+   *   `KV.ops.legacyMigrationConflictByWo` for authoritative re-query from M, while preserving original
+   *   `ticketId` and session history for read-only tracing.
+   */
+  migrateLegacyCache(envScope?: EnvScope): LegacyMigrationResult {
+    const targetEnv = envScope ?? this.currentEnvScope()
+    const result: LegacyMigrationResult = { migrated: [], conflicts: [], skipped: [] }
+    const existingComposite = this.store.keys(KV.ops.leaseByKey)
+      .map(k => this.store.get(k))
+      .filter((r): r is PersistedWorkerLease => r !== undefined)
+
+    for (const legacyKey of this.store.keys(KV.ops.leaseByWo)) {
+      const legacy = this.store.get(legacyKey)
+      if (!legacy) continue
+      const woId = legacy.woId || legacyKey.slice(KV.ops.leaseByWo.prefix.length)
+      const legacyEnv = legacy.envScope ?? targetEnv
+      if (envScope && legacyEnv !== envScope) {
+        result.skipped.push(woId)
+        continue
+      }
+
+      const actor = String(legacy.workerActorId ?? '').trim()
+      const leaseId = String(legacy.leaseId ?? '').trim()
+      const runId = String(legacy.runId ?? '').trim()
+      const isKb = legacy.workerRole === 'kb_summary'
+
+      // Must uniquely identify original actor, lease, and run (unless kb_summary)
+      if (!actor || !leaseId || (!isKb && !runId)) {
+        const conflict: LegacyMigrationConflict = {
+          woId,
+          reason: 'missing_unique_identity_fields',
+          preservedTicketId: legacy.ticketId || undefined,
+          detectedAt: new Date().toISOString(),
+          legacySnapshot: { workerActorId: actor, runId, leaseId, workerRole: legacy.workerRole },
+        }
+        this.store.set(KV.ops.legacyMigrationConflictByWo(woId), conflict)
+        result.conflicts.push(conflict)
+        continue
+      }
+
+      const sameWoComposite = existingComposite.filter(r => r.woId === woId && (r.envScope ?? targetEnv) === legacyEnv)
+      const exactExisting = sameWoComposite.find(
+        r => r.workerActorId === actor && r.leaseId === leaseId && r.runId === runId,
+      )
+      if (exactExisting) {
+        result.skipped.push(woId)
+        continue
+      }
+      // Conflict if another distinct composite instance already exists on the same woId with different actor/run/lease
+      if (sameWoComposite.length > 0) {
+        const conflict: LegacyMigrationConflict = {
+          woId,
+          reason: 'conflicting_composite_instances_requery_m',
+          preservedTicketId: legacy.ticketId || undefined,
+          detectedAt: new Date().toISOString(),
+          legacySnapshot: { workerActorId: actor, runId, leaseId, workerRole: legacy.workerRole },
+        }
+        this.store.set(KV.ops.legacyMigrationConflictByWo(woId), conflict)
+        result.conflicts.push(conflict)
+        continue
+      }
+
+      const protocolMode: 'v1.1' | 'legacy' = legacy.instanceId ? 'v1.1' : (legacy.protocolMode ?? 'legacy')
+      const bindingStatus: 'bound' | 'pending_binding' | 'legacy' = legacy.instanceId
+        ? 'bound'
+        : protocolMode === 'v1.1'
+          ? 'pending_binding'
+          : 'legacy'
+      const instKey = makeWorkerInstanceKey({
+        envScope: legacyEnv,
+        woId,
+        actorId: actor,
+        instanceId: legacy.instanceId,
+        leaseId,
+        bindingStatus,
+      })
+      const migratedLease: PersistedWorkerLease = {
+        ...legacy,
+        envScope: legacyEnv,
+        instanceKey: instKey,
+        protocolMode,
+        bindingStatus,
+      }
+      this.store.atomic(() => {
+        this.store.set(KV.ops.leaseByKey(instKey), migratedLease)
+        if (migratedLease.ticketId) {
+          this.store.set(KV.ops.instanceKeyByTicket(migratedLease.ticketId), instKey)
+          this.store.set(KV.ops.woByTicket(migratedLease.ticketId), woId)
+        }
+        const legacySeq = this.store.get(KV.ops.lastSeqByWo(woId))
+        if (legacySeq !== undefined && this.store.get(KV.ops.lastSeqByInstance(instKey)) === undefined) {
+          this.store.set(KV.ops.lastSeqByInstance(instKey), legacySeq)
+        }
+        this.store.delete(KV.ops.legacyMigrationConflictByWo(woId))
+      })
+      existingComposite.push(migratedLease)
+      result.migrated.push(instKey)
+    }
+    return result
+  }
+
+  getMigrationConflicts(): LegacyMigrationConflict[] {
+    return this.store.keys(KV.ops.legacyMigrationConflictByWo)
+      .map(k => this.store.get(k))
+      .filter((r): r is LegacyMigrationConflict => r !== undefined)
+  }
+
+  clearMigrationConflict(woId: string): void {
+    this.store.delete(KV.ops.legacyMigrationConflictByWo(woId))
+  }
+
+  /**
+   * Ensures an active single-instance `opsworker_...` lease exists.
+   * Supports multiple concurrent instances (`W1`, `W2`) on the same work order when `workerSuffix`, `actorId`,
+   * `instanceId`, or `allowMultipleInstances` is specified.
    */
   async ensureWorkLease(
     woId: string,
     ticketId: string,
-    opts: { taskScope?: string; workerSuffix?: string; ttlMinutes?: number; targetRunId?: string; reuseExisting?: boolean; roundNo?: number } = {},
+    opts: {
+      taskScope?: string
+      workerSuffix?: string
+      actorId?: string
+      instanceId?: string
+      templateId?: string
+      templateRevision?: number
+      ttlMinutes?: number
+      targetRunId?: string
+      reuseExisting?: boolean
+      allowMultipleInstances?: boolean
+      roundNo?: number
+    } = {},
     signal?: AbortSignal,
   ): Promise<PersistedWorkerLease> {
-    const existing = this.get(woId)
+    const envScope = this.currentEnvScope()
+    const existing = opts.allowMultipleInstances || opts.actorId || opts.instanceId || opts.workerSuffix
+      ? (
+        this.findInstance({
+          envScope,
+          woId,
+          ticketId: opts.allowMultipleInstances && !opts.actorId && !opts.instanceId && !opts.workerSuffix ? ticketId : undefined,
+          actorId: opts.actorId,
+          instanceId: opts.instanceId,
+          workerSuffix: opts.workerSuffix,
+          workerRole: 'worker',
+        })
+      )
+      : this.get(woId)
+
     if (
       existing
       && existing.workerRole === 'worker'
@@ -156,28 +697,31 @@ export class WorkerLeaseManager {
       && (!opts.targetRunId || existing.runId === opts.targetRunId)
       && !isExpiringSoon(existing.expiresAt)
     ) {
-      if (existing.ticketId !== ticketId) this.save({ ...existing, ticketId, updatedAt: new Date().toISOString() })
-      return this.get(woId)!
+      if (existing.ticketId !== ticketId) {
+        return this.save({ ...existing, ticketId, updatedAt: new Date().toISOString() })
+      }
+      return existing
     }
 
-    // If an active #W1 lease is merely nearing expiry (and not switching to a new targetRunId), renew it in-place rather than minting a duplicate #W2.
+    // Renew expiring active lease in-place without minting a duplicate suffix or swapping template
     if (existing && existing.workerRole === 'worker' && existing.status === 'active' && existing.leaseId && !opts.targetRunId) {
       try {
         const extended = await this.masterClient().renewWorker(woId, existing.leaseId, opts.ttlMinutes ?? 180, signal)
-        const nextExpires = String(
-          (extended.lease && typeof extended.lease === 'object' ? (extended.lease as Record<string, unknown>).expires_at : undefined)
-          ?? extended.expires_at
-          ?? existing.expiresAt,
-        ).trim()
+        const leaseObj = (extended.lease && typeof extended.lease === 'object' ? extended.lease : extended) as Record<string, unknown>
+        const nextExpires = String(leaseObj.expires_at ?? extended.expires_at ?? existing.expiresAt).trim()
+        const nextLeaseRev = positiveIntOrUndefined(leaseObj.lease_revision ?? extended.lease_revision)
+        const nextInstId = String(leaseObj.instance_id ?? extended.instance_id ?? existing.instanceId ?? '').trim()
         return this.save({
           ...existing,
           ticketId,
+          ...(nextLeaseRev !== undefined ? { leaseRevision: nextLeaseRev } : {}),
+          ...(nextInstId ? { instanceId: nextInstId, bindingStatus: 'bound' as const } : {}),
           expiresAt: nextExpires,
           updatedAt: new Date().toISOString(),
         })
       } catch (error) {
         if (error instanceof OpsApiError && NON_FALLBACK_RENEW_CODES.has(error.code)) {
-          this.recordLeaseGuardError(woId, error)
+          this.recordLeaseGuardErrorByKey(leaseKeyOf(existing), error)
           throw error
         }
         // Fall through to in-place dispatch-worker renewal reusing the same suffix & runId.
@@ -191,10 +735,12 @@ export class WorkerLeaseManager {
           ttlMinutes: opts.ttlMinutes ?? 180,
           reuseExisting: true,
           ...(existing.runId ? { targetRunId: existing.runId } : {}),
+          ...(existing.templateId ? { templateId: existing.templateId } : {}),
+          ...(existing.templateRevision !== undefined ? { templateRevision: existing.templateRevision } : {}),
         },
         signal,
       )
-      return this.save(parseDispatchLease(woId, ticketId, 'worker', inPlace, existing.roundNo))
+      return this.save(parseDispatchLease(woId, ticketId, 'worker', inPlace, { fallbackRoundNo: existing.roundNo, envScope }))
     }
 
     const resp = await this.masterClient().dispatchWorker(
@@ -204,41 +750,77 @@ export class WorkerLeaseManager {
         workerSuffix: opts.workerSuffix ?? '',
         taskScope: opts.taskScope ?? `DSH Worker for ${woId}`,
         ttlMinutes: opts.ttlMinutes ?? 180,
-        reuseExisting: opts.reuseExisting ?? Boolean(opts.workerSuffix || opts.targetRunId),
+        reuseExisting: opts.reuseExisting ?? Boolean(!opts.allowMultipleInstances && (opts.workerSuffix || opts.targetRunId)),
         ...(opts.targetRunId ? { targetRunId: opts.targetRunId } : {}),
+        ...(opts.templateId ? { templateId: opts.templateId } : {}),
+        ...(opts.templateRevision !== undefined ? { templateRevision: opts.templateRevision } : {}),
       },
       signal,
     )
-    return this.save(parseDispatchLease(woId, ticketId, 'worker', resp, opts.roundNo))
+    return this.save(parseDispatchLease(woId, ticketId, 'worker', resp, { fallbackRoundNo: opts.roundNo, envScope }))
   }
 
-  private recordLeaseGuardError(woId: string, error: OpsApiError): void {
+  private recordLeaseGuardErrorByKey(instanceKey: string, error: OpsApiError): void {
     if (error.code === 'admin_override_stop') {
-      this.updateControlState(woId, { status: 'stopped', adminOverrideStopped: true, workerToken: '' })
+      this.updateControlStateByKey(instanceKey, { status: 'stopped', adminOverrideStopped: true, workerToken: '' })
     } else if (error.code === 'agent_must_reinvite' || error.code === 'agent_membership_revoked') {
-      this.updateControlState(woId, { status: 'revoked', removedFromOrder: true, workerToken: '' })
+      this.updateControlStateByKey(instanceKey, { status: 'revoked', removedFromOrder: true, workerToken: '' })
     }
   }
 
   /**
-   * Renews an existing Worker's lease in-place when an engineer clicks Restart (`agent.worker_restart_requested`).
-   * Strictly passes `reuse_existing: true`, `worker_suffix`, and `target_run_id` so the server renews `#W1`
-   * on the engineer-created run without spawning `#W2`. Never bypasses `admin_override_stop`,
-   * `agent_must_reinvite`, `platform_bug_bot_forbidden`, or `newer_run_exists` guards.
+   * Renews or replaces a Worker lease when an engineer restarts a run (`agent.worker_restart_requested`).
+   * Strictly ensures reopened/restarted instances NEVER inherit old Worker credentials, `operation_id`s, or machine holds.
    */
   async renewForRestart(
     woId: string,
     ticketId: string,
     workerSuffix: string,
     targetRunId?: string,
-    signalOrOpts?: AbortSignal | { taskScope?: string; roundNo?: number; signal?: AbortSignal },
+    signalOrOpts?: AbortSignal | {
+      taskScope?: string
+      roundNo?: number
+      instanceKey?: string
+      templateId?: string
+      templateRevision?: number
+      signal?: AbortSignal
+    },
     maybeSignal?: AbortSignal,
   ): Promise<PersistedWorkerLease> {
     const opts = signalOrOpts && typeof signalOrOpts === 'object' && !('aborted' in signalOrOpts)
       ? signalOrOpts
       : {}
     const signal = maybeSignal ?? (signalOrOpts && 'aborted' in signalOrOpts ? signalOrOpts : opts.signal)
-    const suffix = workerSuffix.trim() || this.get(woId)?.workerSuffix || 'W1'
+    const envScope = this.currentEnvScope()
+    const prior = (opts.instanceKey ? this.getByInstanceKey(opts.instanceKey) : undefined)
+      ?? this.getByTicket(ticketId)
+      ?? this.findInstance({ envScope, woId, workerSuffix: workerSuffix || undefined })
+      ?? this.get(woId)
+    const suffix = workerSuffix.trim() || prior?.workerSuffix || 'W1'
+    const priorKey = prior ? leaseKeyOf(prior) : undefined
+
+    const finalizeFreshRestart = (resp: Record<string, unknown>): PersistedWorkerLease => {
+      const fresh = parseDispatchLease(woId, ticketId, 'worker', resp, { fallbackRoundNo: opts.roundNo, envScope })
+      // Archive prior instance record cleanly without inheriting credentials, holds, or operation_ids
+      if (prior && priorKey && priorKey !== fresh.instanceKey) {
+        this.store.set(KV.ops.leaseByKey(priorKey), {
+          ...prior,
+          status: prior.status === 'revoked' ? 'revoked' : 'stopped',
+          workerToken: '',
+          activeHold: null,
+          activeTaskState: 'idle',
+          pendingApprovalRequestId: undefined,
+          pendingApprovalTaskRef: undefined,
+          updatedAt: new Date().toISOString(),
+        })
+      } else if (priorKey) {
+        // Same composite key (legacy in-place renewal): wipe old operations & task inbox so nothing leaks across runs
+        this.store.delete(KV.ops.operationsByInstance(priorKey))
+        this.store.delete(KV.ops.taskInboxByInstance(priorKey))
+      }
+      return this.save(fresh)
+    }
+
     try {
       const resp = await this.masterClient().dispatchWorker(
         woId,
@@ -249,17 +831,19 @@ export class WorkerLeaseManager {
           ttlMinutes: 180,
           reuseExisting: true,
           ...(targetRunId ? { targetRunId } : {}),
+          ...(opts.templateId ? { templateId: opts.templateId } : {}),
+          ...(opts.templateRevision !== undefined ? { templateRevision: opts.templateRevision } : {}),
         },
         signal,
       )
-      return this.save(parseDispatchLease(woId, ticketId, 'worker', resp, opts.roundNo))
+      return finalizeFreshRestart(resp)
     } catch (error) {
       if (error instanceof OpsApiError) {
-        this.recordLeaseGuardError(woId, error)
+        if (priorKey) this.recordLeaseGuardErrorByKey(priorKey, error)
         if (error.status === 403 || NON_FALLBACK_RENEW_CODES.has(error.code)) {
           throw error
         }
-        // Only degrade when talking to an ancient pre-patch server that rejects target_run_id (400/422 or legacy 409 lease_not_active).
+        // Only degrade when talking to an ancient pre-patch server that rejects target_run_id
         if (error.status === 400 || error.status === 422 || (error.status === 409 && error.code === 'lease_not_active')) {
           const fallback = await this.masterClient().dispatchWorker(
             woId,
@@ -271,7 +855,7 @@ export class WorkerLeaseManager {
             },
             signal,
           )
-          return this.save(parseDispatchLease(woId, ticketId, 'worker', fallback, opts.roundNo))
+          return finalizeFreshRestart(fallback)
         }
       }
       throw error
@@ -279,11 +863,12 @@ export class WorkerLeaseManager {
   }
 
   /**
-   * Dispatches a 30-minute read-only `kb_summary` lease (`reuseExisting=true`), reusing the existing
-   * `#W1` identity if this order had a Worker or auto-allocating `#KB1` for pure-human orders.
+   * Dispatches a 30-minute read-only `kb_summary` lease (`reuseExisting=true`).
+   * Strictly clears any machine hold or extension catalog upon transitioning to `kb_summary`.
    */
   async ensureKbSummaryLease(woId: string, ticketId: string, signal?: AbortSignal): Promise<PersistedWorkerLease> {
-    const existing = this.get(woId)
+    const envScope = this.currentEnvScope()
+    const existing = this.getByTicket(ticketId) ?? this.get(woId)
     if (
       existing
       && existing.workerRole === 'kb_summary'
@@ -291,8 +876,10 @@ export class WorkerLeaseManager {
       && existing.workerToken
       && !isExpiringSoon(existing.expiresAt)
     ) {
-      if (existing.ticketId !== ticketId) this.save({ ...existing, ticketId, updatedAt: new Date().toISOString() })
-      return this.get(woId)!
+      if (existing.ticketId !== ticketId) {
+        return this.save({ ...existing, ticketId, activeHold: null, catalogRevision: undefined, updatedAt: new Date().toISOString() })
+      }
+      return existing
     }
     const resp = await this.masterClient().dispatchWorker(
       woId,
@@ -304,27 +891,117 @@ export class WorkerLeaseManager {
       },
       signal,
     )
-    return this.save(parseDispatchLease(woId, ticketId, 'kb_summary', resp))
+    const parsed = parseDispatchLease(woId, ticketId, 'kb_summary', resp, { envScope })
+    if (existing) {
+      const priorKey = leaseKeyOf(existing)
+      if (priorKey !== parsed.instanceKey) {
+        // Demote old work instance cleanly while keeping its read-only history
+        this.store.set(KV.ops.leaseByKey(priorKey), {
+          ...existing,
+          status: existing.status === 'active' || existing.status === 'paused' ? 'completed' : existing.status,
+          workerToken: '',
+          activeHold: null,
+          catalogRevision: undefined,
+          updatedAt: new Date().toISOString(),
+        })
+      }
+    }
+    return this.save({
+      ...parsed,
+      activeHold: null,
+      catalogRevision: undefined,
+      pendingApprovalRequestId: undefined,
+      pendingApprovalTaskRef: undefined,
+    })
   }
 
-  updateControlState(
-    woId: string,
-    patch: Partial<Pick<PersistedWorkerLease, 'status' | 'divisionVersion' | 'runId' | 'roundNo' | 'adminOverrideStopped' | 'removedFromOrder' | 'workerToken' | 'expiresAt'>>,
-  ): PersistedWorkerLease | undefined {
-    const current = this.get(woId)
+  /** Updates persisted control/binding/hold/task state for ONE exact Worker instance. */
+  updateControlStateByKey(instanceKey: string, patch: LeaseControlPatch): PersistedWorkerLease | undefined {
+    const current = this.getByInstanceKey(instanceKey)
     if (!current) return undefined
-    return this.save({
+    const nextStatus = patch.status ?? current.status
+    const terminating = nextStatus === 'stopped' || nextStatus === 'revoked' || nextStatus === 'completed'
+    const next: PersistedWorkerLease = {
       ...current,
       ...patch,
+      ...(terminating
+        ? {
+          activeHold: null,
+          catalogRevision: undefined,
+          pendingApprovalRequestId: undefined,
+          pendingApprovalTaskRef: undefined,
+        }
+        : {}),
+      ...(patch.workerToken !== undefined ? { workerToken: patch.workerToken } : {}),
+      updatedAt: new Date().toISOString(),
+    }
+    if (nextStatus === 'stopped' || nextStatus === 'revoked') {
+      // Freeze pending queue & drop stale in-flight executable catalogs for terminated instance
+      this.store.delete(KV.ops.taskInboxByInstance(instanceKey))
+    }
+    return this.save(next)
+  }
+
+  /** Updates persisted machine hold snapshot for ONE exact Worker instance (monotone `holdRevision`). */
+  updateMachineHoldByKey(
+    instanceKey: string,
+    hold: PersistedMachineHold | null,
+    holdRevision?: number,
+  ): PersistedWorkerLease | undefined {
+    const current = this.getByInstanceKey(instanceKey)
+    if (!current) return undefined
+    const effectiveRev = holdRevision ?? hold?.holdRevision ?? current.holdRevision
+    if (
+      effectiveRev !== undefined
+      && current.holdRevision !== undefined
+      && effectiveRev < current.holdRevision
+    ) {
+      return current
+    }
+    return this.save({
+      ...current,
+      activeHold: hold,
+      ...(effectiveRev !== undefined ? { holdRevision: effectiveRev } : {}),
+      // Invalidate cached catalog whenever hold changes
+      catalogRevision: undefined,
       updatedAt: new Date().toISOString(),
     })
+  }
+
+  /** Backwards-compatible control-state updater for single-instance work orders. */
+  updateControlState(woId: string, patch: LeaseControlPatch): PersistedWorkerLease | undefined {
+    const current = this.get(woId)
+    if (!current) return undefined
+    return this.updateControlStateByKey(leaseKeyOf(current), patch)
+  }
+
+  markCompletedByKey(instanceKey: string): PersistedWorkerLease | undefined {
+    return this.updateControlStateByKey(instanceKey, { status: 'completed' })
   }
 
   markCompleted(woId: string): PersistedWorkerLease | undefined {
     return this.updateControlState(woId, { status: 'completed' })
   }
 
-  /** Returns a scoped `OpsApiClient` bound exclusively to `woId`'s `opsworker_...` lease token. */
+  /** Returns a scoped `OpsApiClient` bound exclusively to ONE exact Worker instance's `opsworker_...` token. */
+  clientForInstance(instanceKey: string): OpsApiClient {
+    const lease = this.getByInstanceKey(instanceKey)
+    if (!lease || !lease.workerToken) {
+      throw new OpsApiError(401, 'lease_not_found', `No active scoped opsworker lease found for instance ${instanceKey}`)
+    }
+    return this.masterClient().withToken(lease.workerToken)
+  }
+
+  /** Returns a scoped `OpsApiClient` bound exclusively to `ticketId`'s Worker instance token. */
+  clientForTicket(ticketId: string): OpsApiClient {
+    const lease = this.getByTicket(ticketId)
+    if (!lease || !lease.workerToken) {
+      throw new OpsApiError(401, 'lease_not_found', `No active scoped opsworker lease found for ticket ${ticketId}`)
+    }
+    return this.masterClient().withToken(lease.workerToken)
+  }
+
+  /** Backwards-compatible scoped `OpsApiClient` lookup by `woId`. */
   clientFor(woId: string): OpsApiClient {
     const lease = this.get(woId)
     if (!lease || !lease.workerToken) {

@@ -171,15 +171,21 @@ export class ContextArchiver {
   async archive(
     woId: string,
     checkpointReason: 'hold' | 'archive' | 'handoff' | 'manual',
-    opts: { sessionId: string; contextSummary?: string; signal?: AbortSignal },
+    opts: { sessionId: string; ticketId?: string; instanceKey?: string; contextSummary?: string; signal?: AbortSignal },
   ): Promise<Record<string, unknown>> {
-    const lease = this.leases.get(woId)
+    const lease = (opts.instanceKey ? this.leases.getByInstanceKey(opts.instanceKey) : undefined)
+      ?? (opts.ticketId ? this.leases.getByTicket(opts.ticketId) : undefined)
+      ?? this.leases.get(woId)
     const snapshot = await this.extractSnapshot(opts.sessionId)
     const summary = redactSecrets(
       opts.contextSummary?.trim()
       || `DSH Worker (${opts.sessionId}) ${checkpointReason} 检查点：共 ${snapshot.eventCount} 条对话、${snapshot.toolCallsCount} 次工具调用`,
     )
-    const client = this.leases.clientFor(woId)
+    const client = opts.instanceKey
+      ? this.leases.clientForInstance(opts.instanceKey)
+      : opts.ticketId
+        ? this.leases.clientForTicket(opts.ticketId)
+        : this.leases.clientFor(woId)
     return client.archiveWorkerContext(
       woId,
       {

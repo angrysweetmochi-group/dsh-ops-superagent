@@ -255,7 +255,7 @@ describe('Task 5: 16 native ops/F2 Worker tools, external MCP/Skill pass-through
     expect(denied).not.toContain('subagent')
   })
 
-  it('registers all 22 ops/Checklist/Plan/F2 tools, enforces division_version & halt guards, supports item attachments/pasted_images, and restricts kb_summary mode to read-only + submit', async () => {
+  it('registers all 30 ops/Checklist/Plan/MachineAuth/Hub/F2 tools, enforces division_version & halt guards, supports item attachments/pasted_images, and restricts kb_summary mode to read-only + submit', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'dsh-ops-tools-'))
     dirs.push(dir)
     const store = new Store(join(dir, 'orchestrator.sqlite'))
@@ -345,7 +345,7 @@ describe('Task 5: 16 native ops/F2 Worker tools, external MCP/Skill pass-through
         kbSubmittedCalls.push({ woId, ticketId, cleanupDir })
       },
     }, ticket)
-    expect(tools).toHaveLength(22)
+    expect(tools).toHaveLength(30)
     const byName = new Map(tools.map(t => [t.name, t]))
     const execCtx = new AbortController().signal
 

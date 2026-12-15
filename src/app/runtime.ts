@@ -41,6 +41,7 @@ import { OpsWorkOrderController, type OpsSourceConfig } from '../sources/ops.ts'
 import { OpsApiClient } from '../ops/client.ts'
 import { ContextArchiver } from '../ops/context-archive.ts'
 import { WorkerLeaseManager } from '../ops/leases.ts'
+import { WorkerMcpSessionManager } from '../ops/worker-mcp.ts'
 import { Sessions } from './sessions.ts'
 import { Settings } from './settings.ts'
 import { sourceContextOf, type SourceContextDeps } from './source-context.ts'
@@ -71,6 +72,7 @@ export class Runtime extends Service implements SourceHost {
   readonly engine: Engine
   readonly passes: Passes
   readonly leases: WorkerLeaseManager
+  readonly workerMcp: WorkerMcpSessionManager
   readonly archiver: ContextArchiver
   readonly opsController: OpsWorkOrderController
   readonly ready: Promise<void>
@@ -150,6 +152,7 @@ export class Runtime extends Service implements SourceHost {
         if (!c) throw new Error('OpsApiClient is not configured yet')
         return c
       })
+      const workerMcp = this.workerMcp = new WorkerMcpSessionManager(store, leases)
       const archiver = this.archiver = new ContextArchiver(ctx, leases)
 
       const sessions = this.sessions = new Sessions({
@@ -230,6 +233,7 @@ export class Runtime extends Service implements SourceHost {
         engine,
         stateDir: machine.stateDir,
         leases,
+        workerMcp,
         archiver,
         masterClient: () => this.opsClient(),
         config: () => this.opsConfig(),
@@ -284,14 +288,15 @@ export class Runtime extends Service implements SourceHost {
         },
         opsWorker: {
           leases,
+          workerMcp,
           archiver,
           stateDir: machine.stateDir,
           cleanupWorkspaceOnClose: () => {
             const srcCfg = this.opsConfig()
             return srcCfg ? srcCfg.cleanupWorkspaceOnClose : readCleanupFlag(machine.cleanupWorkspaceOnClose)
           },
-          onKnowledgeSummarySubmitted: (woId, _ticketId, cleanupDir) => {
-            return this.opsController.markArchiveJobCompleted(woId, cleanupDir)
+          onKnowledgeSummarySubmitted: (woId, ticketId, cleanupDir) => {
+            return this.opsController.markArchiveJobCompleted(woId, cleanupDir, ticketId)
           },
         },
         requestPass: () => { passes.request() },

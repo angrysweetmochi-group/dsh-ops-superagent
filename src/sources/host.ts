@@ -25,6 +25,7 @@ export interface SourceHost {
   /** Optional ops-workorder controller & master API client exposed by Runtime to the ops Source plugin. */
   readonly opsController?: import('./ops.ts').OpsWorkOrderController
   readonly leases?: import('../ops/leases.ts').WorkerLeaseManager
+  readonly workerMcp?: import('../ops/worker-mcp.ts').WorkerMcpSessionManager
   opsClient?(): import('../ops/client.ts').OpsApiClient | undefined
 }
 /** Display label, URL, and facts (`null` removes a fact) that a Source publishes on a Thread. */
