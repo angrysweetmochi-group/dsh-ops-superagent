@@ -1454,8 +1454,8 @@ export const opsKind: SourceKind<OpsSourceConfig> = {
   kind: 'ops',
   title: { zh: '工单协作平台 (ops-platform-v3)', en: 'Work-Order Platform (ops-platform-v3)' },
   description: {
-    zh: '直连工单协作平台 HTTPS/WSS/SSE，为每张工单派驻独立 Worker 租约，内置 16 个工单与 F2 现场机台只读诊断工具。',
-    en: 'Connects directly to ops-platform-v3 over HTTPS/WSS/SSE with per-order scoped Worker leases and 16 native ops/F2 tools.',
+    zh: '直连工单协作平台 HTTPS/WSS/SSE，为每张工单派驻独立 Worker 租约，内置 22 个工单（含 Checklist / 计划表）与 F2 现场机台只读诊断工具。',
+    en: 'Connects directly to ops-platform-v3 over HTTPS/WSS/SSE with per-order scoped Worker leases and 22 native ops/Checklist/Plan/F2 tools.',
   },
   schema: OpsSourceConfigSchema,
   fields: [

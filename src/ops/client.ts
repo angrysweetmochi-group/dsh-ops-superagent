@@ -8,6 +8,72 @@ import { basename, extname } from 'node:path'
 export const AGENT_KIT_PROTOCOL_VERSION = '2'
 export type EnvScope = 'prod' | 'demo'
 export type WorkerActivityState = 'working' | 'standby' | 'waiting_reply'
+export type ChecklistItemStatus = 'pending' | 'passed' | 'failed' | 'na' | 'skip' | 'skipped'
+export type PlanItemStatus = 'pending' | 'in_progress' | 'done' | 'cancelled'
+
+export interface OpsItemAttachmentRef {
+  batch_id: string
+  rel_path?: string
+  filename?: string
+}
+
+export interface OpsPastedImage {
+  filename: string
+  data_url: string
+}
+
+export interface ChecklistItemCreatePayload {
+  title: string
+  checker_name?: string
+  status?: ChecklistItemStatus
+  result_note?: string
+  source_type?: string
+  source_ref?: string
+  sort_order?: number
+  pasted_images?: OpsPastedImage[]
+  attachments?: OpsItemAttachmentRef[]
+}
+
+export interface ChecklistItemUpdatePayload {
+  title?: string
+  checker_name?: string
+  status?: ChecklistItemStatus
+  result_note?: string
+  source_ref?: string
+  sort_order?: number
+  pasted_images?: OpsPastedImage[]
+  attachments?: OpsItemAttachmentRef[]
+  remove_attachment_keys?: string[]
+}
+
+export interface PlanItemCreatePayload {
+  title: string
+  owner_name?: string
+  status?: PlanItemStatus
+  planned_start_at?: string
+  planned_end_at?: string
+  actual_start_at?: string
+  actual_end_at?: string
+  note?: string
+  sort_order?: number
+  pasted_images?: OpsPastedImage[]
+  attachments?: OpsItemAttachmentRef[]
+}
+
+export interface PlanItemUpdatePayload {
+  title?: string
+  owner_name?: string
+  status?: PlanItemStatus
+  planned_start_at?: string
+  planned_end_at?: string
+  actual_start_at?: string
+  actual_end_at?: string
+  note?: string
+  sort_order?: number
+  pasted_images?: OpsPastedImage[]
+  attachments?: OpsItemAttachmentRef[]
+  remove_attachment_keys?: string[]
+}
 export type F2Action = 'access' | 'software' | 'search' | 'describe' | 'call' | 'read'
 
 /** Structured HTTP/protocol error returned by ops-platform-v3 API endpoints. */
@@ -455,6 +521,66 @@ export class OpsApiClient {
       body: fields,
       signal,
     })
+  }
+
+  // ---- Work-Order Checklist & Plan Items ----
+
+  listChecklistItems(woId: string, signal?: AbortSignal) {
+    return this.request<Record<string, unknown>>('GET', `/v3/work-orders/${encodeURIComponent(woId)}/checklist-items`, {
+      signal,
+    })
+  }
+
+  createChecklistItem(woId: string, body: ChecklistItemCreatePayload, signal?: AbortSignal) {
+    return this.request<Record<string, unknown>>('POST', `/v3/work-orders/${encodeURIComponent(woId)}/checklist-items`, {
+      body: body as unknown as Record<string, unknown>,
+      signal,
+    })
+  }
+
+  updateChecklistItem(woId: string, itemId: string, body: ChecklistItemUpdatePayload, signal?: AbortSignal) {
+    return this.request<Record<string, unknown>>(
+      'PATCH',
+      `/v3/work-orders/${encodeURIComponent(woId)}/checklist-items/${encodeURIComponent(itemId)}`,
+      { body: body as unknown as Record<string, unknown>, signal },
+    )
+  }
+
+  deleteChecklistItem(woId: string, itemId: string, signal?: AbortSignal) {
+    return this.request<Record<string, unknown>>(
+      'DELETE',
+      `/v3/work-orders/${encodeURIComponent(woId)}/checklist-items/${encodeURIComponent(itemId)}`,
+      { signal },
+    )
+  }
+
+  listPlanItems(woId: string, signal?: AbortSignal) {
+    return this.request<Record<string, unknown>>('GET', `/v3/work-orders/${encodeURIComponent(woId)}/plan-items`, {
+      signal,
+    })
+  }
+
+  createPlanItem(woId: string, body: PlanItemCreatePayload, signal?: AbortSignal) {
+    return this.request<Record<string, unknown>>('POST', `/v3/work-orders/${encodeURIComponent(woId)}/plan-items`, {
+      body: body as unknown as Record<string, unknown>,
+      signal,
+    })
+  }
+
+  updatePlanItem(woId: string, itemId: string, body: PlanItemUpdatePayload, signal?: AbortSignal) {
+    return this.request<Record<string, unknown>>(
+      'PATCH',
+      `/v3/work-orders/${encodeURIComponent(woId)}/plan-items/${encodeURIComponent(itemId)}`,
+      { body: body as unknown as Record<string, unknown>, signal },
+    )
+  }
+
+  deletePlanItem(woId: string, itemId: string, signal?: AbortSignal) {
+    return this.request<Record<string, unknown>>(
+      'DELETE',
+      `/v3/work-orders/${encodeURIComponent(woId)}/plan-items/${encodeURIComponent(itemId)}`,
+      { signal },
+    )
   }
 
   ackControl(

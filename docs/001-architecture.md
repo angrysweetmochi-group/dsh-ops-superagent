@@ -30,11 +30,11 @@
 | 任意停止态重拉（`agent.worker_restart_requested` / 轮询兜底） | 实时解析 `prev_run_id`、`round_no`、`agent_task`、`human_task`、`restarted_by_name`、`folder_key`，并对 `stopped` / `completed` / `revoked`（非移出）租约兜底比对 `round_no`；携带 `reuse_existing: true` + `worker_suffix` + `target_run_id` 原地续签并立即发心跳唤醒原 Worker（历史平台 BUG 单仅在 `started_by=human:*` 时放行） | 复用原会话按新轮次任务范围继续排查 |
 | 归档总结（`work_order.archive_knowledge_summary`） | 强制切换至 `kb_summary` 模式（复用原 Worker，纯人工单则新建 `#KB1`） | 写工具与 F2 硬锁禁止；仅允许只读回溯并调用 `ops_submit_knowledge_summary` |
 
-## 3. 内置 16 个原生 Worker 工具
+## 3. 内置 22 个原生 Worker 工具
 
 在 `src/app/tools/ops-worker.ts` 中直接注册到每个工单 Worker 的作用域内，自动注入当前 `work_order_id`、`opsworker_...` 租约与 `division_version`：
 
-- **10 个工单协作与归档工具**：`ops_get_work_order`、`ops_download_file`、`ops_post_message`、`ops_report_progress`、`ops_upload_artifact`、`ops_update_summary`、`ops_ack_control`、`ops_get_run_state`、`ops_archive_context`、`ops_submit_knowledge_summary`。
+- **16 个工单协作、Checklist、计划表与归档工具**：`ops_get_work_order`、`ops_download_file`、`ops_post_message`、`ops_report_progress`、`ops_upload_artifact`、`ops_update_summary`、`ops_ack_control`、`ops_get_run_state`、`ops_archive_context`、`ops_submit_knowledge_summary`、`ops_checklist_item_create`、`ops_checklist_item_update`、`ops_checklist_item_delete`、`ops_plan_item_create`、`ops_plan_item_update`、`ops_plan_item_delete`。
 - **6 个 F2 现场机台只读工具**：`f2_machine_get_access`、`f2_machine_list_software`、`f2_machine_search_tools`、`f2_machine_describe_tool`、`f2_machine_call_tool`、`f2_machine_get_result`。
   - 仅允许在 `envScope === 'prod'` 且 `https://` 地址下执行（fail-closed）；
   - 严格校验 `division_version` 与暂停/停止状态，所有返回体统一附加 `_untrusted_diagnostic_data: true`。
@@ -50,7 +50,7 @@
 | `src/ops/leases.ts` | 单工单 `opsworker_...` 租约管理、重开续签与 `kb_summary` 切换 |
 | `src/ops/context-archive.ts` | 真实会话事件抓取、密钥脱敏与 `<stateDir>/work` 安全目录清理 |
 | `src/sources/ops.ts` | `opsKind` 定义、`OpsWorkOrderController` 与后台长连接保活插件 |
-| `src/app/tools/ops-worker.ts` | 16 个原生工单与 F2 只读诊断工具实现 |
+| `src/app/tools/ops-worker.ts` | 22 个原生工单（含 Checklist / 计划表附图）与 F2 只读诊断工具实现 |
 | `src/app/sessions.ts` | 黑名单工具裁剪、外置 Skill 扫描注入与会话创建管理 |
 | `src/app/setup.ts` / `src/deployment.ts` | Windows/POSIX 路径校验、三步启动核验与 `botToken` 脱敏工具 |
 | `src/client/*` | DSH Web 侧边栏管理面板（概览、本地对话入口、来源、工单、提示词、部署） |

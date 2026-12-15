@@ -1,19 +1,66 @@
 /**
- * 16 first-class native Worker tools registered directly onto each work-order Worker's own agent scope
+ * 22 first-class native Worker tools registered directly onto each work-order Worker's own agent scope
  * (`agent.ctx.tools.register`), automatically bound to that work order's scoped `opsworker_...` lease:
- * - 10 ops-platform-v3 work-order collaboration, context archiving, and closure summary tools
+ * - 16 ops-platform-v3 work-order collaboration, Checklist, Plan-Item, context archiving, and closure summary tools
  * - 6 F2 read-only field machine diagnostic tools (matching f2_tools/agent.py contract 1:1)
  */
-import { mkdir, writeFile } from 'node:fs/promises'
-import { basename, join } from 'node:path'
+import { mkdir, readFile, stat, writeFile } from 'node:fs/promises'
+import { basename, extname, join } from 'node:path'
 import { z } from 'zod'
 import type { Ticket } from '../../core/index.ts'
 import { workerSessionId } from '../../executor/dsh.ts'
 import type { PersistedWorkerLease } from '../../kv.ts'
-import { OpsApiError, type F2Action } from '../../ops/client.ts'
+import { OpsApiError, type F2Action, type OpsPastedImage } from '../../ops/client.ts'
 import type { ContextArchiver } from '../../ops/context-archive.ts'
 import type { WorkerLeaseManager } from '../../ops/leases.ts'
 import { tool, type Tool } from './tool.ts'
+
+const MAX_ITEM_IMAGE_BYTES = 15 * 1024 * 1024
+const IMAGE_MIME_BY_EXT: Record<string, string> = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+  '.bmp': 'image/bmp',
+  '.svg': 'image/svg+xml',
+}
+
+async function loadPastedImages(imagePaths?: readonly string[]): Promise<OpsPastedImage[] | undefined> {
+  if (!imagePaths || imagePaths.length === 0) return undefined
+  if (imagePaths.length > 6) {
+    throw new Error('too_many_images: 单次最多上传 6 张本地附图（单条上限 12 张）')
+  }
+  const out: OpsPastedImage[] = []
+  for (const rawPath of imagePaths) {
+    const filePath = rawPath.trim()
+    if (!filePath) continue
+    const ext = extname(filePath).toLowerCase()
+    const mime = IMAGE_MIME_BY_EXT[ext]
+    if (!mime) {
+      throw new Error(`unsupported_image_type: 仅支持 PNG/JPEG/WebP/GIF/BMP/SVG 图像文件：${basename(filePath)}`)
+    }
+    const info = await stat(filePath)
+    if (info.size === 0) {
+      throw new Error(`empty_file: 附图文件为空：${basename(filePath)}`)
+    }
+    if (info.size > MAX_ITEM_IMAGE_BYTES) {
+      throw new Error(`image_too_large: 单张附图不能超过 15 MB：${basename(filePath)}`)
+    }
+    const buf = await readFile(filePath)
+    out.push({
+      filename: sanitizeFilename(basename(filePath)),
+      data_url: `data:${mime};base64,${buf.toString('base64')}`,
+    })
+  }
+  return out.length ? out : undefined
+}
+
+const ItemAttachmentRefSchema = z.object({
+  batch_id: z.string().trim().min(1).max(120).describe('本工单共享区已有公开文件的 batch_id'),
+  rel_path: z.string().max(400).optional().describe('多文件批次中指定文件的相对路径 rel_path'),
+  filename: z.string().max(240).optional().describe('可选显示文件名'),
+}).strict()
 
 export interface OpsWorkerToolsHost {
   readonly leases: WorkerLeaseManager
@@ -102,6 +149,9 @@ async function handleToolControlError(
       }
       throw new Error(`control_halted (409): 当前轮次已被服务端控制面暂停/停止（${syncedState || 'halted'}），请立刻停止工具调用并等待控制指令/新分工。(${error.message})`)
     }
+    if (code === 'order_merged_readonly') {
+      throw new Error(`order_merged_readonly (409): 该工单已合并为副单且原条目与附图已并入主工单，禁止在副单写入。(${error.message})`)
+    }
     if (code === 'division_version_conflict' && lease?.runId && lease.workerToken) {
       try {
         const remote = await host.leases.clientFor(woId).getRunState(lease.runId, signal)
@@ -159,10 +209,10 @@ export function opsWorkerTools(host: OpsWorkerToolsHost, ticket: Ticket): Tool[]
   }
 
   return [
-    // ==================== 10 Ops Work-Order Tools ====================
+    // ==================== 16 Ops Work-Order Tools ====================
     tool({
       name: 'ops_get_work_order',
-      description: '读取本工单最新详情、增量消息、附件清单、合并副单记录与（可选）挂起前保存的 Worker 历史上下文。',
+      description: '读取本工单最新详情、增量消息、共享区文件清单、Checklist 检查表（checklist_items/checklist_summary）、计划表（plan_items/plan_summary）、合并副单记录与（可选）Worker 历史上下文。',
       schema: z.object({
         after_seq: z.number().int().min(0).default(0).describe('增量消息起始序号，默认 0 拉取全部'),
         include_worker_context: z.boolean().default(false).describe('是否顺带读取本工单已归档的 Worker 历史上下文'),
@@ -426,6 +476,213 @@ export function opsWorkerTools(host: OpsWorkerToolsHost, ticket: Ticket): Tool[]
         const cleanupDir = host.cleanupWorkspaceOnClose() ? ticket.execution?.directory : undefined
         await host.onKnowledgeSummarySubmitted?.(woId, ticket.id, cleanupDir)
         return { ...res, archived_entries: snapshot.eventCount, archived_tool_calls: snapshot.toolCallsCount }
+      },
+    }),
+
+    // ==================== 6 Ops Checklist & Plan-Item Write Tools ====================
+    tool({
+      name: 'ops_checklist_item_create',
+      description: '向本工单 Checklist 新增一条检查项（服务端自动标记紫色 AI 建议徽章；写入前请先通过 ops_get_work_order 读取 checklist_items 去重，强烈建议填写 source_ref 历史依据）。',
+      schema: z.object({
+        title: z.string().trim().min(1).max(300).describe('要检查的具体问题、动作与判据（1~300 字）'),
+        checker_name: z.string().max(120).optional().describe('建议由谁检查（如工程师姓名、现场操作员，或留空待认领）'),
+        status: z.enum(['pending', 'passed', 'failed', 'na', 'skip', 'skipped']).default('pending').describe('检查状态，默认 pending'),
+        result_note: z.string().max(2000).optional().describe('检查要点、判据或实测结论（<=2000 字）'),
+        source_ref: z.string().max(200).optional().describe('历史工单号、知识库条目或排查规范依据（<=200 字）'),
+        sort_order: z.number().int().optional().describe('可选排序序号'),
+        attachments: z.array(ItemAttachmentRefSchema).max(12).optional().describe('关联本工单共享区已有公开文件列表'),
+        image_paths: z.array(z.string().min(1)).max(6).optional().describe('可选：上传本机工作区内的新参考截图绝对路径列表（单次最多 6 张，单图 <=15 MB）'),
+      }).strict(),
+      execute: async (args, signal) => {
+        const lease = requireLease(host, woId)
+        assertActiveWorkRun(lease, '新增工单 Checklist 检查项')
+        const pastedImages = await loadPastedImages(args.image_paths)
+        try {
+          return await host.leases.clientFor(woId).createChecklistItem(
+            woId,
+            {
+              title: args.title,
+              ...(args.checker_name !== undefined ? { checker_name: args.checker_name } : {}),
+              status: args.status,
+              ...(args.result_note !== undefined ? { result_note: args.result_note } : {}),
+              ...(args.source_ref !== undefined ? { source_ref: args.source_ref } : {}),
+              ...(args.sort_order !== undefined ? { sort_order: args.sort_order } : {}),
+              ...(args.attachments?.length ? { attachments: args.attachments } : {}),
+              ...(pastedImages ? { pasted_images: pastedImages } : {}),
+            },
+            signal,
+          )
+        } catch (error) {
+          return await handleToolControlError(host, woId, error, signal)
+        }
+      },
+    }),
+
+    tool({
+      name: 'ops_checklist_item_update',
+      description: '更新或确认本工单 Checklist 已有检查项（状态变更 passed/failed/na 时服务端自动记录确认人与北京时间，支持增删附图）。',
+      schema: z.object({
+        item_id: z.string().trim().min(1).max(120).describe('目标检查项 ID（checklist_items[].item_id，如 chk-...）'),
+        title: z.string().trim().min(1).max(300).optional(),
+        checker_name: z.string().max(120).optional(),
+        status: z.enum(['pending', 'passed', 'failed', 'na', 'skip', 'skipped']).optional(),
+        result_note: z.string().max(2000).optional(),
+        source_ref: z.string().max(200).optional(),
+        sort_order: z.number().int().optional(),
+        attachments: z.array(ItemAttachmentRefSchema).max(12).optional().describe('追加关联本工单共享区已有公开文件'),
+        image_paths: z.array(z.string().min(1)).max(6).optional().describe('可选：追加上传本机新截图绝对路径（单次最多 6 张，单图 <=15 MB）'),
+        remove_attachment_keys: z.array(z.string().min(1)).max(24).optional().describe('需移除的旧附图键（推荐 "{batch_id}:{rel_path}"）'),
+      }).strict(),
+      execute: async (args, signal) => {
+        const lease = requireLease(host, woId)
+        assertActiveWorkRun(lease, '更新工单 Checklist 检查项')
+        const pastedImages = await loadPastedImages(args.image_paths)
+        try {
+          return await host.leases.clientFor(woId).updateChecklistItem(
+            woId,
+            args.item_id,
+            {
+              ...(args.title !== undefined ? { title: args.title } : {}),
+              ...(args.checker_name !== undefined ? { checker_name: args.checker_name } : {}),
+              ...(args.status !== undefined ? { status: args.status } : {}),
+              ...(args.result_note !== undefined ? { result_note: args.result_note } : {}),
+              ...(args.source_ref !== undefined ? { source_ref: args.source_ref } : {}),
+              ...(args.sort_order !== undefined ? { sort_order: args.sort_order } : {}),
+              ...(args.attachments?.length ? { attachments: args.attachments } : {}),
+              ...(pastedImages ? { pasted_images: pastedImages } : {}),
+              ...(args.remove_attachment_keys?.length ? { remove_attachment_keys: args.remove_attachment_keys } : {}),
+            },
+            signal,
+          )
+        } catch (error) {
+          return await handleToolControlError(host, woId, error, signal)
+        }
+      },
+    }),
+
+    tool({
+      name: 'ops_checklist_item_delete',
+      description: '删除本工单 Checklist 中的指定检查项（仅限当前工单，返回最新 items 与 summary）。',
+      schema: z.object({
+        item_id: z.string().trim().min(1).max(120).describe('待删除的检查项 ID（chk-...）'),
+      }).strict(),
+      execute: async (args, signal) => {
+        const lease = requireLease(host, woId)
+        assertActiveWorkRun(lease, '删除工单 Checklist 检查项')
+        try {
+          return await host.leases.clientFor(woId).deleteChecklistItem(woId, args.item_id, signal)
+        } catch (error) {
+          return await handleToolControlError(host, woId, error, signal)
+        }
+      },
+    }),
+
+    tool({
+      name: 'ops_plan_item_create',
+      description: '向本工单计划表新增一条任务项（时间格式统一用北京时间 YYYY-MM-DD HH:MM，支持关联共享区文件或上传本地附图）。',
+      schema: z.object({
+        title: z.string().trim().min(1).max(240).describe('计划任务名称（1~240 字）'),
+        owner_name: z.string().max(120).optional().describe('负责人姓名'),
+        status: z.enum(['pending', 'in_progress', 'done', 'cancelled']).default('pending').describe('任务状态，默认 pending'),
+        planned_start_at: z.string().max(40).optional().describe('计划开始时间（北京时间 YYYY-MM-DD HH:MM）'),
+        planned_end_at: z.string().max(40).optional().describe('计划结束时间（北京时间 YYYY-MM-DD HH:MM）'),
+        actual_start_at: z.string().max(40).optional().describe('实际开始时间（北京时间 YYYY-MM-DD HH:MM）'),
+        actual_end_at: z.string().max(40).optional().describe('实际结束时间（北京时间 YYYY-MM-DD HH:MM）'),
+        note: z.string().max(2000).optional().describe('任务备注与验收说明（<=2000 字）'),
+        sort_order: z.number().int().optional(),
+        attachments: z.array(ItemAttachmentRefSchema).max(12).optional().describe('关联本工单共享区已有公开文件'),
+        image_paths: z.array(z.string().min(1)).max(6).optional().describe('可选：上传本机新截图绝对路径（单次最多 6 张，单图 <=15 MB）'),
+      }).strict(),
+      execute: async (args, signal) => {
+        const lease = requireLease(host, woId)
+        assertActiveWorkRun(lease, '新增工单计划表任务项')
+        const pastedImages = await loadPastedImages(args.image_paths)
+        try {
+          return await host.leases.clientFor(woId).createPlanItem(
+            woId,
+            {
+              title: args.title,
+              ...(args.owner_name !== undefined ? { owner_name: args.owner_name } : {}),
+              status: args.status,
+              ...(args.planned_start_at !== undefined ? { planned_start_at: args.planned_start_at } : {}),
+              ...(args.planned_end_at !== undefined ? { planned_end_at: args.planned_end_at } : {}),
+              ...(args.actual_start_at !== undefined ? { actual_start_at: args.actual_start_at } : {}),
+              ...(args.actual_end_at !== undefined ? { actual_end_at: args.actual_end_at } : {}),
+              ...(args.note !== undefined ? { note: args.note } : {}),
+              ...(args.sort_order !== undefined ? { sort_order: args.sort_order } : {}),
+              ...(args.attachments?.length ? { attachments: args.attachments } : {}),
+              ...(pastedImages ? { pasted_images: pastedImages } : {}),
+            },
+            signal,
+          )
+        } catch (error) {
+          return await handleToolControlError(host, woId, error, signal)
+        }
+      },
+    }),
+
+    tool({
+      name: 'ops_plan_item_update',
+      description: '更新本工单计划表已有任务项（切到 in_progress 自动补记实际开始时间，切到 done 自动补记实际结束时间，支持增删附图）。',
+      schema: z.object({
+        item_id: z.string().trim().min(1).max(120).describe('目标计划任务 ID（plan_items[].item_id，如 plan-...）'),
+        title: z.string().trim().min(1).max(240).optional(),
+        owner_name: z.string().max(120).optional(),
+        status: z.enum(['pending', 'in_progress', 'done', 'cancelled']).optional(),
+        planned_start_at: z.string().max(40).optional(),
+        planned_end_at: z.string().max(40).optional(),
+        actual_start_at: z.string().max(40).optional(),
+        actual_end_at: z.string().max(40).optional(),
+        note: z.string().max(2000).optional(),
+        sort_order: z.number().int().optional(),
+        attachments: z.array(ItemAttachmentRefSchema).max(12).optional(),
+        image_paths: z.array(z.string().min(1)).max(6).optional(),
+        remove_attachment_keys: z.array(z.string().min(1)).max(24).optional(),
+      }).strict(),
+      execute: async (args, signal) => {
+        const lease = requireLease(host, woId)
+        assertActiveWorkRun(lease, '更新工单计划表任务项')
+        const pastedImages = await loadPastedImages(args.image_paths)
+        try {
+          return await host.leases.clientFor(woId).updatePlanItem(
+            woId,
+            args.item_id,
+            {
+              ...(args.title !== undefined ? { title: args.title } : {}),
+              ...(args.owner_name !== undefined ? { owner_name: args.owner_name } : {}),
+              ...(args.status !== undefined ? { status: args.status } : {}),
+              ...(args.planned_start_at !== undefined ? { planned_start_at: args.planned_start_at } : {}),
+              ...(args.planned_end_at !== undefined ? { planned_end_at: args.planned_end_at } : {}),
+              ...(args.actual_start_at !== undefined ? { actual_start_at: args.actual_start_at } : {}),
+              ...(args.actual_end_at !== undefined ? { actual_end_at: args.actual_end_at } : {}),
+              ...(args.note !== undefined ? { note: args.note } : {}),
+              ...(args.sort_order !== undefined ? { sort_order: args.sort_order } : {}),
+              ...(args.attachments?.length ? { attachments: args.attachments } : {}),
+              ...(pastedImages ? { pasted_images: pastedImages } : {}),
+              ...(args.remove_attachment_keys?.length ? { remove_attachment_keys: args.remove_attachment_keys } : {}),
+            },
+            signal,
+          )
+        } catch (error) {
+          return await handleToolControlError(host, woId, error, signal)
+        }
+      },
+    }),
+
+    tool({
+      name: 'ops_plan_item_delete',
+      description: '删除本工单计划表中的指定任务项（仅限当前工单，返回最新 items 与 summary）。',
+      schema: z.object({
+        item_id: z.string().trim().min(1).max(120).describe('待删除的计划任务 ID（plan-...）'),
+      }).strict(),
+      execute: async (args, signal) => {
+        const lease = requireLease(host, woId)
+        assertActiveWorkRun(lease, '删除工单计划表任务项')
+        try {
+          return await host.leases.clientFor(woId).deletePlanItem(woId, args.item_id, signal)
+        } catch (error) {
+          return await handleToolControlError(host, woId, error, signal)
+        }
       },
     }),
 

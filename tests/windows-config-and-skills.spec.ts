@@ -255,13 +255,13 @@ describe('Task 5: 16 native ops/F2 Worker tools, external MCP/Skill pass-through
     expect(denied).not.toContain('subagent')
   })
 
-  it('registers all 16 ops/F2 tools, enforces F2 division_version & halt guards, and restricts kb_summary mode to read-only + submit', async () => {
+  it('registers all 22 ops/Checklist/Plan/F2 tools, enforces division_version & halt guards, supports item attachments/pasted_images, and restricts kb_summary mode to read-only + submit', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'dsh-ops-tools-'))
     dirs.push(dir)
     const store = new Store(join(dir, 'orchestrator.sqlite'))
     stores.push(store)
 
-    const submitted: Array<{ url: string; body: Record<string, unknown> }> = []
+    const submitted: Array<{ method: string; url: string; body: Record<string, unknown> }> = []
     const master = new OpsApiClient({
       baseUrl: 'https://110.42.211.132:8080/machine-hub/v2',
       token: 'opsbot_master_999',
@@ -269,8 +269,9 @@ describe('Task 5: 16 native ops/F2 Worker tools, external MCP/Skill pass-through
       analysisHost: 'AG-07',
       fetchImpl: async (url, init) => {
         const u = String(url)
+        const method = String(init?.method ?? 'GET').toUpperCase()
         const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : {}
-        submitted.push({ url: u, body })
+        submitted.push({ method, url: u, body })
         if (u.includes('/dispatch-worker')) {
           const isKb = body.worker_role === 'kb_summary'
           return new Response(JSON.stringify({
@@ -344,9 +345,60 @@ describe('Task 5: 16 native ops/F2 Worker tools, external MCP/Skill pass-through
         kbSubmittedCalls.push({ woId, ticketId, cleanupDir })
       },
     }, ticket)
-    expect(tools).toHaveLength(16)
+    expect(tools).toHaveLength(22)
     const byName = new Map(tools.map(t => [t.name, t]))
     const execCtx = new AbortController().signal
+
+    // Checklist CRUD + shared-zone attachments + local image_paths -> pasted_images + remove_attachment_keys
+    await byName.get('ops_checklist_item_create')!.execute({
+      title: '检查真空发生器过滤棉是否堵塞',
+      checker_name: '现场操作员 / 程庆宇',
+      status: 'pending',
+      result_note: '历史案例 70% 源于油污堵塞',
+      source_ref: 'WO-20261201-003 / 真空告警知识库',
+      attachments: [{ batch_id: 'batch-1', rel_path: 'cam_crop.png' }],
+      image_paths: [sampleImg],
+    }, execCtx)
+    const chkCreate = submitted.find(s => s.method === 'POST' && s.url.endsWith('/checklist-items'))
+    expect(chkCreate).toBeDefined()
+    expect(chkCreate!.body).toMatchObject({
+      title: '检查真空发生器过滤棉是否堵塞',
+      checker_name: '现场操作员 / 程庆宇',
+      source_ref: 'WO-20261201-003 / 真空告警知识库',
+      attachments: [{ batch_id: 'batch-1', rel_path: 'cam_crop.png' }],
+    })
+    expect(Array.isArray(chkCreate!.body.pasted_images)).toBe(true)
+    expect((chkCreate!.body.pasted_images as Array<Record<string, string>>)[0]!.data_url).toMatch(/^data:image\/png;base64,/)
+    expect(chkCreate!.body.source_type).toBeUndefined()
+
+    await byName.get('ops_checklist_item_update')!.execute({
+      item_id: 'chk-001',
+      status: 'failed',
+      result_note: '峰值负压仅 -41kPa',
+      remove_attachment_keys: ['batch-old:old.png'],
+    }, execCtx)
+    expect(submitted.some(s => s.method === 'PATCH' && s.url.endsWith('/checklist-items/chk-001') && s.body.status === 'failed')).toBe(true)
+
+    await byName.get('ops_checklist_item_delete')!.execute({ item_id: 'chk-001' }, execCtx)
+    expect(submitted.some(s => s.method === 'DELETE' && s.url.endsWith('/checklist-items/chk-001'))).toBe(true)
+
+    // Plan-Item CRUD + attachments + local image_paths
+    await byName.get('ops_plan_item_create')!.execute({
+      title: '更换真空过滤棉并复测',
+      owner_name: '程庆宇',
+      status: 'pending',
+      planned_start_at: '2026-12-15 15:00',
+      planned_end_at: '2026-12-15 16:00',
+      attachments: [{ batch_id: 'batch-1', rel_path: 'cam_crop.png' }],
+      image_paths: [sampleImg],
+    }, execCtx)
+    expect(submitted.some(s => s.method === 'POST' && s.url.endsWith('/plan-items') && s.body.owner_name === '程庆宇')).toBe(true)
+
+    await byName.get('ops_plan_item_update')!.execute({ item_id: 'plan-001', status: 'done', note: '复测通过' }, execCtx)
+    expect(submitted.some(s => s.method === 'PATCH' && s.url.endsWith('/plan-items/plan-001') && s.body.status === 'done')).toBe(true)
+
+    await byName.get('ops_plan_item_delete')!.execute({ item_id: 'plan-001' }, execCtx)
+    expect(submitted.some(s => s.method === 'DELETE' && s.url.endsWith('/plan-items/plan-001'))).toBe(true)
 
     // ops_download_file passes rel_path query parameter and identifies images
     const dl = await byName.get('ops_download_file')!.execute({ batch_id: 'fb-1', rel_path: 'cam1/ng_01.png' }, execCtx) as Record<string, unknown>
@@ -390,17 +442,25 @@ describe('Task 5: 16 native ops/F2 Worker tools, external MCP/Skill pass-through
       request_id: 'req-1',
     }, execCtx)).rejects.toThrow(/analysis_division_required/)
 
-    // Halted lease blocks F2 calls
+    // Halted lease blocks F2, Checklist, and Plan-Item write calls
     leases.updateControlState('WO-20261214-010', { status: 'paused' })
     await expect(byName.get('f2_machine_get_access')!.execute({ division_version: 2 }, execCtx))
       .rejects.toThrow(/control_halted/)
+    await expect(byName.get('ops_checklist_item_create')!.execute({ title: 'blocked while paused' }, execCtx))
+      .rejects.toThrow(/control_halted/)
+    await expect(byName.get('ops_plan_item_create')!.execute({ title: 'blocked while paused' }, execCtx))
+      .rejects.toThrow(/control_halted/)
 
-    // Switch to kb_summary mode: F2 & ops_post_message must be blocked, while submit_knowledge_summary uploads real snapshotEvents
+    // Switch to kb_summary mode: F2, ops_post_message, Checklist & Plan writes must be blocked, while submit_knowledge_summary uploads real snapshotEvents
     // and defers workspace cleanup via callback (never deleting cwd mid-turn)
     await leases.ensureKbSummaryLease('WO-20261214-010', 't-10')
     await expect(byName.get('ops_post_message')!.execute({ text: 'should block' }, execCtx))
       .rejects.toThrow(/kb_summary_readonly_mode/)
     await expect(byName.get('f2_machine_get_access')!.execute({ division_version: 2 }, execCtx))
+      .rejects.toThrow(/kb_summary_readonly_mode/)
+    await expect(byName.get('ops_checklist_item_create')!.execute({ title: 'blocked in kb_summary' }, execCtx))
+      .rejects.toThrow(/kb_summary_readonly_mode/)
+    await expect(byName.get('ops_plan_item_update')!.execute({ item_id: 'plan-1', status: 'done' }, execCtx))
       .rejects.toThrow(/kb_summary_readonly_mode/)
 
     const kbRes = await byName.get('ops_submit_knowledge_summary')!.execute({
