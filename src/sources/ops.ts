@@ -22,7 +22,7 @@ import {
 import type { Store } from '../app/store.ts'
 import { workerSessionId } from '../executor/dsh.ts'
 import { resolveWorkOrderFolderName } from '../infra/environment.ts'
-import { KV } from '../kv.ts'
+import { KV, type PersistedWorkerLease } from '../kv.ts'
 import { OpsApiError, type BotWsEvent, type ControlEventEnvelope, type OpsApiClient, type WorkerActivityState } from '../ops/client.ts'
 import type { ContextArchiver } from '../ops/context-archive.ts'
 import type { WorkerLeaseManager } from '../ops/leases.ts'
@@ -62,6 +62,59 @@ function buildMentionTriggerPrompt(senderName: string, senderType: string, seq: 
     text,
     '（提示：休眠期间工单内可能已有新的普通对话或共享区文件，请先调用 ops_get_work_order(after_seq=0) 查看最新完整对话历史与共享区文件清单，按需用 ops_download_file 取件后再答复。）',
   ].join('\n')
+}
+
+/** Extracts normalized mention objects from `msg.mentions` (array or JSON string fallback). */
+export function parseMessageMentions(msg: Record<string, unknown>): Array<Record<string, unknown>> {
+  const raw = msg.mentions ?? msg.mentions_json
+  if (Array.isArray(raw)) {
+    return raw.filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+  }
+  if (typeof raw === 'string' && raw.trim().startsWith('[')) {
+    try {
+      const parsed = JSON.parse(raw)
+      if (Array.isArray(parsed)) {
+        return parsed.filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+      }
+    } catch { /* ignore malformed mentions_json */ }
+  }
+  return []
+}
+
+/**
+ * Checks whether any structured mention targets this active Worker lease (including `kind === "worker"` entries,
+ * canonical `worker:{woId}:{suffix}` / `sim:worker:...` IDs, `actor_id` aliases, display_name match, or `bot:resolver`),
+ * while strictly isolating sibling Workers (e.g. `#W1` vs `#W2`) on the same work order.
+ */
+export function isMentionTargetingLease(
+  mentions: ReadonlyArray<Record<string, unknown>>,
+  woId: string,
+  lease: Pick<PersistedWorkerLease, 'workerActorId' | 'workerSuffix' | 'workerDisplayName'>,
+): boolean {
+  const suffix = String(lease.workerSuffix || 'W1').trim()
+  const canonicalId = `worker:${woId}:${suffix}`
+  const simCanonicalId = `sim:${canonicalId}`
+  const storedId = String(lease.workerActorId || '').trim()
+  const expectedIds = new Set(
+    [storedId, canonicalId, simCanonicalId, 'bot:resolver']
+      .filter(Boolean)
+      .map(id => id.toLowerCase()),
+  )
+  const storedDisplay = String(lease.workerDisplayName || '').trim().toLowerCase()
+
+  return mentions.some(m => {
+    const kind = String(m.kind ?? '').trim().toLowerCase()
+    const mid = String(m.id ?? m.actor_id ?? m.worker_actor_id ?? '').trim().toLowerCase()
+    if (mid && expectedIds.has(mid)) return true
+    if (kind === 'worker') {
+      if (mid && mid.includes(`:${woId.toLowerCase()}:`) && suffix && mid.endsWith(`:${suffix.toLowerCase()}`)) {
+        return true
+      }
+      const dname = String(m.display_name ?? '').trim().toLowerCase()
+      if (dname && storedDisplay && dname === storedDisplay) return true
+    }
+    return false
+  })
 }
 
 function resolveIdleHeartbeatActivity(ticket?: Ticket): {
@@ -567,6 +620,7 @@ export class OpsWorkOrderController {
         : []
     return this.withWoLock(woId, async () => {
       const freshLease = this.host.leases.get(woId)
+      const effectiveWorkerId = freshLease?.workerActorId || workerActorId
       const canTrigger = Boolean(
         freshLease
         && freshLease.status === 'active'
@@ -579,24 +633,32 @@ export class OpsWorkOrderController {
       for (const msg of rawMessages) {
         const seq = Number(msg.seq ?? 0)
         if (!Number.isFinite(seq) || seq <= maxSeq) continue
-        maxSeq = seq
-        if (!canTrigger) continue
         const senderId = String(msg.sender_actor_id ?? msg.sender_id ?? '').trim()
         const senderType = String(msg.sender_type ?? '').trim().toLowerCase()
-        const text = String(msg.text ?? msg.content ?? '').trim()
-        if (!text) continue
-        // Never feed bot/system messages or our own Worker/master messages back as Triggers
-        if (senderType === 'bot' || senderType === 'system') continue
-        if (senderId === workerActorId || senderId === 'bot:resolver' || senderId.startsWith(`worker:${woId}:`)) continue
-        // Strict @mention-only trigger: ordinary chat messages NEVER wake the Worker
-        const mentions = Array.isArray(msg.mentions) ? (msg.mentions as Array<Record<string, unknown>>) : []
-        const isMentionedMe = mentions.some(m => {
-          const mid = String(m.id ?? '').trim()
-          return mid === workerActorId || mid === 'bot:resolver'
-        })
-        if (!isMentionedMe) continue
+        const rawText = String(msg.text ?? msg.content ?? '').trim()
+        const hasAttachments = Array.isArray(msg.attachments) && msg.attachments.length > 0
+        const text = rawText || (hasAttachments ? '[附图消息，请查看共享区最新附件]' : '')
+        if (!text || senderType === 'bot' || senderType === 'system' || senderId === effectiveWorkerId || senderId === 'bot:resolver' || senderId.startsWith(`worker:${woId}:`)) {
+          maxSeq = seq
+          continue
+        }
+        // Strict @mention-only trigger: ordinary chat messages advance cursor and NEVER wake the Worker
+        const mentions = parseMessageMentions(msg)
+        const isMentionedMe = freshLease ? isMentionTargetingLease(mentions, woId, freshLease) : false
+        if (!isMentionedMe) {
+          maxSeq = seq
+          continue
+        }
+        if (!canTrigger) {
+          // Mentions received while paused/stopped/removed must NOT replay retroactively after resume
+          maxSeq = seq
+          continue
+        }
         const dedupKey = `${woId}:${seq}`
-        if (this.deliveredMentionSeqs.has(dedupKey)) continue
+        if (this.deliveredMentionSeqs.has(dedupKey)) {
+          maxSeq = seq
+          continue
+        }
         const senderName = String(msg.sender_name ?? senderId ?? '用户').trim()
         const trig = this.buildTrigger(
           key('ops', 'mention', woId, String(seq)),
@@ -608,10 +670,15 @@ export class OpsWorkOrderController {
           { seq, senderType, senderName, mentioned: true },
         )
         const ticket = this.host.store.tickets.get(ticketId)
-        if (ticket && liveTicket(ticket)) {
+        // Allow waking live tickets AND tickets that ended naturally via worker `ready` report (never human-stopped tickets)
+        if (ticket && (liveTicket(ticket) || ticket.ended?.by !== 'human')) {
           this.deliveredMentionSeqs.add(dedupKey)
           this.host.engine.deliverDirect(ticketId, trig, 'mention_only')
           deliveredCount++
+          maxSeq = seq
+          this.host.logger?.info('[ops-poll] Woke %s (%s) on @mention seq=%d from %s', woId, effectiveWorkerId, seq, senderName)
+        } else {
+          this.host.logger?.warn('[ops-poll] Could not wake %s on @mention seq=%d (ticket=%s endedBy=%s)', woId, seq, ticket ? ticket.id : 'missing', ticket?.ended?.by ?? 'none')
         }
       }
       if (maxSeq > (this.host.store.get(KV.ops.lastSeqByWo(woId)) ?? 0)) {
@@ -868,14 +935,25 @@ export class OpsWorkOrderController {
         const senderId = String(ev.data.sender_id ?? ev.data.sender_actor_id ?? '').trim()
         const senderType = String(ev.data.sender_type ?? '').trim().toLowerCase()
         const senderName = String(ev.data.sender_name ?? senderId ?? '用户').trim()
-        const text = String(ev.data.text ?? ev.data.content ?? '').trim()
+        const rawText = String(ev.data.text ?? ev.data.content ?? '').trim()
+        const hasAttachments = Array.isArray(ev.data.attachments) && ev.data.attachments.length > 0
+        const text = rawText || (hasAttachments ? '[附图消息，请查看共享区最新附件]' : '')
         const seq = Number(ev.data.seq ?? 0)
         const targetWorkerId = String(ev.data.target_worker_id ?? ev.data.mentioned_id ?? '').trim()
 
         if (!text) return
         if (senderType === 'bot' || senderType === 'system') return
         if (senderId === lease.workerActorId || senderId === 'bot:resolver' || senderId.startsWith(`worker:${woId}:`)) return
-        if (targetWorkerId && targetWorkerId !== 'bot:resolver' && targetWorkerId !== lease.workerActorId) return
+        const canonicalWorkerId = `worker:${woId}:${lease.workerSuffix || 'W1'}`
+        if (
+          targetWorkerId
+          && targetWorkerId !== 'bot:resolver'
+          && targetWorkerId.toLowerCase() !== lease.workerActorId.toLowerCase()
+          && targetWorkerId.toLowerCase() !== canonicalWorkerId.toLowerCase()
+          && targetWorkerId.toLowerCase() !== `sim:${canonicalWorkerId}`.toLowerCase()
+        ) {
+          return
+        }
 
         const prevSeq = this.host.store.get(KV.ops.lastSeqByWo(woId)) ?? 0
         const dedupKey = seq > 0 ? `${woId}:${seq}` : `${woId}:msg:${String(ev.data.msg_id ?? ev.seqId ?? Date.now())}`
@@ -883,7 +961,8 @@ export class OpsWorkOrderController {
         if (Number.isFinite(seq) && seq > 0 && seq <= prevSeq) return
 
         const ticket = this.host.store.tickets.get(ticketId)
-        if (!ticket || !liveTicket(ticket)) return
+        // Allow waking live tickets AND tickets that ended naturally via worker `ready` report (never human-stopped tickets)
+        if (!ticket || (!liveTicket(ticket) && ticket.ended?.by === 'human')) return
 
         const trig = this.buildTrigger(
           key('ops', 'mention', woId, seq > 0 ? String(seq) : String(ev.data.msg_id ?? ev.seqId ?? Date.now())),
@@ -905,6 +984,7 @@ export class OpsWorkOrderController {
           this.host.store.set(KV.ops.lastSeqByWo(woId), seq)
         }
         this.host.engine.deliverDirect(ticketId, trig, 'mention_only')
+        this.host.logger?.info('[ops-sse] Woke %s (%s) on agent.mentioned seq=%d from %s', woId, lease.workerActorId || canonicalWorkerId, seq, senderName)
         await this.sendHeartbeat(woId, '收到 @ 指令，正在读取最新上下文并响应', 'DSH-Worker', woId, signal, {
           activityState: 'working',
           waitingFor: '',

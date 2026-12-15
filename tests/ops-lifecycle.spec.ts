@@ -12,7 +12,7 @@ import { resolveWorkOrderFolderName, sanitizeFolderSegment } from '../src/infra/
 import { OpsApiClient } from '../src/ops/client.ts'
 import { ContextArchiver } from '../src/ops/context-archive.ts'
 import { WorkerLeaseManager } from '../src/ops/leases.ts'
-import { OpsWorkOrderController, type OpsSourceConfig } from '../src/sources/ops.ts'
+import { OpsWorkOrderController, isMentionTargetingLease, parseMessageMentions, type OpsSourceConfig } from '../src/sources/ops.ts'
 
 interface MockOrder {
   work_order_id: string
@@ -856,5 +856,88 @@ describe('Task 6: OpsWorkOrderSource full lifecycle (pool, messages, hold vs pau
       activity_state: 'standby',
       waiting_for: '',
     })
+  })
+
+  it('wakes Worker via 15s polling fallback (and SSE) even after Worker ended prior turn with ready, and matches kind=worker mentions robustly (WO-20261215-002 regression)', async () => {
+    const h = await createHarness()
+    h.orders.set('WO-20261215-002', {
+      work_order_id: 'WO-20261215-002',
+      folder_key: 'WO-20261215-002__PYCCD__轮询兜底回归',
+      issue_title: '轮询兜底回归',
+      stage: 'open',
+      status: 'open',
+      is_demo: 0,
+      messages: [
+        { seq: 12, sender_actor_id: 'human:eng_a', sender_type: 'human', sender_name: '程庆宇', text: '普通消息', created_at: '2026-12-15T12:39:00Z', mentions: [] },
+      ],
+    })
+
+    await h.controller.syncOnce()
+    const ticketId = h.leases.ticketIdFor('WO-20261215-002')!
+    const lease = h.leases.get('WO-20261215-002')!
+    const ticket = h.store.tickets.get(ticketId)!
+    h.engine.assignmentStarted(ticketId, ticket.assignments[0]!.id)
+
+    // Worker finishes prior turn with `orchestrator_report(state="ready")` -> Core marks ticket ended (by='executor'), liveTicket becomes FALSE while lease stays ACTIVE!
+    h.engine.report(ticketId, { state: 'ready', summary: '已向发起人提问完毕' })
+    expect(liveTicket(h.store.tickets.get(ticketId)!)).toBe(false)
+    expect(h.leases.get('WO-20261215-002')!.status).toBe('active')
+    const startedBefore = h.started.length
+
+    // SSE misses #13; 15s polling fetches after_seq=12 and receives #13 with kind='worker' mention
+    h.orders.get('WO-20261215-002')!.messages.push({
+      seq: 13,
+      sender_actor_id: 'human:eng_a',
+      sender_type: 'human',
+      sender_name: '程庆宇',
+      text: '@DSH SuperAgent（主控智能体） #W1 看一下刚传的日志',
+      created_at: '2026-12-15T12:40:04Z',
+      mentions: [
+        { kind: 'worker', id: `worker:WO-20261215-002:${lease.workerSuffix}`, display_name: 'DSH SuperAgent（主控智能体） #W1' },
+      ],
+    })
+
+    const polled = await h.controller.syncOnce()
+    expect(polled.messages).toBe(1)
+    expect(liveTicket(h.store.tickets.get(ticketId)!)).toBe(true)
+    expect(h.started.length).toBe(startedBefore + 1)
+    expect(h.started.at(-1)).toBe(ticketId)
+    expect(h.log.heartbeats.at(-1)!.body.activity_state).toBe('working')
+
+    // Also verify SSE `agent.mentioned` wakes a `ready`-ended ticket
+    const resumedTicket = h.store.tickets.get(ticketId)!
+    h.engine.assignmentStarted(ticketId, resumedTicket.assignments.at(-1)!.id)
+    h.engine.report(ticketId, { state: 'ready', summary: '已回复 #13' })
+    expect(liveTicket(h.store.tickets.get(ticketId)!)).toBe(false)
+    const startedBeforeSse = h.started.length
+    await h.controller.handleControlEvent({
+      seqId: 99,
+      event: 'agent.mentioned',
+      hubInstanceId: 'hub-mock',
+      envScope: 'prod',
+      runId: lease.runId,
+      workOrderId: 'WO-20261215-002',
+      commandId: '',
+      action: 'mention',
+      data: {
+        work_order_id: 'WO-20261215-002',
+        msg_id: 'msg-14',
+        seq: 14,
+        sender_id: 'machine:m02',
+        sender_type: 'machine',
+        sender_name: '卷绕机02',
+        text: '@DSH SuperAgent #W1 补充说明',
+        target_worker_id: `worker:WO-20261215-002:${lease.workerSuffix}`,
+      },
+    })
+    expect(liveTicket(h.store.tickets.get(ticketId)!)).toBe(true)
+    expect(h.started.length).toBe(startedBeforeSse + 1)
+
+    // Helper coverage: kind=worker matching (including empty stored workerActorId, actor_id alias, mentions_json string) & strict #W1 vs #W2 isolation
+    const parsedFromJson = parseMessageMentions({
+      mentions_json: JSON.stringify([{ kind: 'worker', actor_id: 'worker:WO-20261215-002:W1', display_name: 'DSH SuperAgent #W1' }]),
+    })
+    expect(isMentionTargetingLease(parsedFromJson, 'WO-20261215-002', { workerActorId: '', workerSuffix: 'W1', workerDisplayName: 'DSH SuperAgent #W1' })).toBe(true)
+    expect(isMentionTargetingLease(parsedFromJson, 'WO-20261215-002', { workerActorId: 'worker:WO-20261215-002:W2', workerSuffix: 'W2', workerDisplayName: 'DSH SuperAgent #W2' })).toBe(false)
   })
 })

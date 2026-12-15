@@ -134,6 +134,15 @@ export class Tickets extends EnginePart {
         this.emit('ticket.resumed', { ticketId, triggerId: trigger.id })
         return this.require(ticketId)
       }
+      if (liveTicket(ticket) && !runningAssignment(ticket) && latestAssignment(ticket)?.state !== 'pending') {
+        ticket.inputs.push(input)
+        ticket.undelivered.push(input.id)
+        const assignment = this.newAssignment(ticket)
+        ticket.updatedAt = at
+        this.repo.tickets.save(ticket)
+        this.options.executor.start(ticket, assignment)
+        return this.require(ticketId)
+      }
       this.addInput(ticket, input)
     }
     return this.require(ticketId)
