@@ -3,7 +3,7 @@
  * Uses ONLY demo instances (`env_scope="demo"`, `WO-DEMO-101`, `WO-DEMO-102`) and simulated machines (`demo_A`, `demo_B`)
  * against an in-process Mock M + Mock Center JSON-RPC 2.0 server (`POST /v3/work-orders/{wo_id}/runs/{run_id}/agent-mcp`).
  */
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -17,7 +17,7 @@ import { KV } from '../src/kv.ts'
 import { OpsApiClient, type AgentMcpCatalogRelease } from '../src/ops/client.ts'
 import { ContextArchiver } from '../src/ops/context-archive.ts'
 import { WorkerLeaseManager, leaseKeyOf } from '../src/ops/leases.ts'
-import { WorkerMcpSessionManager } from '../src/ops/worker-mcp.ts'
+import { WorkerMcpSessionManager, normalizeOperationStatus } from '../src/ops/worker-mcp.ts'
 import { OpsWorkOrderController, type OpsSourceConfig } from '../src/sources/ops.ts'
 
 interface MockInstanceState {
@@ -84,6 +84,8 @@ describe('Unified Agent & L2 MCP v1.1 Worker Protocol Acceptance (D01–D06)', (
     let unknownOnNextExecuteTool: string | null = null
     let denyMarketReleaseId: string | null = null
     let dispatchHandler: ((woId: string, body: Record<string, unknown>) => Record<string, unknown>) | undefined
+    let executeOverride: ((ctx: { woId: string; runId: string; relId: string; tool: string; opId: string; args: Record<string, unknown> }) => Record<string, unknown> | undefined) | undefined
+    const lookupSequences = new Map<string, Array<Record<string, unknown>>>()
 
     function registerMockInstance(state: MockInstanceState): Record<string, unknown> {
       instancesByToken.set(state.workerToken, state)
@@ -259,6 +261,13 @@ describe('Unified Agent & L2 MCP v1.1 Worker Protocol Acceptance (D01–D06)', (
             }
             log.executeHitsByTool.set(targetTool, (log.executeHitsByTool.get(targetTool) ?? 0) + 1)
 
+            if (executeOverride) {
+              const custom = executeOverride({ woId, runId, relId, tool: targetTool, opId, args: toolArgs })
+              if (custom) {
+                return json(200, mcpOk(body.id, custom, opId))
+              }
+            }
+
             if (unknownOnNextExecuteTool === targetTool) {
               unknownOnNextExecuteTool = null
               operations.set(opId, {
@@ -323,6 +332,11 @@ describe('Unified Agent & L2 MCP v1.1 Worker Protocol Acceptance (D01–D06)', (
           if (toolName === 'lookup_operation') {
             const opId = String(args.operation_id ?? '')
             log.lookupHits.push(opId)
+            const seqQueue = lookupSequences.get(opId)
+            if (seqQueue && seqQueue.length > 0) {
+              const nextStep = seqQueue.length > 1 ? seqQueue.shift()! : seqQueue[0]!
+              return json(200, mcpOk(body.id, { operation_id: opId, ...nextStep }))
+            }
             const op = operations.get(opId)
             if (!op) return json(200, mcpOk(body.id, { operation_id: opId, status: 'unknown' }))
             return json(200, mcpOk(body.id, { operation_id: opId, status: op.status, receipt_id: op.receipt_id, result_ref: op.result_ref }))
@@ -503,6 +517,10 @@ describe('Unified Agent & L2 MCP v1.1 Worker Protocol Acceptance (D01–D06)', (
       setUnknownNextTool: (toolName: string | null) => { unknownOnNextExecuteTool = toolName },
       setDenyMarketRelease: (relId: string | null) => { denyMarketReleaseId = relId },
       setDispatchHandler: (fn: (woId: string, body: Record<string, unknown>) => Record<string, unknown>) => { dispatchHandler = fn },
+      setExecuteOverride: (fn: typeof executeOverride) => { executeOverride = fn },
+      setLookupSequence: (opId: string, steps: Array<Record<string, unknown>>) => { lookupSequences.set(opId, [...steps]) },
+      baseUrl,
+      masterClient,
     }
   }
 
@@ -809,14 +827,17 @@ describe('Unified Agent & L2 MCP v1.1 Worker Protocol Acceptance (D01–D06)', (
       instanceId: 'ins_1',
       preDispatchedLease: h.registerMockInstance(w1State),
     })
-    const initTicket = h.store.tickets.get(disp.ticketId)!
-    h.engine.assignmentStarted(disp.ticketId, initTicket.assignments[0]!.id)
+    // P0-02: standby v1.1 dispatch creates workspace/ticket with 0 model starts until WO_TASK_17 is claimed!
+    expect(h.started).toHaveLength(0)
     h.tasks.set('WO_TASK_17', { state: 'queued', trigger_reason: 'direct_mention', woId: 'WO-DEMO-101', runId: 'run_7' })
     await h.controller.handleControlEvent({
       seqId: 20, event: 'agent.mentioned', eventId: 'evt_20', hubInstanceId: 'hub-demo', envScope: 'demo',
       workOrderId: 'WO-DEMO-101', actorId: 'worker:WO-DEMO-101:W1', instanceId: 'ins_1', runId: 'run_7', runRevision: 4,
       commandId: '', action: 'mentioned', taskRef: 'WO_TASK_17', taskRevision: 1, triggerReason: 'direct_mention', data: { text: '申请 A' },
     })
+    expect(h.started).toHaveLength(1)
+    const activeTicket = h.store.tickets.get(disp.ticketId)!
+    h.engine.assignmentStarted(disp.ticketId, activeTicket.assignments[0]!.id)
 
     const signal = new AbortController().signal
     const tools = h.makeTools(disp.ticketId)
@@ -1159,12 +1180,16 @@ describe('Unified Agent & L2 MCP v1.1 Worker Protocol Acceptance (D01–D06)', (
       commandId: '', action: 'restart', data: { worker_suffix: 'W1', prev_run_id: 'run_7', round_no: 2, restarted_by: 'human:eng01' },
     })
 
-    const renewed = h.leases.getByTicket(d1.ticketId)!
+    // Old ins_1 ticket stays stopped & immutable for read-only trace; new ins_2 gets a fresh standby ticket & clean state!
+    expect(liveTicket(h.store.tickets.get(d1.ticketId)!)).toBe(false)
+    const renewed = h.leases.findInstance({ envScope: 'demo', woId: 'WO-DEMO-101', instanceId: 'ins_2' })!
+    expect(renewed).toBeDefined()
     expect(renewed.instanceId).toBe('ins_2')
     expect(renewed.runId).toBe('run_9')
     expect(renewed.workerToken).toBe('opsworker_demo_ins2_fresh_tok')
     expect(renewed.activeHold).toBeNull()
     expect(Object.keys(h.workerMcp.getOperations(leaseKeyOf(renewed)))).toHaveLength(0)
+    expect(liveTicket(h.store.tickets.get(renewed.ticketId)!)).toBe(true)
   })
 
   it('D06: archive Worker (kb_summary) has ZERO machine/extension/form tools, preserves original work-order files, and legacy cache migration refuses ambiguous conflicts', async () => {
@@ -1294,5 +1319,427 @@ describe('Unified Agent & L2 MCP v1.1 Worker Protocol Acceptance (D01–D06)', (
     expect(h.leases.getByTicket('ticket-legacy-ok')?.runId).toBe('run-legacy-1')
     expect(mig.conflicts.some(c => c.woId === 'WO-LEGACY-AMBIGUOUS' && c.preservedTicketId === 'ticket-legacy-ambig')).toBe(true)
     expect(h.leases.getMigrationConflicts().some(c => c.woId === 'WO-LEGACY-AMBIGUOUS')).toBe(true)
+  })
+
+  it('P0-02 (02-A): zero model starts without Center task, order-independent early SSE task recovery for W1/W2, renew adds 0 tasks, polled/SSE text without task_ref never wakes v1.1', async () => {
+    const h = await createV11DemoHarness()
+    const w1State: MockInstanceState = {
+      woId: 'WO-DEMO-101',
+      actorId: 'worker:WO-DEMO-101:W1',
+      agentId: 'ag_w1',
+      instanceId: 'ins_1',
+      templateId: 'tpl_dsh',
+      templateRevision: 2,
+      bindingRevision: 1,
+      runId: 'run_7',
+      runRevision: 1,
+      leaseId: 'lease_1',
+      leaseRevision: 1,
+      workerSuffix: 'W1',
+      workerRole: 'worker',
+      workerToken: 'opsworker_p002_w1',
+      status: 'running',
+      currentHold: null,
+      holdRevision: 1,
+      pendingRequest: null,
+      catalogRevision: 'cat_p002_1',
+      catalogItems: [orderCatalogRelease('rel_order_p002')],
+    }
+    const w2State: MockInstanceState = {
+      woId: 'WO-DEMO-101',
+      actorId: 'worker:WO-DEMO-101:W2',
+      agentId: 'ag_w2',
+      instanceId: 'ins_2',
+      templateId: 'tpl_dsh',
+      templateRevision: 2,
+      bindingRevision: 1,
+      runId: 'run_8',
+      runRevision: 1,
+      leaseId: 'lease_2',
+      leaseRevision: 1,
+      workerSuffix: 'W2',
+      workerRole: 'worker',
+      workerToken: 'opsworker_p002_w2',
+      status: 'running',
+      currentHold: null,
+      holdRevision: 1,
+      pendingRequest: null,
+      catalogRevision: 'cat_p002_2',
+      catalogItems: [orderCatalogRelease('rel_order_p002_2')],
+    }
+    const w1Payload = h.registerMockInstance(w1State)
+    const w2Payload = h.registerMockInstance(w2State)
+
+    // Order A (W1): workspace/Ticket created FIRST -> 0 model starts! Workspace directory exists on disk immediately!
+    const d1 = await h.controller.ensureDispatchedWorkOrder('WO-DEMO-101', 'P0-02 联合验证', '初始上下文', {
+      workerSuffix: 'W1',
+      workerActorId: 'worker:WO-DEMO-101:W1',
+      instanceId: 'ins_1',
+      allowMultipleInstances: true,
+      preDispatchedLease: w1Payload,
+    })
+    expect(h.started).toHaveLength(0)
+    expect(h.delivered).toHaveLength(0)
+    expect(existsSync(h.store.tickets.get(d1.ticketId)!.execution!.directory)).toBe(true)
+
+    // Polled human @W1 message WITHOUT Center task_ref AND SSE text WITHOUT task_ref MUST NOT start model!
+    h.orders.set('WO-DEMO-101', {
+      folder_key: 'WO-DEMO-101',
+      issue_title: 'P0-02 联合验证',
+      messages: [
+        { seq: 5, sender_actor_id: 'human:eng', sender_type: 'human', sender_name: '工程师', text: '@W1 先看一下', mentions: [{ kind: 'worker', id: 'worker:WO-DEMO-101:W1' }] },
+      ],
+    })
+    await h.controller.syncOnce()
+    await h.controller.handleControlEvent({
+      seqId: 50, event: 'agent.mentioned', hubInstanceId: 'hub-demo', envScope: 'demo',
+      workOrderId: 'WO-DEMO-101', actorId: 'worker:WO-DEMO-101:W1', instanceId: 'ins_1', runId: 'run_7',
+      commandId: '', action: 'mentioned', data: { seq: 6, sender_id: 'human:eng', sender_type: 'human', text: '@W1 纯文本无task_ref' },
+    })
+    expect(h.started).toHaveLength(0)
+    expect(h.delivered).toHaveLength(0)
+
+    // Now SSE `worker_dispatch` WITH Center task_ref arrives for W1 -> starts model STRICTLY ONCE!
+    h.tasks.set('WO_TASK_02A_W1', { state: 'queued', trigger_reason: 'worker_dispatch', woId: 'WO-DEMO-101', runId: 'run_7' })
+    await h.controller.handleControlEvent({
+      seqId: 51, event: 'agent.mentioned', eventId: 'evt_02a_w1', hubInstanceId: 'hub-demo', envScope: 'demo',
+      workOrderId: 'WO-DEMO-101', actorId: 'worker:WO-DEMO-101:W1', targetWorkerId: 'worker:WO-DEMO-101:W1',
+      instanceId: 'ins_1', runId: 'run_7', bindingRevision: 1, runRevision: 1,
+      commandId: '', action: 'mentioned', taskRef: 'WO_TASK_02A_W1', taskRevision: 1, triggerReason: 'worker_dispatch', data: {},
+    })
+    expect(h.started).toEqual([d1.ticketId])
+
+    // Order B (W2): SSE `worker_dispatch` arrives BEFORE W2's Ticket/workspace exists -> durably buffered & recovered!
+    h.tasks.set('WO_TASK_02A_W2', { state: 'queued', trigger_reason: 'worker_dispatch', woId: 'WO-DEMO-101', runId: 'run_8' })
+    await h.controller.handleControlEvent({
+      seqId: 52, event: 'agent.mentioned', eventId: 'evt_02a_w2', hubInstanceId: 'hub-demo', envScope: 'demo',
+      workOrderId: 'WO-DEMO-101', actorId: 'worker:WO-DEMO-101:W2', targetWorkerId: 'worker:WO-DEMO-101:W2',
+      instanceId: 'ins_2', runId: 'run_8', bindingRevision: 1, runRevision: 1,
+      commandId: '', action: 'mentioned', taskRef: 'WO_TASK_02A_W2', taskRevision: 1, triggerReason: 'worker_dispatch', data: {},
+    })
+    expect(h.store.get(KV.ops.earlyTasksByWo('demo|WO-DEMO-101'))).toHaveLength(1)
+    expect(h.started).toEqual([d1.ticketId])
+
+    // Now W2 finishes dispatch/workspace creation -> drains buffered early task & starts W2 ONCE!
+    const d2 = await h.controller.ensureDispatchedWorkOrder('WO-DEMO-101', 'P0-02 联合验证', '初始上下文', {
+      workerSuffix: 'W2',
+      workerActorId: 'worker:WO-DEMO-101:W2',
+      instanceId: 'ins_2',
+      allowMultipleInstances: true,
+      preDispatchedLease: w2Payload,
+    })
+    expect(h.started).toEqual([d1.ticketId, d2.ticketId])
+    expect(h.store.get(KV.ops.earlyTasksByWo('demo|WO-DEMO-101'))).toBeUndefined()
+
+    // Re-binding / lease renewal for W1 MUST NOT spawn a second initial task or second model start!
+    await h.controller.ensureDispatchedWorkOrder('WO-DEMO-101', 'P0-02 联合验证', '重复续租', {
+      workerSuffix: 'W1',
+      workerActorId: 'worker:WO-DEMO-101:W1',
+      instanceId: 'ins_1',
+      allowMultipleInstances: true,
+    })
+    expect(h.started).toHaveLength(2)
+    expect(h.delivered).toHaveLength(0)
+  })
+
+  it('P0-03 (03-A, 03-B, 03-C): monotonic machine.hold_changed never clears newer hold; pause/resume single deferred continuation + 2nd resume no wake; work.ended with & without hold isolates W2', async () => {
+    const h = await createV11DemoHarness()
+    const w1State: MockInstanceState = {
+      woId: 'WO-DEMO-101',
+      actorId: 'worker_demo_1',
+      agentId: 'agent_demo_1',
+      instanceId: 'ins_1',
+      templateId: 'tpl_dsh',
+      templateRevision: 2,
+      bindingRevision: 3,
+      runId: 'run_7',
+      runRevision: 6,
+      leaseId: 'lease_1',
+      leaseRevision: 1,
+      workerSuffix: 'W1',
+      workerRole: 'worker',
+      workerToken: 'opsworker_p003_w1',
+      status: 'running',
+      currentHold: { hold_id: 'hold_A', hold_revision: 5, machine: 'demo_A', machine_label: '模拟机台A', app_id: 'pyccd', permissions: ['READ'] },
+      holdRevision: 5,
+      pendingRequest: null,
+      catalogRevision: 'cat_A_5',
+      catalogItems: [
+        orderCatalogRelease('rel_order_w1'),
+        { release_id: 'rel_machine_A', name: 'PyCCD A', version: '1.0', source: 'machine', machine_label: '模拟机台A', app_id: 'pyccd', permissions: ['READ'], tools: ['app.status'] },
+      ],
+    }
+    const w2State: MockInstanceState = {
+      woId: 'WO-DEMO-101',
+      actorId: 'worker_demo_2',
+      agentId: 'agent_demo_2',
+      instanceId: 'ins_2',
+      templateId: 'tpl_dsh',
+      templateRevision: 2,
+      bindingRevision: 3,
+      runId: 'run_8',
+      runRevision: 2,
+      leaseId: 'lease_2',
+      leaseRevision: 1,
+      workerSuffix: 'W2',
+      workerRole: 'worker',
+      workerToken: 'opsworker_p003_w2',
+      status: 'running',
+      currentHold: null,
+      holdRevision: 1,
+      pendingRequest: null,
+      catalogRevision: 'cat_w2_no_hold',
+      catalogItems: [orderCatalogRelease('rel_order_w2')],
+    }
+    const d1 = await h.controller.ensureDispatchedWorkOrder('WO-DEMO-101', 'P0-03 控制收敛', 'W1', {
+      workerSuffix: 'W1', workerActorId: 'worker_demo_1', instanceId: 'ins_1', allowMultipleInstances: true, preDispatchedLease: h.registerMockInstance(w1State),
+    })
+    const d2 = await h.controller.ensureDispatchedWorkOrder('WO-DEMO-101', 'P0-03 控制收敛', 'W2', {
+      workerSuffix: 'W2', workerActorId: 'worker_demo_2', instanceId: 'ins_2', allowMultipleInstances: true, preDispatchedLease: h.registerMockInstance(w2State),
+    })
+    h.tasks.set('WO_TASK_P03_1', { state: 'queued', trigger_reason: 'worker_dispatch', woId: 'WO-DEMO-101', runId: 'run_7' })
+    await h.controller.handleControlEvent({
+      seqId: 60, event: 'agent.mentioned', eventId: 'evt_p03_1', hubInstanceId: 'hub-demo', envScope: 'demo',
+      workOrderId: 'WO-DEMO-101', actorId: 'worker_demo_1', instanceId: 'ins_1', runId: 'run_7', bindingRevision: 3, runRevision: 6,
+      commandId: '', action: 'mentioned', taskRef: 'WO_TASK_P03_1', taskRevision: 1, triggerReason: 'worker_dispatch', data: {},
+    })
+    h.engine.assignmentStarted(d1.ticketId, h.store.tickets.get(d1.ticketId)!.assignments[0]!.id)
+
+    // 03-A part 1: Stale `machine.hold_changed` (hold_revision=4 < current 5) MUST NOT clear hold_A or wipe its catalog!
+    expect(h.workerMcp.getCachedCatalog(d1.instanceKey)?.revision).toBe('cat_A_5')
+    await h.controller.handleControlEvent({
+      seqId: 61, event: 'machine.hold_changed', eventId: 'evt_stale_rel', hubInstanceId: 'hub-demo', envScope: 'demo',
+      workOrderId: 'WO-DEMO-101', actorId: 'worker_demo_1', agentId: 'agent_demo_1', instanceId: 'ins_1',
+      bindingRevision: 3, runId: 'run_7', runRevision: 6, holdId: null, holdRevision: 4,
+      commandId: '', action: 'hold_changed', data: { hold: null, reason: '迟到旧释放' },
+    })
+    expect(h.leases.getByInstanceKey(d1.instanceKey)!.activeHold?.holdId).toBe('hold_A')
+    expect(h.workerMcp.getCachedCatalog(d1.instanceKey)?.revision).toBe('cat_A_5')
+
+    // 03-A part 2: Valid `machine.hold_changed` (hold_revision=8 >= 5) clears W1 hold & catalog while keeping W1 active and W2 untouched!
+    await h.controller.handleControlEvent({
+      seqId: 62, event: 'machine.hold_changed', eventId: 'evt_demo_release_1', hubInstanceId: 'hub-demo', envScope: 'demo',
+      workOrderId: 'WO-DEMO-101', actorId: 'worker_demo_1', agentId: 'agent_demo_1', instanceId: 'ins_1',
+      bindingRevision: 3, runId: 'run_7', runRevision: 6, holdId: null, holdRevision: 8,
+      commandId: '', action: 'hold_changed', data: { hold: null, reason: '主动释放' },
+    })
+    expect(h.leases.getByInstanceKey(d1.instanceKey)!.activeHold).toBeNull()
+    expect(h.leases.getByInstanceKey(d1.instanceKey)!.status).toBe('active')
+    expect(h.workerMcp.getCachedCatalog(d1.instanceKey)).toBeUndefined()
+    expect(h.leases.getByInstanceKey(d2.instanceKey)!.status).toBe('active')
+
+    // 03-B: Pause W1 -> approval during pause causes 0 wakes -> resume -> single deferred continuation -> 2nd pause/resume causes 0 wakes!
+    const wakesBeforePause = h.delivered.length
+    await h.controller.handleControlEvent({
+      seqId: 63, event: 'work.paused', eventId: 'evt_p03_pause1', hubInstanceId: 'hub-demo', envScope: 'demo',
+      workOrderId: 'WO-DEMO-101', actorId: 'worker_demo_1', instanceId: 'ins_1', bindingRevision: 3, runId: 'run_7', runRevision: 7,
+      commandId: 'cmd_p03_pause1', action: 'pause', data: { reason: 'engineer_joined' },
+    })
+    expect(h.leases.getByInstanceKey(d1.instanceKey)!.status).toBe('paused')
+    h.tasks.set('WO_TASK_DEF', { state: 'queued', trigger_reason: 'machine_auth_approved', woId: 'WO-DEMO-101', runId: 'run_7' })
+    await h.controller.handleControlEvent({
+      seqId: 64, event: 'agent.mentioned', eventId: 'evt_during_pause', hubInstanceId: 'hub-demo', envScope: 'demo',
+      workOrderId: 'WO-DEMO-101', actorId: 'worker_demo_1', instanceId: 'ins_1', bindingRevision: 3, runId: 'run_7', runRevision: 7,
+      commandId: '', action: 'mentioned', taskRef: 'WO_TASK_DEF', taskRevision: 1, triggerReason: 'machine_auth_approved',
+      machineAuth: { request_id: 'req_def', decision: 'approved', hold_id: 'hold_A2', hold_revision: 9 }, data: {},
+    })
+    expect(h.delivered.length).toBe(wakesBeforePause)
+
+    // Explicit `work.resumed` restores eligibility WITHOUT waking model by itself
+    await h.controller.handleControlEvent({
+      seqId: 65, event: 'work.resumed', eventId: 'evt_p03_resume1', hubInstanceId: 'hub-demo', envScope: 'demo',
+      workOrderId: 'WO-DEMO-101', actorId: 'worker_demo_1', instanceId: 'ins_1', bindingRevision: 3, runId: 'run_7', runRevision: 8,
+      commandId: '', action: 'resumed', data: {},
+    })
+    expect(h.leases.getByInstanceKey(d1.instanceKey)!.status).toBe('active')
+    expect(h.delivered.length).toBe(wakesBeforePause)
+
+    // Center releases deferred approval task ONCE -> 1 wake!
+    await h.controller.handleControlEvent({
+      seqId: 66, event: 'agent.mentioned', eventId: 'evt_after_resume', hubInstanceId: 'hub-demo', envScope: 'demo',
+      workOrderId: 'WO-DEMO-101', actorId: 'worker_demo_1', instanceId: 'ins_1', bindingRevision: 3, runId: 'run_7', runRevision: 8,
+      commandId: '', action: 'mentioned', taskRef: 'WO_TASK_DEF', taskRevision: 1, triggerReason: 'machine_auth_approved',
+      machineAuth: { request_id: 'req_def', decision: 'approved', hold_id: 'hold_A2', hold_revision: 9 }, data: {},
+    })
+    expect(h.delivered.length).toBe(wakesBeforePause + 1)
+
+    // Second pause & resume with NO pending task -> 0 extra wakes!
+    await h.controller.handleControlEvent({
+      seqId: 67, event: 'work.paused', eventId: 'evt_p03_pause2', hubInstanceId: 'hub-demo', envScope: 'demo',
+      workOrderId: 'WO-DEMO-101', actorId: 'worker_demo_1', instanceId: 'ins_1', bindingRevision: 3, runId: 'run_7', runRevision: 9,
+      commandId: 'cmd_p03_pause2', action: 'pause', data: {},
+    })
+    await h.controller.handleControlEvent({
+      seqId: 68, event: 'work.resumed', eventId: 'evt_p03_resume2', hubInstanceId: 'hub-demo', envScope: 'demo',
+      workOrderId: 'WO-DEMO-101', actorId: 'worker_demo_1', instanceId: 'ins_1', bindingRevision: 3, runId: 'run_7', runRevision: 10,
+      commandId: '', action: 'resumed', data: {},
+    })
+    expect(h.delivered.length).toBe(wakesBeforePause + 1)
+
+    // 03-C: `work.ended` terminates W2 (NO hold, NO pending request!) cleanly without affecting W1, and terminates W1 cleanly; late events cannot resurrect!
+    await h.controller.handleControlEvent({
+      seqId: 69, event: 'work.ended', eventId: 'evt_end_w2_no_hold', hubInstanceId: 'hub-demo', envScope: 'demo',
+      workOrderId: 'WO-DEMO-101', actorId: 'worker_demo_2', instanceId: 'ins_2', bindingRevision: 3, runId: 'run_8', runRevision: 3,
+      commandId: 'cmd_end_w2', action: 'stop', data: { reason: 'engineer_stop' },
+    })
+    expect(h.leases.getByInstanceKey(d2.instanceKey)!.status).toBe('stopped')
+    expect(h.leases.getByInstanceKey(d2.instanceKey)!.workerToken).toBe('')
+    expect(h.leases.getByInstanceKey(d1.instanceKey)!.status).toBe('active')
+
+    await h.controller.handleControlEvent({
+      seqId: 70, event: 'work.ended', eventId: 'evt_end_w1', hubInstanceId: 'hub-demo', envScope: 'demo',
+      workOrderId: 'WO-DEMO-101', actorId: 'worker_demo_1', instanceId: 'ins_1', bindingRevision: 3, runId: 'run_7', runRevision: 11,
+      commandId: 'cmd_end_w1', action: 'stop', data: { reason: 'engineer_stop' },
+    })
+    expect(h.leases.getByInstanceKey(d1.instanceKey)!.status).toBe('stopped')
+    // Late work.resumed or approval MUST NOT resurrect stopped instance!
+    await h.controller.handleControlEvent({
+      seqId: 71, event: 'work.resumed', eventId: 'evt_late_res', hubInstanceId: 'hub-demo', envScope: 'demo',
+      workOrderId: 'WO-DEMO-101', actorId: 'worker_demo_1', instanceId: 'ins_1', bindingRevision: 3, runId: 'run_7', runRevision: 12,
+      commandId: '', action: 'resumed', data: {},
+    })
+    expect(h.leases.getByInstanceKey(d1.instanceKey)!.status).toBe('stopped')
+  })
+
+  it('P0-04 (04-A, 04-B): tracks queued/running/succeeded/failed(cancelled|expired)/unknown/unavailable accurately, guards upload receipt & idempotency_conflict, and recovers original op across D restart & machine switch with job count === 1', async () => {
+    // Unit check of shared three-party state table (`normalizeOperationStatus`)
+    expect(normalizeOperationStatus({ status: 'pending_approval', request_id: 'req_1' })).toMatchObject({ status: 'pending_approval', requestId: 'req_1' })
+    expect(normalizeOperationStatus({ status: 'queued', job_id: 'job_1' })).toMatchObject({ status: 'queued', jobId: 'job_1' })
+    expect(normalizeOperationStatus({ status: 'running', job_id: 'job_1' })).toMatchObject({ status: 'running', jobId: 'job_1' })
+    expect(normalizeOperationStatus({ status: 'cancelled', job_id: 'job_2' })).toMatchObject({ status: 'failed', terminalReason: 'cancelled', jobId: 'job_2' })
+    expect(normalizeOperationStatus({ status: 'expired', job_id: 'job_3' })).toMatchObject({ status: 'failed', terminalReason: 'expired', jobId: 'job_3' })
+    expect(normalizeOperationStatus({ status: 'failed', job_id: 'job_4', reason: 'timeout' })).toMatchObject({ status: 'failed', terminalReason: 'failed', jobId: 'job_4' })
+    expect(normalizeOperationStatus({ status: 'unavailable' })).toMatchObject({ status: 'unavailable' })
+    expect(normalizeOperationStatus({ status: 'unknown', job_id: 'job_5' })).toMatchObject({ status: 'unknown', jobId: 'job_5' })
+    // Upload completed WITHOUT receipt_id stays `unknown` (never falsely `succeeded`!)
+    expect(normalizeOperationStatus({ status: 'completed', job_id: 'job_up' }, { tool: 'upload.files', source: 'machine' })).toMatchObject({ status: 'unknown', errorCode: 'missing_upload_receipt' })
+    expect(normalizeOperationStatus({ status: 'completed', job_id: 'job_up', receipt_id: 'rcpt_up_1' }, { tool: 'upload.files', source: 'machine' })).toMatchObject({ status: 'succeeded', receiptId: 'rcpt_up_1' })
+
+    const h = await createV11DemoHarness()
+    const w1State: MockInstanceState = {
+      woId: 'WO-DEMO-101',
+      actorId: 'worker:WO-DEMO-101:W1',
+      agentId: 'ag_w1',
+      instanceId: 'ins_1',
+      templateId: 'tpl_dsh',
+      templateRevision: 2,
+      bindingRevision: 3,
+      runId: 'run_7',
+      runRevision: 4,
+      leaseId: 'lease_1',
+      leaseRevision: 1,
+      workerSuffix: 'W1',
+      workerRole: 'worker',
+      workerToken: 'opsworker_p004_tok',
+      status: 'running',
+      currentHold: { hold_id: 'hold_A', hold_revision: 4, machine: 'demo_A', machine_label: '模拟机台A', app_id: 'pyccd', permissions: ['READ', 'CAPTURE', 'UPLOAD'] },
+      holdRevision: 4,
+      pendingRequest: null,
+      catalogRevision: 'cat_p004_A',
+      catalogItems: [
+        orderCatalogRelease('rel_order_p004'),
+        { release_id: 'rel_machine_A', name: 'PyCCD A', version: '1.0', source: 'machine', machine_label: '模拟机台A', app_id: 'pyccd', permissions: ['READ', 'CAPTURE', 'UPLOAD'], tools: ['upload.files', 'ui.capture'] },
+      ],
+    }
+    const disp = await h.controller.ensureDispatchedWorkOrder('WO-DEMO-101', 'P0-04 异步状态与重启查回执', 'W1', {
+      workerSuffix: 'W1', instanceId: 'ins_1', preDispatchedLease: h.registerMockInstance(w1State),
+    })
+    h.tasks.set('WO_TASK_P04', { state: 'queued', trigger_reason: 'worker_dispatch', woId: 'WO-DEMO-101', runId: 'run_7' })
+    await h.controller.handleControlEvent({
+      seqId: 80, event: 'agent.mentioned', eventId: 'evt_p04', hubInstanceId: 'hub-demo', envScope: 'demo',
+      workOrderId: 'WO-DEMO-101', actorId: 'worker:WO-DEMO-101:W1', instanceId: 'ins_1', runId: 'run_7', bindingRevision: 3, runRevision: 4,
+      commandId: '', action: 'mentioned', taskRef: 'WO_TASK_P04', taskRevision: 1, triggerReason: 'worker_dispatch', data: {},
+    })
+
+    const signal = new AbortController().signal
+    const tools = h.makeTools(disp.ticketId)
+
+    // 04-A: Async `queued` -> `running` -> `completed(with receipt)` tracked on the SAME operation_id; terminal stops remote polling!
+    h.setExecuteOverride(({ tool }) => {
+      if (tool === 'upload.files') return { status: 'queued', job_id: 'job_async_1' }
+      return undefined
+    })
+    const qRes = await tools.get('ops_hub_execute')!.execute({
+      release_id: 'rel_machine_A',
+      tool: 'upload.files',
+      arguments: { filename: 'line_01.tiff' },
+    }, signal) as { status: string; operation_id: string; job_id: string; pending_terminal: boolean }
+    expect(qRes.status).toBe('queued')
+    expect(qRes.pending_terminal).toBe(true)
+    const opAsync1 = qRes.operation_id
+    expect(h.workerMcp.getOperationRecord(disp.instanceKey, opAsync1)).toMatchObject({ status: 'queued', jobId: 'job_async_1' })
+
+    h.setLookupSequence(opAsync1, [
+      { status: 'running', job_id: 'job_async_1' },
+      { status: 'completed', job_id: 'job_async_1', receipt_id: 'rcpt_async_1', result_ref: 'vault://WO-DEMO-101/line_01.tiff' },
+    ])
+    const r1 = await tools.get('ops_lookup_operation')!.execute({ operation_id: opAsync1 }, signal) as { status: string }
+    expect(r1.status).toBe('running')
+    expect(h.workerMcp.getOperationRecord(disp.instanceKey, opAsync1)!.status).toBe('running')
+
+    const r2 = await tools.get('ops_lookup_operation')!.execute({ operation_id: opAsync1 }, signal) as { status: string; receipt_id: string }
+    expect(r2.status).toBe('succeeded')
+    expect(r2.receipt_id).toBe('rcpt_async_1')
+    expect(h.workerMcp.getOperationRecord(disp.instanceKey, opAsync1)).toMatchObject({ status: 'succeeded', receiptId: 'rcpt_async_1' })
+
+    // Terminal stops unnecessary remote queries!
+    const lookupCountBefore = h.log.lookupHits.length
+    const r3 = await tools.get('ops_lookup_operation')!.execute({ operation_id: opAsync1 }, signal) as { status: string; from_persisted_terminal: boolean }
+    expect(r3.status).toBe('succeeded')
+    expect(r3.from_persisted_terminal).toBe(true)
+    expect(h.log.lookupHits.length).toBe(lookupCountBefore)
+
+    // 04-A failure branches: cancelled & expired preserve exact terminalReason!
+    h.setExecuteOverride(() => ({ status: 'queued', job_id: 'job_cancel_1' }))
+    const cExec = await tools.get('ops_hub_execute')!.execute({ release_id: 'rel_machine_A', tool: 'ui.capture', arguments: { idx: 1 } }, signal) as { operation_id: string }
+    h.setLookupSequence(cExec.operation_id, [{ status: 'cancelled', job_id: 'job_cancel_1', reason: 'operator_abort' }])
+    const cLookup = await tools.get('ops_lookup_operation')!.execute({ operation_id: cExec.operation_id }, signal) as { status: string; terminal_reason: string }
+    expect(cLookup).toMatchObject({ status: 'failed', terminal_reason: 'cancelled' })
+
+    h.setExecuteOverride(() => ({ status: 'queued', job_id: 'job_expire_1' }))
+    const eExec = await tools.get('ops_hub_execute')!.execute({ release_id: 'rel_machine_A', tool: 'ui.capture', arguments: { idx: 2 } }, signal) as { operation_id: string }
+    h.setLookupSequence(eExec.operation_id, [{ status: 'expired', job_id: 'job_expire_1', reason: 'ttl_exceeded' }])
+    const eLookup = await tools.get('ops_lookup_operation')!.execute({ operation_id: eExec.operation_id }, signal) as { status: string; terminal_reason: string }
+    expect(eLookup).toMatchObject({ status: 'failed', terminal_reason: 'expired' })
+
+    // 04-B: Response lost after server acceptance -> SIMULATE D PROCESS RESTART & MACHINE SWITCH -> host-only reconciliation recovers original receipt with job count === 1 & 0 model wakes!
+    h.setExecuteOverride(undefined)
+    h.setUnknownNextTool('upload.files')
+    const execCountBefore04B = h.log.executeHitsByTool.get('upload.files') ?? 0
+    let lostOpId = ''
+    try {
+      await tools.get('ops_hub_execute')!.execute({
+        release_id: 'rel_machine_A',
+        tool: 'upload.files',
+        arguments: { filename: 'lost_response.tiff' },
+      }, signal)
+      expect.unreachable('expected 503 unknown')
+    } catch (err) {
+      lostOpId = /op_\d+/.exec(String(err))![0]
+    }
+    expect(h.log.executeHitsByTool.get('upload.files')).toBe(execCountBefore04B + 1)
+
+    // Switch hold from demo_A to demo_B AND instantiate brand-new managers on the SAME SQLite store (simulating full D restart!)
+    w1State.currentHold = { hold_id: 'hold_B', hold_revision: 5, machine: 'demo_B', machine_label: '模拟机台B', app_id: 'pyccd', permissions: ['READ'] }
+    w1State.holdRevision = 5
+    const restartedLeases = new WorkerLeaseManager(h.store, () => h.masterClient)
+    const restartedMcp = new WorkerMcpSessionManager(h.store, restartedLeases)
+    restartedLeases.updateMachineHoldByKey(disp.instanceKey, { holdId: 'hold_B', holdRevision: 5, machine: 'demo_B', permissions: ['READ'] }, 5)
+
+    // Pure host reconciliation (ZERO model wakes, ZERO second hub_execute, ZERO legacy /v3/f2 hits!)
+    const modelStartsBefore = h.started.length
+    const modelWakesBefore = h.delivered.length
+    const recon = await restartedMcp.reconcilePendingOperations(disp.instanceKey, signal)
+    expect(recon.checked).toBe(1)
+    expect(recon.terminal).toBe(1)
+    expect(restartedMcp.getOperationRecord(disp.instanceKey, lostOpId)).toMatchObject({
+      status: 'succeeded',
+      receiptId: `rcpt_${lostOpId}`,
+    })
+    // Job executed strictly ONCE (no retry, no machine-B re-run, no legacy fallback, no model wake!)
+    expect(h.log.executeHitsByTool.get('upload.files')).toBe(execCountBefore04B + 1)
+    expect(h.log.legacyF2Hits).toBe(0)
+    expect(h.started.length).toBe(modelStartsBefore)
+    expect(h.delivered.length).toBe(modelWakesBefore)
   })
 })

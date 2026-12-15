@@ -16,6 +16,8 @@ import { createHash } from 'node:crypto'
 import type { Store } from '../app/store.ts'
 import {
   KV,
+  type OperationStatus,
+  type OperationTerminalReason,
   type PersistedMachineHold,
   type PersistedOperationRecord,
   type PersistedTaskQueueItem,
@@ -99,6 +101,125 @@ function parseHoldObject(raw: unknown): PersistedMachineHold | null {
   }
 }
 
+export interface NormalizedOperationResult {
+  status: OperationStatus
+  terminalReason?: OperationTerminalReason
+  jobId?: string
+  receiptId?: string
+  resultRef?: string
+  requestId?: string
+  errorCode?: string
+  errorMessage?: string
+}
+
+export function isTerminalOperationStatus(status: OperationStatus | string | undefined): boolean {
+  return status === 'succeeded' || status === 'failed'
+}
+
+function extractErrorDetails(raw: Record<string, unknown>): { errorCode?: string; errorMessage?: string } {
+  const err = raw.error
+  if (err && typeof err === 'object') {
+    const e = err as Record<string, unknown>
+    return {
+      errorCode: String(e.code ?? raw.code ?? '').trim() || undefined,
+      errorMessage: String(e.message ?? e.reason ?? raw.message ?? raw.reason ?? '').trim() || undefined,
+    }
+  }
+  return {
+    errorCode: String(raw.code ?? '').trim() || undefined,
+    errorMessage: String(typeof err === 'string' ? err : (raw.message ?? raw.reason ?? '')).trim() || undefined,
+  }
+}
+
+/**
+ * Shared three-party operation state normalizer (P0-04) used by BOTH initial `hub_execute` responses,
+ * subsequent `lookup_operation` queries, and startup/restart recovery parsing:
+ * - `pending_approval` -> `pending_approval`
+ * - `queued` / `accepted` -> `queued` (never falsely marked succeeded)
+ * - `running` / `in_progress` -> `running`
+ * - `failed` / `cancelled` / `expired` -> `failed` with exact `terminalReason`
+ * - `completed` / `succeeded` / `done` / `ok` -> `succeeded` ONLY when confirmed (machine upload tools MUST carry `receipt_id`)
+ * - `unknown` or bare `job_id` without reliable terminal status -> `unknown` (pending lookup only, never re-executed)
+ * - `unavailable` -> `unavailable`
+ */
+export function normalizeOperationStatus(
+  raw: Record<string, unknown>,
+  opts: { tool: string; source: 'order' | 'machine' | 'market'; priorJobId?: string } = { tool: '', source: 'order' },
+): NormalizedOperationResult {
+  const inner = raw.result && typeof raw.result === 'object' && !Array.isArray(raw.result)
+    ? (raw.result as Record<string, unknown>)
+    : undefined
+  const jobId = String(raw.job_id ?? inner?.job_id ?? opts.priorJobId ?? '').trim() || undefined
+  const receiptId = String(raw.receipt_id ?? inner?.receipt_id ?? '').trim() || undefined
+  const resultRef = String(raw.result_ref ?? inner?.result_ref ?? '').trim() || undefined
+  const requestId = String(raw.request_id ?? inner?.request_id ?? '').trim() || undefined
+  const { errorCode, errorMessage } = extractErrorDetails(raw)
+
+  const outerRaw = String(raw.status ?? '').trim().toLowerCase()
+  const innerRaw = String(inner?.status ?? '').trim().toLowerCase()
+  // If outer envelope says generic "ok" while carrying an explicit async job status inside `result.status`, honor the inner job status.
+  const effectiveRaw = (outerRaw === 'ok' && innerRaw && innerRaw !== 'ok') ? innerRaw : (outerRaw || innerRaw)
+  const rawTerminalReason = String(raw.terminal_reason ?? inner?.terminal_reason ?? raw.reason ?? '').trim().toLowerCase()
+
+  const base = {
+    ...(jobId ? { jobId } : {}),
+    ...(receiptId ? { receiptId } : {}),
+    ...(resultRef ? { resultRef } : {}),
+    ...(requestId ? { requestId } : {}),
+    ...(errorCode ? { errorCode } : {}),
+    ...(errorMessage ? { errorMessage } : {}),
+  }
+
+  if (effectiveRaw === 'pending_approval') {
+    return { status: 'pending_approval', ...base }
+  }
+  if (effectiveRaw === 'queued' || effectiveRaw === 'accepted') {
+    return { status: 'queued', ...base }
+  }
+  if (effectiveRaw === 'running' || effectiveRaw === 'in_progress') {
+    return { status: 'running', ...base }
+  }
+  if (effectiveRaw === 'cancelled' || effectiveRaw === 'canceled') {
+    return { status: 'failed', terminalReason: 'cancelled', ...base }
+  }
+  if (effectiveRaw === 'expired') {
+    return { status: 'failed', terminalReason: 'expired', ...base }
+  }
+  if (effectiveRaw === 'failed') {
+    const tr: OperationTerminalReason = rawTerminalReason === 'cancelled' || rawTerminalReason === 'canceled'
+      ? 'cancelled'
+      : rawTerminalReason === 'expired'
+        ? 'expired'
+        : 'failed'
+    return { status: 'failed', terminalReason: tr, ...base }
+  }
+  if (effectiveRaw === 'unavailable') {
+    return { status: 'unavailable', ...base }
+  }
+  if (effectiveRaw === 'unknown') {
+    return { status: 'unknown', ...base }
+  }
+  if (effectiveRaw === 'completed' || effectiveRaw === 'succeeded' || effectiveRaw === 'done' || effectiveRaw === 'ok' || effectiveRaw === 'already_granted') {
+    // Upload-class machine jobs MUST obtain a confirmed business `receipt_id` before reporting `succeeded` (P0-04)
+    if (opts.source === 'machine' && UPLOAD_CAPABILITY_PATTERN.test(opts.tool) && !receiptId) {
+      return {
+        status: 'unknown',
+        ...base,
+        errorCode: errorCode ?? 'missing_upload_receipt',
+        errorMessage: errorMessage ?? '上传作业尚未取得实际业务回执 receipt_id，维持待核状态',
+      }
+    }
+    // Generic `ok` envelope with a `job_id` and no explicit completion status must NOT be promoted to `succeeded`
+    if (effectiveRaw === 'ok' && jobId && !receiptId && !resultRef) {
+      return { status: 'unknown', ...base }
+    }
+    return { status: 'succeeded', ...base }
+  }
+
+  // Missing or unrecognized status (including historical records holding only `job_id`): mark `unknown` (never falsely succeeded!)
+  return { status: 'unknown', ...base }
+}
+
 export interface CachedInstanceCatalog {
   revision: string
   items: AgentMcpCatalogRelease[]
@@ -134,6 +255,7 @@ export class WorkerMcpSessionManager {
   private readonly cursorByInstance = new Map<string, string>()
   private readonly startedTasksByInstance = new Map<string, Set<string>>()
   private readonly finishedTasksByInstance = new Map<string, Map<string, Record<string, unknown>>>()
+  private readonly inFlightLookups = new Map<string, Promise<AgentMcpLookupOperationResult>>()
 
   constructor(
     private readonly store: Pick<Store, 'get' | 'set' | 'delete' | 'atomic'>,
@@ -203,6 +325,94 @@ export class WorkerMcpSessionManager {
 
   getOperations(instanceKey: string): Record<string, PersistedOperationRecord> {
     return this.store.get(KV.ops.operationsByInstance(instanceKey)) ?? {}
+  }
+
+  getOperationRecord(instanceKey: string, operationId: string): PersistedOperationRecord | undefined {
+    return this.getOperations(instanceKey)[operationId]
+  }
+
+  /**
+   * Startup / restart recovery parser (P0-04):
+   * - Converts interrupted `in_flight` records (process restarted after submit) to `unknown`.
+   * - Converts any malformed historical record carrying a `jobId` without a reliable terminal status to `unknown`.
+   * - NEVER promotes ambiguous records to `succeeded` and NEVER re-executes writes.
+   */
+  recoverOperationsOnStartup(instanceKey: string): PersistedOperationRecord[] {
+    const all = this.getOperations(instanceKey)
+    let changed = false
+    const next: Record<string, PersistedOperationRecord> = {}
+    const pending: PersistedOperationRecord[] = []
+    for (const [opId, rec] of Object.entries(all)) {
+      let updated = rec
+      if (rec.status === 'in_flight') {
+        updated = {
+          ...rec,
+          status: 'unknown',
+          errorCode: rec.errorCode ?? 'restarted_in_flight_unknown',
+          updatedAt: new Date().toISOString(),
+        }
+        changed = true
+      } else if (
+        rec.jobId
+        && rec.status !== 'queued'
+        && rec.status !== 'running'
+        && rec.status !== 'succeeded'
+        && rec.status !== 'failed'
+        && rec.status !== 'unknown'
+        && rec.status !== 'unavailable'
+        && rec.status !== 'pending_approval'
+      ) {
+        updated = { ...rec, status: 'unknown', updatedAt: new Date().toISOString() }
+        changed = true
+      } else if (
+        rec.status === 'succeeded'
+        && rec.source === 'machine'
+        && UPLOAD_CAPABILITY_PATTERN.test(rec.tool)
+        && !rec.receiptId
+      ) {
+        updated = {
+          ...rec,
+          status: 'unknown',
+          errorCode: 'missing_upload_receipt',
+          updatedAt: new Date().toISOString(),
+        }
+        changed = true
+      }
+      next[opId] = updated
+      if (updated.status === 'queued' || updated.status === 'running' || updated.status === 'unknown') {
+        pending.push(updated)
+      }
+    }
+    if (changed) this.store.set(KV.ops.operationsByInstance(instanceKey), next)
+    return pending
+  }
+
+  /**
+   * Pure host-side reconciliation of all `queued` / `running` / `unknown` operations on `instanceKey` (ZERO model wake!).
+   * Queries ONLY `lookup_operation` against original `(taskRef, taskRevision, operationId)`; stops once terminal.
+   */
+  async reconcilePendingOperations(
+    instanceKey: string,
+    signal?: AbortSignal,
+  ): Promise<{ checked: number; terminal: number; pending: number; records: PersistedOperationRecord[] }> {
+    const pendingList = this.recoverOperationsOnStartup(instanceKey)
+    let checked = 0
+    let terminal = 0
+    let stillPending = 0
+    const updatedRecords: PersistedOperationRecord[] = []
+    for (const rec of pendingList) {
+      checked++
+      try {
+        await this.lookupOperation(instanceKey, rec.operationId, { signal, forceRemote: true })
+      } catch {
+        // Keep current `unknown` / `queued` / `running` status intact on transient lookup failure
+      }
+      const after = this.getOperationRecord(instanceKey, rec.operationId) ?? rec
+      updatedRecords.push(after)
+      if (isTerminalOperationStatus(after.status)) terminal++
+      else stillPending++
+    }
+    return { checked, terminal, pending: stillPending, records: updatedRecords }
   }
 
   private saveOperation(instanceKey: string, record: PersistedOperationRecord): void {
@@ -681,6 +891,15 @@ export class WorkerMcpSessionManager {
     const isSideEffect = Boolean(opId || description.effect === 'write' || description.effect === 'job')
 
     if (opId) {
+      const existingSameOp = this.getOperationRecord(instanceKey, opId)
+      if (existingSameOp && existingSameOp.argsDigest && existingSameOp.argsDigest !== argsDigest) {
+        throw new OpsApiError(
+          409,
+          'idempotency_conflict',
+          `操作号 ${opId} 已被不同业务参数锁定（同号异参），禁止覆写或重发`,
+          { operation_id: opId },
+        )
+      }
       this.saveOperation(instanceKey, {
         operationId: opId,
         taskRef,
@@ -690,6 +909,7 @@ export class WorkerMcpSessionManager {
         source: release.source === 'machine' ? 'machine' : release.source === 'market' ? 'market' : 'order',
         catalogRevision: catalogRev,
         argsDigest,
+        ...(lease.activeHold?.machine ? { machine: lease.activeHold.machine } : {}),
         holdId: lease.activeHold?.holdId ?? null,
         holdRevision: lease.holdRevision,
         status: 'in_flight',
@@ -697,6 +917,7 @@ export class WorkerMcpSessionManager {
       })
     }
 
+    const opSource: 'order' | 'machine' | 'market' = release.source === 'machine' ? 'machine' : release.source === 'market' ? 'market' : 'order'
     const client = this.leases.clientForInstance(instanceKey)
     try {
       const res = await client.mcpHubExecute(
@@ -715,7 +936,11 @@ export class WorkerMcpSessionManager {
       )
 
       const resOpId = res.operation_id || opId
-      const isPendingApproval = String(res.status ?? '').toLowerCase() === 'pending_approval'
+      const normalized = normalizeOperationStatus(res as Record<string, unknown>, {
+        tool: opts.toolName,
+        source: opSource,
+      })
+      const isPendingApproval = normalized.status === 'pending_approval'
       if (resOpId) {
         this.saveOperation(instanceKey, {
           operationId: resOpId,
@@ -723,23 +948,29 @@ export class WorkerMcpSessionManager {
           taskRevision: taskRev,
           releaseId: opts.releaseId,
           tool: opts.toolName,
-          source: release.source === 'machine' ? 'machine' : release.source === 'market' ? 'market' : 'order',
+          source: opSource,
           catalogRevision: catalogRev,
           argsDigest,
+          ...(lease.activeHold?.machine ? { machine: lease.activeHold.machine } : {}),
           holdId: lease.activeHold?.holdId ?? null,
           holdRevision: lease.holdRevision,
-          status: isPendingApproval ? 'pending_approval' : 'succeeded',
-          ...(res.receipt_id ? { receiptId: String(res.receipt_id) } : {}),
-          ...(res.request_id ? { requestId: String(res.request_id) } : {}),
+          ...(normalized.jobId ? { jobId: normalized.jobId } : {}),
+          status: normalized.status,
+          ...(normalized.terminalReason ? { terminalReason: normalized.terminalReason } : {}),
+          ...(normalized.receiptId ? { receiptId: normalized.receiptId } : {}),
+          ...(normalized.resultRef ? { resultRef: normalized.resultRef } : {}),
+          ...(normalized.requestId ? { requestId: normalized.requestId } : {}),
+          ...(normalized.errorCode ? { errorCode: normalized.errorCode } : {}),
+          ...(normalized.errorMessage ? { errorMessage: normalized.errorMessage } : {}),
           updatedAt: new Date().toISOString(),
         })
       }
 
       // Track pending machine auth request or immediate release
       if (opts.toolName === 'ops_request_machine_access') {
-        if (isPendingApproval && res.request_id) {
+        if (isPendingApproval && normalized.requestId) {
           this.leases.updateControlStateByKey(instanceKey, {
-            pendingApprovalRequestId: String(res.request_id),
+            pendingApprovalRequestId: normalized.requestId,
             pendingApprovalTaskRef: taskRef,
           })
         } else if (String(res.status ?? '').toLowerCase() === 'already_granted' && res.hold && typeof res.hold === 'object') {
@@ -752,10 +983,46 @@ export class WorkerMcpSessionManager {
         this.invalidateInstance(instanceKey)
       }
 
-      return res
+      if (normalized.status === 'queued' || normalized.status === 'running') {
+        return {
+          ...res,
+          status: normalized.status,
+          ...(resOpId ? { operation_id: resOpId } : {}),
+          ...(normalized.jobId ? { job_id: normalized.jobId } : {}),
+          pending_terminal: true,
+          next_action: `作业当前为 ${normalized.status}（尚未完成），请通过 ops_lookup_operation(operation_id="${resOpId ?? ''}") 跟踪真实终态，严禁提前报成功或重复提交。`,
+        }
+      }
+      if (normalized.status === 'failed') {
+        return {
+          ...res,
+          status: 'failed',
+          ...(normalized.terminalReason ? { terminal_reason: normalized.terminalReason } : {}),
+          ...(resOpId ? { operation_id: resOpId } : {}),
+          ...(normalized.jobId ? { job_id: normalized.jobId } : {}),
+        }
+      }
+      if (normalized.status === 'unknown') {
+        return {
+          ...res,
+          status: 'unknown',
+          ...(resOpId ? { operation_id: resOpId } : {}),
+          ...(normalized.jobId ? { job_id: normalized.jobId } : {}),
+          next_action: `操作 ${resOpId ?? ''} 尚未取得可靠终态/回执，请通过 ops_lookup_operation(operation_id="${resOpId ?? ''}") 核对实际结果，严禁重跑。`,
+        }
+      }
+
+      return {
+        ...res,
+        ...(resOpId && !res.operation_id ? { operation_id: resOpId } : {}),
+      }
     } catch (error) {
       if (error instanceof OpsApiError) {
         const code = error.code.toLowerCase()
+        if (code === 'idempotency_conflict') {
+          // Never overwrite existing original operation record on 409 idempotency_conflict!
+          throw error
+        }
         if (code === 'stale_catalog' || code === 'stale_hold' || code === 'stale_run' || code === 'stale_binding' || code === 'machine_access_not_held') {
           this.invalidateInstance(instanceKey)
         } else if (code === 'task_expired') {
@@ -765,20 +1032,26 @@ export class WorkerMcpSessionManager {
           this.invalidateInstance(instanceKey)
         }
         if (opId) {
-          const opStatus = code === 'unknown' ? 'unknown' : code === 'unavailable' ? 'unavailable' : 'failed'
+          const opStatus: OperationStatus = code === 'unknown' ? 'unknown' : code === 'unavailable' ? 'unavailable' : 'failed'
+          const terminalReason: OperationTerminalReason | undefined = opStatus === 'failed'
+            ? (code === 'cancelled' || code === 'canceled' ? 'cancelled' : code === 'expired' ? 'expired' : 'failed')
+            : undefined
           this.saveOperation(instanceKey, {
             operationId: opId,
             taskRef,
             taskRevision: taskRev,
             releaseId: opts.releaseId,
             tool: opts.toolName,
-            source: release.source === 'machine' ? 'machine' : release.source === 'market' ? 'market' : 'order',
+            source: opSource,
             catalogRevision: catalogRev,
             argsDigest,
+            ...(lease.activeHold?.machine ? { machine: lease.activeHold.machine } : {}),
             holdId: lease.activeHold?.holdId ?? null,
             holdRevision: lease.holdRevision,
             status: opStatus,
+            ...(terminalReason ? { terminalReason } : {}),
             errorCode: error.code,
+            errorMessage: error.rawMessage,
             updatedAt: new Date().toISOString(),
           })
         }
@@ -800,13 +1073,15 @@ export class WorkerMcpSessionManager {
           taskRevision: taskRev,
           releaseId: opts.releaseId,
           tool: opts.toolName,
-          source: release.source === 'machine' ? 'machine' : release.source === 'market' ? 'market' : 'order',
+          source: opSource,
           catalogRevision: catalogRev,
           argsDigest,
+          ...(lease.activeHold?.machine ? { machine: lease.activeHold.machine } : {}),
           holdId: lease.activeHold?.holdId ?? null,
           holdRevision: lease.holdRevision,
           status: 'unknown',
           errorCode: 'transport_timeout_unknown',
+          errorMessage: error instanceof Error ? error.message : String(error),
           updatedAt: new Date().toISOString(),
         })
         throw new OpsApiError(
@@ -854,48 +1129,98 @@ export class WorkerMcpSessionManager {
     return catalog.items.some(r => r.source === 'order' && r.tools.includes(toolName))
   }
 
-  /** Read-only query of a previously submitted `operation_id` (NEVER re-executes side effects). */
+  /**
+   * Read-only query of a previously submitted `operation_id` (P0-04):
+   * - Uses persisted `(taskRef, taskRevision, operationId)` so it works after D restart, disconnect, or machine switch A -> B.
+   * - Stops remote polling once a terminal state (`succeeded` / `failed`) is reached unless `forceRemote: true`.
+   * - Coalesces concurrent queries for the same `operationId` and shares `normalizeOperationStatus()` with first execution.
+   * - NEVER re-executes writes, NEVER retargets another machine, and NEVER falls back to legacy endpoints.
+   */
   async lookupOperation(
     instanceKey: string,
     operationId: string,
-    signal?: AbortSignal,
+    signalOrOpts?: AbortSignal | { signal?: AbortSignal; forceRemote?: boolean },
   ): Promise<AgentMcpLookupOperationResult> {
+    const opts = signalOrOpts && typeof signalOrOpts === 'object' && !('aborted' in signalOrOpts)
+      ? signalOrOpts
+      : { signal: signalOrOpts as AbortSignal | undefined, forceRemote: false }
     const lease = this.leases.getByInstanceKey(instanceKey)
     if (!lease || !lease.workerToken || !lease.runId) {
       throw new OpsApiError(401, 'auth_expired', `实例 ${instanceKey} 缺少有效凭据，无法查询操作回执`)
     }
-    const existingOp = this.getOperations(instanceKey)[operationId]
+    const existingOp = this.getOperationRecord(instanceKey, operationId)
+    // Stop remote polling once terminal (P0-04) unless caller explicitly forces a remote check
+    if (existingOp && !opts.forceRemote && isTerminalOperationStatus(existingOp.status)) {
+      return {
+        operation_id: operationId,
+        status: existingOp.status,
+        ...(existingOp.terminalReason ? { terminal_reason: existingOp.terminalReason } : {}),
+        ...(existingOp.jobId ? { job_id: existingOp.jobId } : {}),
+        ...(existingOp.receiptId ? { receipt_id: existingOp.receiptId } : {}),
+        ...(existingOp.resultRef ? { result_ref: existingOp.resultRef } : {}),
+        ...(existingOp.errorCode || existingOp.errorMessage
+          ? { error: { code: existingOp.errorCode, message: existingOp.errorMessage } }
+          : {}),
+        from_persisted_terminal: true,
+      }
+    }
     const taskRef = existingOp?.taskRef || lease.activeTaskRef
     const taskRev = existingOp?.taskRevision ?? lease.activeTaskRevision ?? 1
     if (!taskRef) {
       throw new OpsApiError(404, 'operation_not_found', `本实例未找到操作号 ${operationId} 对应的任务记录`)
     }
-    const client = this.leases.clientForInstance(instanceKey)
-    const res = await client.mcpLookupOperation(
-      lease.woId,
-      lease.runId,
-      { task_ref: taskRef, revision: taskRev, operation_id: operationId },
-      signal,
-    )
-    if (existingOp) {
-      const normalizedStatus = String(res.status ?? existingOp.status).toLowerCase()
-      this.saveOperation(instanceKey, {
-        ...existingOp,
-        status: normalizedStatus === 'succeeded' || normalizedStatus === 'done'
-          ? 'succeeded'
-          : normalizedStatus === 'pending_approval'
-            ? 'pending_approval'
-            : normalizedStatus === 'failed'
-              ? 'failed'
-              : normalizedStatus === 'unavailable'
-                ? 'unavailable'
-                : 'unknown',
-        ...(res.receipt_id ? { receiptId: String(res.receipt_id) } : {}),
-        ...(res.result_ref ? { resultRef: String(res.result_ref) } : {}),
-        updatedAt: new Date().toISOString(),
+
+    const coalesceKey = `${instanceKey}|${operationId}`
+    const inflight = this.inFlightLookups.get(coalesceKey)
+    if (inflight) return inflight
+
+    const runQuery = (async (): Promise<AgentMcpLookupOperationResult> => {
+      const client = this.leases.clientForInstance(instanceKey)
+      const res = await client.mcpLookupOperation(
+        lease.woId,
+        lease.runId,
+        { task_ref: taskRef, revision: taskRev, operation_id: operationId },
+        opts.signal,
+      )
+      const normalized = normalizeOperationStatus(res as Record<string, unknown>, {
+        tool: existingOp?.tool ?? '',
+        source: existingOp?.source ?? 'order',
+        priorJobId: existingOp?.jobId,
       })
+      const nowIso = new Date().toISOString()
+      if (existingOp) {
+        this.saveOperation(instanceKey, {
+          ...existingOp,
+          status: normalized.status,
+          ...(normalized.terminalReason ? { terminalReason: normalized.terminalReason } : {}),
+          ...(normalized.jobId ? { jobId: normalized.jobId } : {}),
+          ...(normalized.receiptId ? { receiptId: normalized.receiptId } : {}),
+          ...(normalized.resultRef ? { resultRef: normalized.resultRef } : {}),
+          ...(normalized.errorCode ? { errorCode: normalized.errorCode } : {}),
+          ...(normalized.errorMessage ? { errorMessage: normalized.errorMessage } : {}),
+          lastQueriedAt: nowIso,
+          updatedAt: nowIso,
+        })
+      }
+      return {
+        ...res,
+        operation_id: operationId,
+        status: normalized.status,
+        ...(normalized.terminalReason ? { terminal_reason: normalized.terminalReason } : {}),
+        ...(normalized.jobId ? { job_id: normalized.jobId } : {}),
+        ...(normalized.receiptId ? { receipt_id: normalized.receiptId } : {}),
+        ...(normalized.resultRef ? { result_ref: normalized.resultRef } : {}),
+      }
+    })()
+
+    this.inFlightLookups.set(coalesceKey, runQuery)
+    try {
+      return await runQuery
+    } finally {
+      if (this.inFlightLookups.get(coalesceKey) === runQuery) {
+        this.inFlightLookups.delete(coalesceKey)
+      }
     }
-    return { ...res, operation_id: operationId }
   }
 
   /**

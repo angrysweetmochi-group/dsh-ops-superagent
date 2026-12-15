@@ -35,7 +35,7 @@ export class Tickets extends EnginePart {
    */
   dispatchDirect(
     trigger: Trigger,
-    options: { title: string; scope: string; worktreeName: string; exactDirectory?: boolean; note?: string },
+    options: { title: string; scope: string; worktreeName: string; exactDirectory?: boolean; note?: string; standby?: boolean },
   ): Ticket {
     if (!this.repo.triggers.get(trigger.id)) {
       this.repo.triggers.save(trigger)
@@ -93,6 +93,7 @@ export class Tickets extends EnginePart {
         ...(options.note ? { note: options.note } : {}),
       },
       at,
+      options.standby === true,
     )
     return this.require(ticketId)
   }
@@ -193,7 +194,7 @@ export class Tickets extends EnginePart {
    * gave the Eval its strength, or the Eval's last Trigger for an Eval recorded before `primary` existed.
    */
   create(id: string, decisionId: string, mandate: Mandate, evaluation: Pick<Evaluation, 'triggerIds' | 'primary'>,
-    outcome: Extract<AssessmentOutcome, { kind: 'accept' }>, at: string): void {
+    outcome: Extract<AssessmentOutcome, { kind: 'accept' }>, at: string, standby = false): void {
     const { triggerIds } = evaluation
     // Fall back to the last trigger for Evals recorded before `primary` existed.
     const primary = this.repo.triggers.get(evaluation.primary ?? triggerIds.at(-1)!)
@@ -205,11 +206,11 @@ export class Tickets extends EnginePart {
       if (channel && !ticket.channels.some(item => sameChannel(item, channel))) ticket.channels.push(channel)
     }
     ticket = this.options.prepareTicket?.(ticket, outcome) ?? ticket
-    const assignment = this.newAssignment(ticket)
+    const assignment = standby ? undefined : this.newAssignment(ticket)
     this.repo.tickets.save(ticket)
     for (const triggerId of triggerIds) for (const ref of this.repo.triggers.get(triggerId)?.threads ?? []) this.subscribe(id, ref)
     if (outcome.acknowledgement && primary) this.replies.acknowledgeAccepted(id, primary, outcome.acknowledgement)
-    this.options.executor.start(this.require(id), assignment)
+    if (assignment) this.options.executor.start(this.require(id), assignment)
     this.emit('ticket.created', { ticketId: id, decisionId, strength: mandate.strength })
   }
   /**

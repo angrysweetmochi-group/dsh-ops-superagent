@@ -36,7 +36,49 @@ export interface PersistedTaskQueueItem {
   state: 'queued' | 'claimed' | 'waiting_approval' | 'done' | 'failed' | 'deferred' | 'expired'
 }
 
-/** Tracks an in-flight or completed side-effecting `operation_id` so unknown results ONLY query `lookup_operation`. */
+/** Shared three-party operation lifecycle state (P0-04). */
+export type OperationStatus =
+  | 'described'
+  | 'in_flight'
+  | 'pending_approval'
+  | 'queued'
+  | 'running'
+  | 'succeeded'
+  | 'failed'
+  | 'unknown'
+  | 'unavailable'
+
+export type OperationTerminalReason = 'failed' | 'cancelled' | 'expired'
+
+/** Structured task event persisted before local Ticket/workspace finishes initializing (order-independent recovery). */
+export interface PersistedEarlyTaskEvent {
+  eventId: string
+  envScope: 'prod' | 'demo'
+  workOrderId: string
+  actorId?: string
+  targetWorkerId?: string
+  instanceId?: string
+  runId?: string
+  bindingRevision?: number
+  runRevision?: number
+  leaseRevision?: number
+  taskRef: string
+  taskRevision: number
+  triggerReason: string
+  parentTaskRef?: string
+  requestId?: string
+  decision?: 'approved' | 'rejected'
+  holdId?: string | null
+  holdRevision?: number
+  decisionNote?: string
+  senderName?: string
+  senderType?: string
+  text?: string
+  seq?: number
+  receivedAt: string
+}
+
+/** Tracks an in-flight, queued, running, unknown, or terminal `operation_id` (P0-04). */
 export interface PersistedOperationRecord {
   operationId: string
   taskRef: string
@@ -46,13 +88,18 @@ export interface PersistedOperationRecord {
   source: 'order' | 'machine' | 'market'
   catalogRevision: string
   argsDigest: string
+  machine?: string
   holdId?: string | null
   holdRevision?: number
-  status: 'described' | 'in_flight' | 'succeeded' | 'pending_approval' | 'failed' | 'unknown' | 'unavailable'
+  jobId?: string
+  status: OperationStatus
+  terminalReason?: OperationTerminalReason
   receiptId?: string
   resultRef?: string
   requestId?: string
   errorCode?: string
+  errorMessage?: string
+  lastQueriedAt?: string
   updatedAt: string
 }
 
@@ -158,6 +205,7 @@ export const KV = {
     holdCheckpointedByInstance: family<string, [instanceKey: string]>('ops-inst-hold-cp:'),
     pendingWorkspaceCleanupByTicket: family<string, [ticketId: string]>('ops-ticket-cleanup:'),
     taskInboxByInstance: family<PersistedTaskQueueItem[], [instanceKey: string]>('ops-inst-tasks:'),
+    earlyTasksByWo: family<PersistedEarlyTaskEvent[], [woKey: string]>('ops-early-tasks:'),
     processedEventsByInstance: family<string[], [instanceKey: string]>('ops-inst-events:'),
     operationsByInstance: family<Record<string, PersistedOperationRecord>, [instanceKey: string]>('ops-inst-ops:'),
     legacyMigrationConflictByWo: family<LegacyMigrationConflict, [woId: string]>('ops-legacy-conflict:'),

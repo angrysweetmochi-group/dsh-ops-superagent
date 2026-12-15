@@ -9,6 +9,7 @@
  * - Enforces mandatory `kb_summary` dual archiving with zero field-machine / market / personal-form tools
  */
 import type { Context } from '@deepseek-ai/cordis'
+import { mkdir } from 'node:fs/promises'
 import { setTimeout as delay } from 'node:timers/promises'
 import { z } from 'zod'
 import {
@@ -24,7 +25,7 @@ import {
 import type { Store } from '../app/store.ts'
 import { workerSessionId } from '../executor/dsh.ts'
 import { resolveWorkOrderFolderName } from '../infra/environment.ts'
-import { KV, type PersistedMachineHold, type PersistedWorkerLease } from '../kv.ts'
+import { KV, type PersistedEarlyTaskEvent, type PersistedMachineHold, type PersistedWorkerLease } from '../kv.ts'
 import {
   OpsApiError,
   type BotWsEvent,
@@ -274,6 +275,149 @@ export class OpsWorkOrderController {
     return this.host.config()?.envScope ?? 'prod'
   }
 
+  private earlyWoKey(envScope: EnvScope, woId: string): string {
+    return `${envScope}|${woId}`
+  }
+
+  /**
+   * Durably buffers a structured Center task event arriving BEFORE local Ticket/workspace creation finishes
+   * so channel cursors can advance safely and BOTH orderings (workspace-first vs SSE-first) recover 100%.
+   */
+  private bufferEarlyTaskEvent(ev: ControlEventEnvelope, envScope: EnvScope, woId: string): void {
+    const taskRef = ev.taskRef || String(ev.data.task_ref ?? '').trim()
+    if (!taskRef) return
+    const taskRev = ev.taskRevision ?? (Number(ev.data.revision ?? ev.data.task_revision ?? 1) || 1)
+    const eventId = ev.eventId || String(ev.data.event_id ?? (ev.seqId > 0 ? `sse:${ev.seqId}` : `early:${taskRef}:${taskRev}`))
+    const k = this.earlyWoKey(envScope, woId)
+    const existing = this.host.store.get(KV.ops.earlyTasksByWo(k)) ?? []
+    const duplicate = existing.some(
+      item => (eventId && item.eventId === eventId)
+        || (item.taskRef === taskRef && item.taskRevision === taskRev && (!ev.instanceId || item.instanceId === ev.instanceId)),
+    )
+    if (duplicate) return
+    const rawDecision = String(ev.machineAuth?.decision ?? '').trim().toLowerCase()
+    const decision = rawDecision === 'approved' || rawDecision === 'rejected' ? rawDecision : undefined
+    const entry: PersistedEarlyTaskEvent = {
+      eventId,
+      envScope,
+      workOrderId: woId,
+      ...(ev.actorId ? { actorId: ev.actorId } : {}),
+      ...(ev.targetWorkerId ? { targetWorkerId: ev.targetWorkerId } : {}),
+      ...(ev.instanceId ? { instanceId: ev.instanceId } : {}),
+      ...(ev.runId ? { runId: ev.runId } : {}),
+      ...(ev.bindingRevision !== undefined ? { bindingRevision: ev.bindingRevision } : {}),
+      ...(ev.runRevision !== undefined ? { runRevision: ev.runRevision } : {}),
+      ...(ev.leaseRevision !== undefined ? { leaseRevision: ev.leaseRevision } : {}),
+      taskRef,
+      taskRevision: taskRev,
+      triggerReason: (ev.triggerReason || String(ev.data.trigger_reason ?? 'worker_dispatch')).trim(),
+      ...(ev.parentTaskRef ? { parentTaskRef: ev.parentTaskRef } : {}),
+      ...(ev.machineAuth?.request_id ? { requestId: ev.machineAuth.request_id } : {}),
+      ...(decision ? { decision } : {}),
+      ...(ev.holdId !== undefined ? { holdId: ev.holdId } : {}),
+      ...(ev.holdRevision !== undefined ? { holdRevision: ev.holdRevision } : {}),
+      ...(ev.machineAuth?.note ? { decisionNote: ev.machineAuth.note } : {}),
+      ...(ev.data.sender_name ? { senderName: String(ev.data.sender_name) } : {}),
+      ...(ev.data.sender_type ? { senderType: String(ev.data.sender_type) } : {}),
+      ...(ev.data.text || ev.data.content ? { text: String(ev.data.text ?? ev.data.content) } : {}),
+      ...(Number.isFinite(Number(ev.data.seq)) && Number(ev.data.seq) > 0 ? { seq: Number(ev.data.seq) } : {}),
+      receivedAt: new Date().toISOString(),
+    }
+    this.host.store.set(KV.ops.earlyTasksByWo(k), [...existing, entry].slice(-50))
+  }
+
+  private earlyMatchesLease(item: PersistedEarlyTaskEvent, lease: PersistedWorkerLease): boolean {
+    if (item.workOrderId !== lease.woId) return false
+    if (lease.envScope && item.envScope !== lease.envScope) return false
+    if (item.instanceId && lease.instanceId && item.instanceId !== lease.instanceId) return false
+    if (item.runId && lease.runId && item.runId !== lease.runId) return false
+    const wantActor = (item.actorId || item.targetWorkerId || '').trim().toLowerCase()
+    if (wantActor && wantActor !== 'bot:resolver') {
+      const canonical = `worker:${lease.woId}:${lease.workerSuffix || 'W1'}`.toLowerCase()
+      const leaseActor = (lease.workerActorId || canonical).toLowerCase()
+      if (wantActor !== leaseActor && wantActor !== canonical && wantActor !== `sim:${canonical}`) return false
+    }
+    return true
+  }
+
+  private purgeEarlyTasksForLease(lease: PersistedWorkerLease): void {
+    const k = this.earlyWoKey(lease.envScope ?? this.envScope(), lease.woId)
+    const existing = this.host.store.get(KV.ops.earlyTasksByWo(k))
+    if (!existing?.length) return
+    const kept = existing.filter(item => !this.earlyMatchesLease(item, lease))
+    if (kept.length === 0) this.host.store.delete(KV.ops.earlyTasksByWo(k))
+    else if (kept.length !== existing.length) this.host.store.set(KV.ops.earlyTasksByWo(k), kept)
+  }
+
+  /** Drains any buffered early Center tasks for `instanceKey` after its lease + Ticket/workspace become ready. */
+  async drainEarlyTasksForInstance(instanceKey: string, signal?: AbortSignal): Promise<number> {
+    const lease = this.host.leases.getByInstanceKey(instanceKey)
+    if (!lease || !lease.ticketId || lease.status !== 'active' || lease.bindingStatus === 'pending_binding') return 0
+    const k = this.earlyWoKey(lease.envScope ?? this.envScope(), lease.woId)
+    const buffered = this.host.store.get(KV.ops.earlyTasksByWo(k))
+    if (!buffered?.length) return 0
+    const matched: PersistedEarlyTaskEvent[] = []
+    const remaining: PersistedEarlyTaskEvent[] = []
+    for (const item of buffered) {
+      if (this.earlyMatchesLease(item, lease)) matched.push(item)
+      else remaining.push(item)
+    }
+    if (!matched.length) return 0
+    if (remaining.length === 0) this.host.store.delete(KV.ops.earlyTasksByWo(k))
+    else this.host.store.set(KV.ops.earlyTasksByWo(k), remaining)
+
+    let count = 0
+    for (const item of matched) {
+      await this.withInstanceLock(instanceKey, async () => {
+        const fresh = this.host.leases.getByInstanceKey(instanceKey)
+        if (!fresh || !fresh.ticketId || fresh.status !== 'active') return
+        await this.handleStructuredTaskEvent(fresh, {
+          seqId: 0,
+          event: 'agent.mentioned',
+          eventId: item.eventId,
+          hubInstanceId: '',
+          envScope: item.envScope,
+          runId: item.runId || fresh.runId,
+          workOrderId: item.workOrderId,
+          commandId: '',
+          action: 'mentioned',
+          actorId: item.actorId || fresh.workerActorId,
+          targetWorkerId: item.targetWorkerId,
+          instanceId: item.instanceId || fresh.instanceId,
+          bindingRevision: item.bindingRevision,
+          runRevision: item.runRevision,
+          leaseRevision: item.leaseRevision,
+          taskRef: item.taskRef,
+          taskRevision: item.taskRevision,
+          triggerReason: item.triggerReason,
+          parentTaskRef: item.parentTaskRef,
+          ...(item.requestId || item.decision
+            ? {
+              machineAuth: {
+                request_id: item.requestId,
+                decision: item.decision,
+                hold_id: item.holdId,
+                hold_revision: item.holdRevision,
+                note: item.decisionNote,
+              },
+            }
+            : {}),
+          holdId: item.holdId,
+          holdRevision: item.holdRevision,
+          data: {
+            work_order_id: item.workOrderId,
+            ...(item.senderName ? { sender_name: item.senderName } : {}),
+            ...(item.senderType ? { sender_type: item.senderType } : {}),
+            ...(item.text ? { text: item.text } : {}),
+            ...(item.seq ? { seq: item.seq } : {}),
+          },
+        }, signal)
+        count++
+      })
+    }
+    return count
+  }
+
   private lastSeqOf(instanceKey: string, woId: string): number {
     const perInst = this.host.store.get(KV.ops.lastSeqByInstance(instanceKey))
     if (perInst !== undefined) return perInst
@@ -457,17 +601,25 @@ export class OpsWorkOrderController {
           },
         )
         const renewedKey = leaseKeyOf(renewed)
-        await this.sendHeartbeatByKey(renewedKey, 'DSH Worker 受邀重新上线', 'DSH-Worker', woId, opts.signal)
-        const wakeTrig = this.buildTrigger(
-          opts.triggerKey || key('ops', 'reinvite', woId, renewed.runId || String(Date.now())),
-          woId,
-          opts.actorId || 'ops-platform',
-          opts.human ?? true,
-          initialText || `工单 ${woId}（${title}）已重新受邀拉起，请调用 ops_get_work_order 查看最新上下文继续处理。`,
-          new Date().toISOString(),
-          { reinvited: true, runId: renewed.runId, instanceKey: renewedKey, instanceId: renewed.instanceId ?? '' },
-        )
-        this.host.engine.wakeForSummary(existingTicketId, wakeTrig, 'engineer_reinvite')
+        if (renewed.protocolMode === 'v1.1') {
+          await this.sendHeartbeatByKey(renewedKey, 'DSH Worker 受邀重新就绪，等待中心任务派发', 'DSH-Worker', woId, opts.signal, {
+            activityState: 'standby',
+            waitingFor: '',
+          })
+          await this.drainEarlyTasksForInstance(renewedKey, opts.signal)
+        } else {
+          await this.sendHeartbeatByKey(renewedKey, 'DSH Worker 受邀重新上线', 'DSH-Worker', woId, opts.signal)
+          const wakeTrig = this.buildTrigger(
+            opts.triggerKey || key('ops', 'reinvite', woId, renewed.runId || String(Date.now())),
+            woId,
+            opts.actorId || 'ops-platform',
+            opts.human ?? true,
+            initialText || `工单 ${woId}（${title}）已重新受邀拉起，请调用 ops_get_work_order 查看最新上下文继续处理。`,
+            new Date().toISOString(),
+            { reinvited: true, runId: renewed.runId, instanceKey: renewedKey, instanceId: renewed.instanceId ?? '' },
+          )
+          this.host.engine.wakeForSummary(existingTicketId, wakeTrig, 'engineer_reinvite')
+        }
         return {
           woId,
           ticketId: existingTicketId,
@@ -613,23 +765,42 @@ export class OpsWorkOrderController {
         }
       }
 
+      // P0-02: For v1.1 instances, create Ticket + workspace directory in `standby` mode WITHOUT starting the model!
+      // The model starts ONLY when a verified Center task (`task_ref` + `revision`) passes `claim_task`.
+      const isV11Standby = lease.protocolMode === 'v1.1'
+      if (isV11Standby) {
+        trigger.meta.standby = true
+      }
       const ticket = this.host.engine.dispatchDirect(trigger, {
         title: (existingCountOnWo > 0 ? `${woId} #${lease.workerSuffix} ${title}` : `${woId} ${title}`).trim().slice(0, 200),
         scope: existingCountOnWo > 0 ? `${woId}:${lease.workerSuffix}` : woId,
         worktreeName: folderName,
         exactDirectory: true,
+        ...(isV11Standby ? { standby: true } : {}),
         ...(opts.note ? { note: opts.note } : {}),
       })
+      if (isV11Standby && ticket.execution?.directory) {
+        await mkdir(ticket.execution.directory, { recursive: true }).catch(() => {})
+      }
       if (ticket.id !== tempTicketId) {
         this.host.leases.save({ ...lease, ticketId: ticket.id, updatedAt: new Date().toISOString() })
       } else {
         this.host.leases.bindTicket(woId, ticket.id, 'work', instKey)
       }
 
-      await this.sendHeartbeatByKey(instKey, 'DSH Worker 已接入工单，正在轻量读取上下文', 'DSH-Worker', woId, opts.signal, {
-        activityState: 'working',
-        waitingFor: '',
-      })
+      if (isV11Standby) {
+        await this.sendHeartbeatByKey(instKey, 'DSH Worker 已派驻就绪，等待中心任务派发', 'DSH-Worker', woId, opts.signal, {
+          activityState: 'standby',
+          waitingFor: '',
+        })
+        // Recover any structured Center task that arrived BEFORE Ticket/workspace creation completed (order-independent!)
+        await this.drainEarlyTasksForInstance(instKey, opts.signal)
+      } else {
+        await this.sendHeartbeatByKey(instKey, 'DSH Worker 已接入工单，正在轻量读取上下文', 'DSH-Worker', woId, opts.signal, {
+          activityState: 'working',
+          waitingFor: '',
+        })
+      }
       return {
         woId,
         ticketId: ticket.id,
@@ -670,6 +841,10 @@ export class OpsWorkOrderController {
       const after = this.host.leases.getByInstanceKey(instKey)
       if (!after || after.status === 'stopped' || after.status === 'revoked' || after.status === 'completed') {
         terminated++
+      } else if (after.protocolMode === 'v1.1' && after.bindingStatus === 'bound') {
+        // P0-04: Pure host-side recovery of queued/running/unknown operations (ZERO model wake!)
+        await this.workerMcp.reconcilePendingOperations(instKey, signal).catch(() => {})
+        await this.drainEarlyTasksForInstance(instKey, signal).catch(() => {})
       }
     }
     return { checked, terminated }
@@ -731,6 +906,9 @@ export class OpsWorkOrderController {
     for (const lease of this.host.leases.listActive(cfg.envScope)) {
       if (lease.workerRole === 'kb_summary') continue
       if (lease.bindingStatus === 'pending_binding') continue
+      if (lease.protocolMode === 'v1.1') {
+        await this.drainEarlyTasksForInstance(leaseKeyOf(lease), signal)
+      }
       messages += await this.syncWorkOrderMessagesAndHold(lease, signal)
     }
 
@@ -1003,30 +1181,32 @@ export class OpsWorkOrderController {
           maxSeq = seq
           continue
         }
-        // In v1.1 mode with a structured task_ref on the message, delegate to structured task flow instead of raw legacy trigger
+        // P0-02: v1.1 instances MUST NEVER start/wake the model from polled chat text lacking a valid Center task_ref!
         const msgTaskRef = String(msg.task_ref ?? '').trim()
-        if (freshLease?.protocolMode === 'v1.1' && msgTaskRef) {
-          const msgTaskRev = Number(msg.task_revision ?? msg.revision ?? 1) || 1
-          await this.handleStructuredTaskEvent(freshLease, {
-            seqId: 0,
-            event: 'agent.mentioned',
-            eventId: String(msg.event_id ?? `poll:${woId}:${seq}`),
-            hubInstanceId: '',
-            envScope: this.envScope(),
-            runId: freshLease.runId,
-            workOrderId: woId,
-            commandId: '',
-            action: 'mentioned',
-            actorId: freshLease.workerActorId,
-            instanceId: freshLease.instanceId,
-            taskRef: msgTaskRef,
-            taskRevision: msgTaskRev,
-            triggerReason: String(msg.trigger_reason ?? 'direct_mention'),
-            data: msg,
-          }, signal)
-          this.deliveredMentionKeys.add(dedupKey)
+        if (freshLease?.protocolMode === 'v1.1') {
+          if (msgTaskRef) {
+            const msgTaskRev = Number(msg.task_revision ?? msg.revision ?? 1) || 1
+            await this.handleStructuredTaskEvent(freshLease, {
+              seqId: 0,
+              event: 'agent.mentioned',
+              eventId: String(msg.event_id ?? `poll:${woId}:${seq}`),
+              hubInstanceId: '',
+              envScope: this.envScope(),
+              runId: freshLease.runId,
+              workOrderId: woId,
+              commandId: '',
+              action: 'mentioned',
+              actorId: freshLease.workerActorId,
+              instanceId: freshLease.instanceId,
+              taskRef: msgTaskRef,
+              taskRevision: msgTaskRev,
+              triggerReason: String(msg.trigger_reason ?? 'direct_mention'),
+              data: msg,
+            }, signal)
+            this.deliveredMentionKeys.add(dedupKey)
+            deliveredCount++
+          }
           maxSeq = seq
-          deliveredCount++
           continue
         }
 
@@ -1508,11 +1688,22 @@ export class OpsWorkOrderController {
 
     if (ev.event === 'agent.mentioned') {
       const targetLease = this.resolveTargetLease(ev)
-      if (!targetLease || !targetLease.ticketId) return
+      if (!targetLease || !targetLease.ticketId) {
+        // P0-02: If a structured Center task arrives BEFORE workspace/Ticket creation finishes, buffer it durably
+        // BEFORE advancing the SSE cursor so both orderings (workspace-first vs SSE-first) recover cleanly!
+        if (ev.taskRef) {
+          const evEnv: EnvScope = ev.envScope === 'demo' ? 'demo' : this.envScope()
+          this.bufferEarlyTaskEvent(ev, evEnv, woId)
+        }
+        return
+      }
       const instKey = leaseKeyOf(targetLease)
       await this.withInstanceLock(instKey, async () => {
         const lease = this.host.leases.getByInstanceKey(instKey)
-        if (!lease || !lease.ticketId) return
+        if (!lease || !lease.ticketId) {
+          if (ev.taskRef) this.bufferEarlyTaskEvent(ev, this.envScope(), woId)
+          return
+        }
         if (lease.status !== 'active' || lease.workerRole !== 'worker' || lease.adminOverrideStopped || lease.removedFromOrder) return
 
         // v1.1 structured task delivery (`task_ref` present)
@@ -1521,11 +1712,19 @@ export class OpsWorkOrderController {
           return
         }
 
+        // P0-02: v1.1 instances MUST NEVER start/wake the model from SSE text events lacking a valid Center task_ref!
+        if (lease.protocolMode === 'v1.1') {
+          const seq = Number(ev.data.seq ?? 0)
+          if (Number.isFinite(seq) && seq > this.lastSeqOf(instKey, woId)) {
+            this.setLastSeq(instKey, woId, seq)
+          }
+          return
+        }
+
         // Legacy text-based mention path — NEVER execute approval card text or duplicate v1.1 approval decisions!
         if (isApprovalCardMessage(ev.data)) return
         const reqId = ev.machineAuth?.request_id || String(ev.data.request_id ?? '').trim()
         if (reqId && this.workerMcp.hasProcessedApproval(instKey, reqId)) return
-        if (lease.protocolMode === 'v1.1' && lease.activeTaskState === 'waiting_approval' && !String(ev.data.text ?? '').trim()) return
 
         const senderId = String(ev.data.sender_id ?? ev.data.sender_actor_id ?? '').trim()
         const senderType = String(ev.data.sender_type ?? '').trim().toLowerCase()
@@ -1626,9 +1825,11 @@ export class OpsWorkOrderController {
           else this.workerMcp.invalidateInstance(instKey)
 
           if (isStop && offlineConverged) {
+            this.purgeEarlyTasksForLease(lease)
             this.host.leases.updateControlStateByKey(instKey, {
               status: removedFromOrder ? 'revoked' : 'stopped',
               workerToken: '',
+              ...(ev.bindingRevision !== undefined ? { bindingRevision: ev.bindingRevision } : {}),
               ...(ev.runRevision !== undefined ? { runRevision: ev.runRevision } : {}),
               ...(isAdminOverride ? { adminOverrideStopped: true } : {}),
               ...(removedFromOrder ? { removedFromOrder: true } : {}),
@@ -1644,6 +1845,7 @@ export class OpsWorkOrderController {
           let finalStatus: 'paused' | 'stopped' = isStop ? 'stopped' : 'paused'
           this.host.leases.updateControlStateByKey(instKey, {
             status: finalStatus,
+            ...(ev.bindingRevision !== undefined ? { bindingRevision: ev.bindingRevision } : {}),
             ...(ev.runRevision !== undefined ? { runRevision: ev.runRevision } : {}),
             ...(isAdminOverride ? { adminOverrideStopped: true } : {}),
             ...(removedFromOrder ? { removedFromOrder: true } : {}),
@@ -1698,10 +1900,13 @@ export class OpsWorkOrderController {
           if (ev.commandId) this.ackedCommands.add(ev.commandId)
 
           if (finalStatus === 'stopped') {
+            this.purgeEarlyTasksForLease(lease)
             this.workerMcp.terminateInstance(instKey)
             this.host.leases.updateControlStateByKey(instKey, {
               status: removedFromOrder ? 'revoked' : 'stopped',
               workerToken: '',
+              ...(ev.bindingRevision !== undefined ? { bindingRevision: ev.bindingRevision } : {}),
+              ...(ev.runRevision !== undefined ? { runRevision: ev.runRevision } : {}),
               ...(isAdminOverride ? { adminOverrideStopped: true } : {}),
               ...(removedFromOrder ? { removedFromOrder: true } : {}),
             })
@@ -1751,6 +1956,7 @@ export class OpsWorkOrderController {
         this.workerMcp.invalidateInstance(instKey)
         const removed = ev.data.removed === true || ev.data.enabled === false || ev.data.revoked === true
         if (removed) {
+          this.purgeEarlyTasksForLease(lease)
           if (lease.ticketId) await this.host.haltWorkerTurn(lease.ticketId, 'binding_changed_revoked').catch(() => {})
           this.workerMcp.terminateInstance(instKey)
           this.host.leases.updateControlStateByKey(instKey, {
@@ -1774,24 +1980,51 @@ export class OpsWorkOrderController {
     }
 
     if (ev.event === 'machine.hold_changed') {
-      // Immediately invalidates cached catalog/tool mappings and updates hold snapshot without waking the model
+      // P0-03: Check hold_revision monotonicity BEFORE clearing catalog or hold so a stale release NEVER wipes a newer hold!
       const targetLease = this.resolveTargetLease(ev)
       if (!targetLease) return
       const instKey = leaseKeyOf(targetLease)
       await this.withInstanceLock(instKey, async () => {
-        this.workerMcp.invalidateInstance(instKey)
+        const current = this.host.leases.getByInstanceKey(instKey)
+        if (!current) return
+        const incomingHoldRev = ev.holdRevision
+        if (
+          incomingHoldRev !== undefined
+          && current.holdRevision !== undefined
+          && incomingHoldRev < current.holdRevision
+        ) {
+          return
+        }
         const holdObj = ev.data.hold && typeof ev.data.hold === 'object' ? (ev.data.hold as Record<string, unknown>) : null
         const parsedHold: PersistedMachineHold | null = holdObj && String(holdObj.hold_id ?? '').trim()
           ? {
             holdId: String(holdObj.hold_id).trim(),
-            holdRevision: ev.holdRevision ?? (Number(holdObj.hold_revision ?? 0) || 0),
+            holdRevision: incomingHoldRev ?? (Number(holdObj.hold_revision ?? 0) || 0),
             machine: String(holdObj.machine ?? holdObj.machine_key ?? holdObj.machine_label ?? '').trim(),
             ...(holdObj.machine_label ? { machineLabel: String(holdObj.machine_label).trim() } : {}),
             ...(holdObj.app_id ? { appId: String(holdObj.app_id).trim() } : {}),
             permissions: Array.isArray(holdObj.permissions) ? holdObj.permissions.map(p => String(p).toUpperCase()) : [],
           }
           : null
-        this.host.leases.updateMachineHoldByKey(instKey, parsedHold, ev.holdRevision)
+        const releasedHoldId = String(ev.data.released_hold_id ?? '').trim()
+        if (
+          parsedHold === null
+          && releasedHoldId
+          && current.activeHold?.holdId
+          && current.activeHold.holdId !== releasedHoldId
+          && (incomingHoldRev === undefined || current.holdRevision === undefined || incomingHoldRev <= current.holdRevision)
+        ) {
+          return
+        }
+        // Safe monotonic transition: drop stale machine tools & catalog cache, keep active work-order collaboration intact!
+        this.workerMcp.invalidateInstance(instKey)
+        this.host.leases.updateMachineHoldByKey(instKey, parsedHold, incomingHoldRev)
+        if (ev.bindingRevision !== undefined || ev.runRevision !== undefined) {
+          this.host.leases.updateControlStateByKey(instKey, {
+            ...(ev.bindingRevision !== undefined ? { bindingRevision: ev.bindingRevision } : {}),
+            ...(ev.runRevision !== undefined ? { runRevision: ev.runRevision } : {}),
+          })
+        }
       })
       return
     }
@@ -1891,6 +2124,47 @@ export class OpsWorkOrderController {
           const renewedKey = leaseKeyOf(renewed)
           if (ev.divisionVersion && ev.divisionVersion > renewed.divisionVersion) {
             this.host.leases.updateControlStateByKey(renewedKey, { divisionVersion: ev.divisionVersion })
+          }
+          // P0-02: For v1.1 restarted instances, do NOT start/wake the model without a valid Center task_ref!
+          if (renewed.protocolMode === 'v1.1') {
+            let effectiveTicketId = ticketId
+            const existingTicket = this.host.store.tickets.get(ticketId)
+            // Keep stopped old instance's Ticket immutable for read-only trace and create a fresh standby Ticket for new instance!
+            if (existingTicket && !liveTicket(existingTicket) && renewed.instanceId && renewed.instanceId !== currentLease?.instanceId) {
+              const standbyTrig = this.buildTrigger(
+                key('ops', 'restart', renewedKey, renewed.runId || String(Date.now())),
+                woId,
+                restartedBy,
+                true,
+                `工程师 ${restartedByName} 已重新拉起本工单新实例（#${renewed.workerSuffix}，instance_id=${renewed.instanceId}，run_id=${renewed.runId}，不继承旧凭据、操作号或机台授权）。`,
+                new Date().toISOString(),
+                { restarted: true, standby: true, runId: renewed.runId, instanceKey: renewedKey, instanceId: renewed.instanceId },
+              )
+              const freshTicket = this.host.engine.dispatchDirect(standbyTrig, {
+                title: `${woId} #${renewed.workerSuffix} ${String(ev.data.issue_title ?? woId)}`.trim().slice(0, 200),
+                scope: `${woId}:${renewed.workerSuffix}`,
+                worktreeName: existingTicket.execution?.name || resolveWorkOrderFolderName(String(ev.data.folder_key ?? '').trim(), woId),
+                exactDirectory: true,
+                standby: true,
+              })
+              effectiveTicketId = freshTicket.id
+              this.host.leases.save({ ...renewed, ticketId: effectiveTicketId, updatedAt: new Date().toISOString() })
+            }
+            await this.sendHeartbeatByKey(
+              renewedKey,
+              '新一轮 Worker 实例已就绪，等待中心任务派发',
+              'DSH-Worker',
+              woId,
+              signal,
+              { activityState: 'standby', waitingFor: '' },
+            )
+            if (ev.taskRef) {
+              const refreshed = this.host.leases.getByInstanceKey(renewedKey)
+              if (refreshed) await this.handleStructuredTaskEvent(refreshed, ev, signal)
+            } else {
+              await this.drainEarlyTasksForInstance(renewedKey, signal)
+            }
+            return
           }
           await this.sendHeartbeatByKey(
             renewedKey,

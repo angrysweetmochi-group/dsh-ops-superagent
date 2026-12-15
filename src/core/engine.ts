@@ -63,8 +63,8 @@ export class Engine {
     // Normalize source timestamps (such as GitHub whole seconds) to canonical ISO form.
     this.repo.atomic(() => { this.tickets.threadClosed(thread, outcome, isoTime(at)) })
   }
-  /** Deterministically create a Ticket from an authorized work-order Source trigger (bypassing Policy.gate). */
-  dispatchDirect(trigger: Trigger, options: { title: string; scope: string; worktreeName: string; exactDirectory?: boolean; note?: string }): Ticket {
+  /** Deterministically create a Ticket from an authorized work-order Source trigger (bypassing Policy.gate). When `standby: true`, creates Ticket + workspace without starting the model until a Center task arrives. */
+  dispatchDirect(trigger: Trigger, options: { title: string; scope: string; worktreeName: string; exactDirectory?: boolean; note?: string; standby?: boolean }): Ticket {
     return this.repo.atomic(() => this.tickets.dispatchDirect(trigger, options))
   }
   /** Deliver a follow-up work-order Trigger (human or machine) directly to an existing Ticket. */

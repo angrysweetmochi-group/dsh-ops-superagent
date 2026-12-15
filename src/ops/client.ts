@@ -249,7 +249,9 @@ export interface AgentMcpExecuteResult {
   status: string
   result?: unknown
   operation_id?: string
+  job_id?: string
   receipt_id?: string
+  result_ref?: string
   request_id?: string
   request_revision?: number
   hold_id?: string | null
@@ -257,15 +259,23 @@ export interface AgentMcpExecuteResult {
   action_kind?: string
   message_id?: string
   previous_hold_id?: string | null
+  terminal_reason?: string
+  reason?: string
+  error?: unknown
+  message?: string
   [key: string]: unknown
 }
 
 export interface AgentMcpLookupOperationResult {
   operation_id?: string
   status: string
+  job_id?: string
   receipt_id?: string
   result_ref?: string
+  terminal_reason?: string
+  reason?: string
   error?: unknown
+  message?: string
   [key: string]: unknown
 }
 
@@ -433,7 +443,9 @@ export function extractControlEvent(frame: ParsedSseFrame): ControlEventEnvelope
       note: typeof rawMachineAuth.note === 'string' ? rawMachineAuth.note : undefined,
     }
     : undefined
-  const rawHoldId = inner.hold_id ?? payload.hold_id ?? rawMachineAuth?.hold_id
+  const rawHoldId = inner.hold_id !== undefined ? inner.hold_id
+    : payload.hold_id !== undefined ? payload.hold_id
+      : rawMachineAuth?.hold_id
   const holdId = rawHoldId === null ? null : (String(rawHoldId ?? '').trim() || undefined)
   const holdRevision = optionalInt(inner.hold_revision ?? payload.hold_revision ?? rawMachineAuth?.hold_revision)
 

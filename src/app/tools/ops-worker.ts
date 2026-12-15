@@ -1224,7 +1224,7 @@ export function opsWorkerTools(host: OpsWorkerToolsHost, ticket: Ticket): Tool[]
 
     tool({
       name: 'ops_lookup_operation',
-      description: '按原 operation_id 只读查询已提交但结果未知的操作回执状态（绝不触发重做或二次写入）。',
+      description: '按原 operation_id 只读查询已排队（queued）、运行中（running）或结果未知（unknown）操作的真实状态与回执（切机、断线或重启后仍可查原作业，终态自动收敛且绝不触发重做、换机重做或二次写入）。',
       schema: z.object({
         operation_id: z.string().trim().min(1).max(160).describe('原提交时记录的 operation_id'),
       }).strict(),

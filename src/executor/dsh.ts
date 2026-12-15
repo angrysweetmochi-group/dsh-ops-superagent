@@ -481,7 +481,15 @@ export class DshExecutor implements Executor {
     const retried = ticket.assignments.at(-2)?.endedReason === 'retried' ? { note: RETRIED } : {}
     const assignmentText = ticket.execution?.assignment ?? ''
     const { text: brief, chars, read } = capped(assignmentText, ASSIGNMENT_CHARS, `ticket/${ticket.id}/assignment`)
-    const card = told || !source ? undefined : await this.triggerCard(ticket, source.id)
+    // For a v1.1 standby ticket waking on its first verified Center task, deliver the claimed task trigger directly
+    // as the single launch prompt so the model starts strictly once (never a separate placeholder turn).
+    const storedBeforeLaunch = this.host.store.tickets.get(ticket.id)
+    const firstUndeliveredId = !later && source?.meta?.standby === true ? storedBeforeLaunch?.undelivered[0] : undefined
+    const firstUndeliveredInput = firstUndeliveredId
+      ? storedBeforeLaunch?.inputs.find(i => i.id === firstUndeliveredId && i.kind === 'trigger')
+      : undefined
+    const effectiveTriggerId = firstUndeliveredInput?.kind === 'trigger' ? firstUndeliveredInput.triggerId : source?.id
+    const card = told || !effectiveTriggerId ? undefined : await this.triggerCard(ticket, effectiveTriggerId)
     if (!current()) return
     const batch = told ? [] : batchOf(this.host, ticket).map(batchLine)
     const text = told ? JSON.stringify({ ticket_id: ticket.id, assignment: ticket.assignments.length, ...retried })
@@ -491,8 +499,12 @@ export class DshExecutor implements Executor {
     const requestId = later ? `assignment:${ticket.id}:${assignment.id}` : first
     await this.host.sessions.prompt(sessionId, requestId, text, 'queue',
       () => { if (!current()) throw new Error('Launch authorization changed before worker delivery') },
-      () => { this.host.engine.assignmentStarted(ticket.id, assignment.id) })
+      () => {
+        this.host.engine.assignmentStarted(ticket.id, assignment.id)
+        if (firstUndeliveredInput) this.host.engine.inputsDelivered(ticket.id, assignment.id, [firstUndeliveredInput.id])
+      })
     this.host.engine.assignmentStarted(ticket.id, assignment.id)
+    if (firstUndeliveredInput) this.host.engine.inputsDelivered(ticket.id, assignment.id, [firstUndeliveredInput.id])
   }
   /** Returns the stored ticket for `agent` when it is a worker session, or undefined otherwise. */
   private ticketOf(agent: Agent): Ticket | undefined {
