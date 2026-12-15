@@ -47,7 +47,143 @@ const RESERVED_EXACT_NAMES = new Set([
 
 const UPLOAD_CAPABILITY_PATTERN = /(?:^|[._-])(upload|capture|commit_f2_asset)(?:$|[._-])/i
 const HALTED_STATUSES = new Set(['paused', 'stopped', 'revoked', 'completed'])
-const MAX_PROCESSED_EVENT_HISTORY = 500
+const MAX_PROCESSED_EVENT_HISTORY = 5000
+const MAX_CONTEXT_PAGES = 20
+
+const POST_SEND_AMBIGUOUS_PATTERN = /non_json|read.?timeout|timed.?out|remote.?protocol|stream|truncated|premature|closed|broken pipe|reset|socket|terminated|unexpected end|json|abort|timeout|network|und_err|502|503|504/i
+
+/** Normalizes pagination cursors across integer (`20`) and string (`"20"` / `"cur_20"`) formats (R2-13). */
+export function normalizeContextCursor(raw: unknown): string | undefined {
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    const n = Math.trunc(raw)
+    return n > 0 ? String(n) : undefined
+  }
+  if (typeof raw === 'string') {
+    const clean = raw.trim()
+    if (!clean || clean === '0') return undefined
+    return clean
+  }
+  return undefined
+}
+
+function optionalPositiveInt(raw: unknown): number | undefined {
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) return Math.trunc(raw)
+  if (typeof raw === 'string' && /^\d+$/.test(raw.trim())) {
+    const n = Number.parseInt(raw.trim(), 10)
+    return n > 0 ? n : undefined
+  }
+  return undefined
+}
+
+function buildSanitizedRequestSummary(tool: string, args: Record<string, unknown>): string {
+  const parts: string[] = []
+  for (const k of Object.keys(args).sort().slice(0, 8)) {
+    if (/token|secret|password|auth|key|cookie|credential/i.test(k)) {
+      parts.push(`${k}=[redacted]`)
+      continue
+    }
+    const v = args[k]
+    if (typeof v === 'string') parts.push(`${k}=${v.slice(0, 32)}`)
+    else if (typeof v === 'number' || typeof v === 'boolean') parts.push(`${k}=${String(v)}`)
+    else if (v === null) parts.push(`${k}=null`)
+    else if (Array.isArray(v)) parts.push(`${k}=[len:${v.length}]`)
+    else if (v && typeof v === 'object') parts.push(`${k}={...}`)
+  }
+  return `${tool}(${parts.join(', ')})`.slice(0, 200)
+}
+
+function isProvablePreSendConnectionRefused(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false
+  const e = error as { code?: unknown; cause?: { code?: unknown } }
+  const code = String(e.code ?? e.cause?.code ?? '').trim().toUpperCase()
+  return code === 'ECONNREFUSED' || code === 'ENOTFOUND' || code === 'EAI_AGAIN'
+}
+
+export interface ClassifiedSideEffectError {
+  status: OperationStatus
+  terminalReason?: OperationTerminalReason
+  code: string
+  message: string
+  isUnknownAmbiguous: boolean
+}
+
+/**
+ * Classifies errors raised during side-effecting `hub_execute` calls (R2-07):
+ * - Provable pre-acceptance rejections (4xx business errors except 408, or explicit provable `unavailable`)
+ *   map to `failed` / `unavailable`.
+ * - Any post-send or unprovable failure (5xx, 408, proxy drop, truncated/non-JSON body, stream reset, timeout)
+ *   MUST map to `unknown` so the operation enters the read-only `lookup_operation` reconciliation queue
+ *   instead of terminating prematurely or re-executing!
+ */
+export function classifySideEffectError(error: unknown): ClassifiedSideEffectError {
+  if (error instanceof OpsApiError) {
+    const code = error.code.toLowerCase()
+    const detailObj = error.detail && typeof error.detail === 'object' ? (error.detail as Record<string, unknown>) : undefined
+    if (code === 'unknown' || code === 'invalid_json_response' || code === 'mcp_protocol_error') {
+      return {
+        status: 'unknown',
+        code: error.code || 'unknown',
+        message: error.rawMessage,
+        isUnknownAmbiguous: true,
+      }
+    }
+    if (code === 'unavailable') {
+      const maybePostSend = detailObj?.accepted_unknown === true
+        || detailObj?.post_send === true
+        || POST_SEND_AMBIGUOUS_PATTERN.test(error.rawMessage)
+      if (maybePostSend) {
+        return {
+          status: 'unknown',
+          code: 'proxy_response_ambiguous_unknown',
+          message: error.rawMessage,
+          isUnknownAmbiguous: true,
+        }
+      }
+      return {
+        status: 'unavailable',
+        code: 'unavailable',
+        message: error.rawMessage,
+        isUnknownAmbiguous: false,
+      }
+    }
+    if (error.status === 408 || error.status >= 500) {
+      return {
+        status: 'unknown',
+        code: error.code || `http_${error.status}_unknown`,
+        message: error.rawMessage,
+        isUnknownAmbiguous: true,
+      }
+    }
+    const terminalReason: OperationTerminalReason = code === 'cancelled' || code === 'canceled'
+      ? 'cancelled'
+      : code === 'expired'
+        ? 'expired'
+        : 'failed'
+    return {
+      status: 'failed',
+      terminalReason,
+      code: error.code || 'failed',
+      message: error.rawMessage,
+      isUnknownAmbiguous: false,
+    }
+  }
+
+  const msg = error instanceof Error ? `${error.name}: ${error.message}` : String(error)
+  if (isProvablePreSendConnectionRefused(error)) {
+    return {
+      status: 'unavailable',
+      code: 'connection_refused_unavailable',
+      message: msg,
+      isUnknownAmbiguous: false,
+    }
+  }
+  return {
+    status: 'unknown',
+    code: 'transport_or_parse_unknown',
+    message: msg,
+    isUnknownAmbiguous: true,
+  }
+}
 
 export function isReservedToolName(toolName: string): boolean {
   const clean = toolName.trim()
@@ -73,10 +209,10 @@ function stableArgsDigest(args: Record<string, unknown>): string {
 
 function isTransportOrTimeoutError(error: unknown): boolean {
   if (error instanceof OpsApiError) {
-    return error.code === 'unknown' || error.status === 504 || error.status === 408
+    return error.code === 'unknown' || error.code === 'invalid_json_response' || error.status === 504 || error.status === 502 || error.status === 408
   }
   const msg = error instanceof Error ? `${error.name} ${error.message}` : String(error)
-  return /TimeoutError|AbortError|fetch failed|ECONNRESET|ETIMEDOUT|UND_ERR|socket hang up|network/i.test(msg)
+  return /TimeoutError|AbortError|fetch failed|ECONNRESET|ETIMEDOUT|EPIPE|ECONNABORTED|UND_ERR|socket hang up|premature|terminated|other side closed|unexpected end|network/i.test(msg)
 }
 
 function parseHoldObject(raw: unknown): PersistedMachineHold | null {
@@ -231,6 +367,8 @@ export interface CachedInstanceCatalog {
 export interface EnqueueTaskResult {
   enqueued: boolean
   duplicate: boolean
+  /** Present when an existing inbox item is still in a recoverable pre-dispatched state (`inbox`/`queued`/`claimed`). */
+  recoverablePending?: PersistedTaskQueueItem
   item: PersistedTaskQueueItem
   needsSealOldTask?: {
     taskRef: string
@@ -244,6 +382,14 @@ export interface BeginTaskResult {
   taskRef: string
   taskRevision: number
   context: Record<string, unknown>
+  /** Exact triggering message matched by `trigger_message_id` / `trigger_seq` across paginated context pages (R2-13). */
+  triggerMessage?: Record<string, unknown>
+  /** Incremental messages fetched during this turn's paginated `get_context` call(s). */
+  deltaMessages: Array<Record<string, unknown>>
+  /** Number of `get_context` pages loaded on this turn. */
+  pagesLoaded: number
+  /** Normalized cursor persisted after this turn (`"20"`, `"25"`, etc.). */
+  nextCursor?: string
   catalog: CachedInstanceCatalog
   currentHold: PersistedMachineHold | null
 }
@@ -300,12 +446,30 @@ export class WorkerMcpSessionManager {
   invalidateInstance(instanceKey: string, opts: { clearCursor?: boolean; clearOperations?: boolean } = {}): void {
     this.catalogByInstance.delete(instanceKey)
     this.describedByInstance.delete(instanceKey)
-    if (opts.clearCursor) this.cursorByInstance.delete(instanceKey)
+    if (opts.clearCursor) {
+      this.cursorByInstance.delete(instanceKey)
+      this.store.delete(KV.ops.contextCursorByInstance(instanceKey))
+    }
     if (opts.clearOperations) this.store.delete(KV.ops.operationsByInstance(instanceKey))
     const current = this.leases.getByInstanceKey(instanceKey)
     if (current && current.catalogRevision !== undefined) {
       this.leases.updateControlStateByKey(instanceKey, { catalogRevision: undefined })
     }
+  }
+
+  getContextCursor(instanceKey: string): string | undefined {
+    const cached = this.cursorByInstance.get(instanceKey)
+    if (cached) return cached
+    const persisted = normalizeContextCursor(this.store.get(KV.ops.contextCursorByInstance(instanceKey)))
+    if (persisted) this.cursorByInstance.set(instanceKey, persisted)
+    return persisted
+  }
+
+  setContextCursor(instanceKey: string, cursor: string | number | undefined): void {
+    const norm = normalizeContextCursor(cursor)
+    if (!norm) return
+    this.cursorByInstance.set(instanceKey, norm)
+    this.store.set(KV.ops.contextCursorByInstance(instanceKey), norm)
   }
 
   /** Freezes & wipes executable catalog and pending queue when an instance terminates or is disabled. */
@@ -321,6 +485,36 @@ export class WorkerMcpSessionManager {
 
   getTaskInbox(instanceKey: string): PersistedTaskQueueItem[] {
     return this.store.get(KV.ops.taskInboxByInstance(instanceKey)) ?? []
+  }
+
+  /** Lists inbox tasks still awaiting claim or executor delivery (`inbox`, `queued`, `claimed`). */
+  listPendingInboxTasks(instanceKey: string): PersistedTaskQueueItem[] {
+    return this.getTaskInbox(instanceKey).filter(
+      item => item.state === 'inbox' || item.state === 'queued' || item.state === 'claimed',
+    )
+  }
+
+  getInboxTask(instanceKey: string, taskRef: string, taskRevision: number): PersistedTaskQueueItem | undefined {
+    return this.getTaskInbox(instanceKey).find(item => item.taskRef === taskRef && item.taskRevision === taskRevision)
+  }
+
+  /** Updates an inbox task's lifecycle state and metadata (3-stage accounting: inbox -> claimed -> dispatched). */
+  updateInboxTask(
+    instanceKey: string,
+    taskRef: string,
+    taskRevision: number,
+    patch: Partial<Pick<PersistedTaskQueueItem, 'state' | 'claimedAt' | 'dispatchedAt' | 'executorTriggerId' | 'lastAttemptAt' | 'lastError'>>,
+  ): void {
+    const inbox = this.getTaskInbox(instanceKey)
+    let changed = false
+    const next = inbox.map(item => {
+      if (item.taskRef === taskRef && item.taskRevision === taskRevision) {
+        changed = true
+        return { ...item, ...patch }
+      }
+      return item
+    })
+    if (changed) this.store.set(KV.ops.taskInboxByInstance(instanceKey), next)
   }
 
   getOperations(instanceKey: string): Record<string, PersistedOperationRecord> {
@@ -464,6 +658,17 @@ export class WorkerMcpSessionManager {
       decision?: 'approved' | 'rejected'
       holdId?: string | null
       holdRevision?: number
+      decisionNote?: string
+      senderId?: string
+      senderName?: string
+      senderType?: string
+      text?: string
+      seq?: number
+      triggerMessageId?: string
+      createdAt?: string
+      bindingRevision?: number
+      runRevision?: number
+      leaseRevision?: number
     },
   ): EnqueueTaskResult {
     const lease = this.leases.getByInstanceKey(instanceKey)
@@ -476,14 +681,15 @@ export class WorkerMcpSessionManager {
       ? `approval:${input.requestId}:${input.decision ?? input.triggerReason}`
       : ''
 
+    const existingInboxItem = inbox.find(item => item.taskRef === input.taskRef && item.taskRevision === input.taskRevision)
     const duplicate = Boolean(
-      (eventDedupKey && processed.has(eventDedupKey))
+      existingInboxItem
+      || (eventDedupKey && processed.has(eventDedupKey))
       || processed.has(taskDedupKey)
-      || (approvalDedupKey && processed.has(approvalDedupKey))
-      || inbox.some(item => item.taskRef === input.taskRef && item.taskRevision === input.taskRevision),
+      || (approvalDedupKey && processed.has(approvalDedupKey)),
     )
 
-    const item: PersistedTaskQueueItem = {
+    const item: PersistedTaskQueueItem = existingInboxItem ?? {
       eventId: input.eventId,
       taskRef: input.taskRef,
       taskRevision: input.taskRevision,
@@ -497,12 +703,29 @@ export class WorkerMcpSessionManager {
       ...(input.decision ? { decision: input.decision } : {}),
       ...(input.holdId !== undefined ? { holdId: input.holdId } : {}),
       ...(input.holdRevision !== undefined ? { holdRevision: input.holdRevision } : {}),
+      ...(input.decisionNote ? { decisionNote: input.decisionNote } : {}),
+      ...(input.senderId ? { senderId: input.senderId } : {}),
+      ...(input.senderName ? { senderName: input.senderName } : {}),
+      ...(input.senderType ? { senderType: input.senderType } : {}),
+      ...(input.text ? { text: input.text } : {}),
+      ...(input.seq ? { seq: input.seq } : {}),
+      ...(input.triggerMessageId ? { triggerMessageId: input.triggerMessageId } : {}),
+      ...(input.createdAt ? { createdAt: input.createdAt } : {}),
+      ...(input.bindingRevision !== undefined ? { bindingRevision: input.bindingRevision } : {}),
+      ...(input.runRevision !== undefined ? { runRevision: input.runRevision } : {}),
+      ...(input.leaseRevision !== undefined ? { leaseRevision: input.leaseRevision } : {}),
       enqueuedAt: new Date().toISOString(),
-      state: 'queued',
+      state: 'inbox',
     }
 
     if (duplicate) {
-      return { enqueued: false, duplicate: true, item }
+      const isPending = existingInboxItem && (existingInboxItem.state === 'inbox' || existingInboxItem.state === 'queued' || existingInboxItem.state === 'claimed')
+      return {
+        enqueued: false,
+        duplicate: true,
+        ...(isPending ? { recoverablePending: existingInboxItem } : {}),
+        item,
+      }
     }
 
     // Check if an approval decision arrived BEFORE `finish_task` sealed the parent task
@@ -550,22 +773,36 @@ export class WorkerMcpSessionManager {
   }
 
   /**
-   * Executes Step 1 of the v1.1 task protocol: `get_task -> claim_task -> get_context`.
-   * Guarantees the same `(taskRef, taskRevision)` only starts the model ONCE.
-   * Reuses cached catalog when `unchanged=true` for the same target; fetches full catalog if uncached.
+   * Executes Step 1 of the v1.1 task protocol: `get_task -> claim_task -> get_context` (with R2-13 pagination).
+   * Guarantees:
+   * - Separates `inbox` -> `claimed` -> `dispatched` accounting so crash/workspace-delay after `claim_task`
+   *   recovers cleanly without double-claiming or double-starting the model.
+   * - Normalizes integer & string cursors durably and pages `get_context` on demand to locate `triggerMessageId` / `triggerSeq`.
+   * - Reuses cached catalog when `unchanged=true` for the same target; fetches full catalog if uncached.
    */
   async beginTask(
     instanceKey: string,
-    opts: { taskRef: string; taskRevision: number; triggerReason?: string; forceRefreshCatalog?: boolean; signal?: AbortSignal },
+    opts: {
+      taskRef: string
+      taskRevision: number
+      triggerReason?: string
+      triggerMessageId?: string
+      triggerSeq?: number
+      forceRefreshCatalog?: boolean
+      signal?: AbortSignal
+    },
   ): Promise<BeginTaskResult> {
     const lease = this.assertBoundActiveV11Lease(instanceKey, '认领执行任务')
     const taskSig = `${opts.taskRef}:${opts.taskRevision}`
+    const inboxItem = this.getInboxTask(instanceKey, opts.taskRef, opts.taskRevision)
+    const alreadyDispatched = inboxItem?.state === 'dispatched' || inboxItem?.state === 'done' || inboxItem?.state === 'waiting_approval'
+
     let startedSet = this.startedTasksByInstance.get(instanceKey)
     if (!startedSet) {
       startedSet = new Set()
       this.startedTasksByInstance.set(instanceKey, startedSet)
     }
-    if (startedSet.has(taskSig) && lease.activeTaskRef === opts.taskRef && lease.activeTaskRevision === opts.taskRevision) {
+    if (alreadyDispatched || (startedSet.has(taskSig) && inboxItem?.state !== 'claimed' && lease.activeTaskRef === opts.taskRef && lease.activeTaskRevision === opts.taskRevision)) {
       const cached = this.catalogByInstance.get(instanceKey) ?? {
         revision: lease.catalogRevision ?? '',
         items: [],
@@ -578,13 +815,16 @@ export class WorkerMcpSessionManager {
         taskRef: opts.taskRef,
         taskRevision: opts.taskRevision,
         context: {},
+        deltaMessages: [],
+        pagesLoaded: 0,
+        nextCursor: this.getContextCursor(instanceKey),
         catalog: cached,
         currentHold: lease.activeHold ?? null,
       }
     }
 
     const client = this.leases.clientForInstance(instanceKey)
-    // 1. get_task (read-only verification before claim)
+    // 1. get_task (read-only verification before claim — also recovers already-claimed state after restart!)
     const taskInfo = await client.mcpGetTask(
       lease.woId,
       lease.runId,
@@ -592,45 +832,118 @@ export class WorkerMcpSessionManager {
       opts.signal,
     )
     const taskState = String(taskInfo.state ?? '').trim().toLowerCase()
-    if (taskState === 'cancelled' || taskState === 'expired' || taskState === 'done') {
-      this.markInboxTaskState(instanceKey, opts.taskRef, opts.taskRevision, taskState === 'done' ? 'done' : 'expired')
+    if (taskState === 'cancelled' || taskState === 'canceled' || taskState === 'expired' || taskState === 'done' || taskState === 'failed') {
+      this.markInboxTaskState(instanceKey, opts.taskRef, opts.taskRevision, taskState === 'done' ? 'done' : taskState === 'failed' ? 'failed' : 'expired')
       throw new OpsApiError(410, 'task_expired', `任务 ${opts.taskRef} 已处于终止态 (${taskState})`)
     }
 
-    // 2. claim_task (atomic bind to this instance)
-    await client.mcpClaimTask(
-      lease.woId,
-      lease.runId,
-      { task_ref: opts.taskRef, revision: opts.taskRevision },
-      opts.signal,
-    )
+    // 2. claim_task (atomic bind to this instance — skip duplicate claim if already claimed on Center by this instance!)
+    const alreadyClaimedOnCenter = taskState === 'claimed'
+    if (!alreadyClaimedOnCenter) {
+      await client.mcpClaimTask(
+        lease.woId,
+        lease.runId,
+        { task_ref: opts.taskRef, revision: opts.taskRevision },
+        opts.signal,
+      )
+    }
 
     startedSet.add(taskSig)
-    this.markInboxTaskState(instanceKey, opts.taskRef, opts.taskRevision, 'claimed')
+    this.updateInboxTask(instanceKey, opts.taskRef, opts.taskRevision, {
+      state: 'claimed',
+      claimedAt: inboxItem?.claimedAt ?? new Date().toISOString(),
+      lastAttemptAt: new Date().toISOString(),
+      lastError: undefined,
+    })
 
     // Clear stale approval cache on approval continuation so we strictly read newly granted catalog
     if (opts.forceRefreshCatalog || opts.triggerReason === 'machine_auth_approved') {
       this.invalidateInstance(instanceKey)
     }
 
-    // 3. get_context (pass known_cursor & known_catalog only when local cache exists)
-    const cachedCatalog = this.catalogByInstance.get(instanceKey)
-    const knownCursor = this.cursorByInstance.get(instanceKey)
-    const context = await client.mcpGetContext(
-      lease.woId,
-      lease.runId,
-      {
-        task_ref: opts.taskRef,
-        revision: opts.taskRevision,
-        ...(knownCursor ? { known_cursor: knownCursor } : {}),
-        ...(cachedCatalog?.revision ? { known_catalog: cachedCatalog.revision } : {}),
-      },
-      opts.signal,
-    )
+    // Resolve target trigger message identity from event or Center task metadata (R2-13)
+    const taskSourceEvent = taskInfo.source_event && typeof taskInfo.source_event === 'object'
+      ? (taskInfo.source_event as Record<string, unknown>)
+      : undefined
+    const triggerMessageId = String(
+      opts.triggerMessageId
+      ?? taskInfo.trigger_message_id
+      ?? taskInfo.message_id
+      ?? taskSourceEvent?.message_id
+      ?? taskSourceEvent?.msg_id
+      ?? '',
+    ).trim() || undefined
+    const triggerSeq = opts.triggerSeq
+      ?? optionalPositiveInt(taskInfo.trigger_seq ?? taskInfo.seq ?? taskSourceEvent?.seq)
 
-    if (typeof context.next_cursor === 'string' && context.next_cursor.trim()) {
-      this.cursorByInstance.set(instanceKey, context.next_cursor.trim())
+    // 3. get_context with unified cursor normalization & on-demand pagination (R2-13)
+    const cachedCatalog = this.catalogByInstance.get(instanceKey)
+    let cursor = this.getContextCursor(instanceKey)
+    let context: Record<string, unknown> = {}
+    const deltaMessages: Array<Record<string, unknown>> = []
+    const seenMsgKeys = new Set<string>()
+    let triggerMessage: Record<string, unknown> | undefined
+    let pagesLoaded = 0
+
+    const matchTriggerMessage = (msg: Record<string, unknown>): boolean => {
+      const mid = String(msg.msg_id ?? msg.message_id ?? msg.id ?? '').trim()
+      const mseq = optionalPositiveInt(msg.seq)
+      if (triggerMessageId && mid && mid === triggerMessageId) return true
+      if (triggerSeq !== undefined && mseq !== undefined && mseq === triggerSeq) return true
+      return false
     }
+
+    while (pagesLoaded < MAX_CONTEXT_PAGES) {
+      const prevCursor = cursor
+      const page = await client.mcpGetContext(
+        lease.woId,
+        lease.runId,
+        {
+          task_ref: opts.taskRef,
+          revision: opts.taskRevision,
+          ...(cursor ? { known_cursor: cursor } : {}),
+          ...(pagesLoaded === 0 && cachedCatalog?.revision ? { known_catalog: cachedCatalog.revision } : {}),
+        },
+        opts.signal,
+      )
+      pagesLoaded++
+      context = pagesLoaded === 1 ? { ...page } : { ...context, ...page }
+
+      const pageMsgs = Array.isArray(page.messages) ? (page.messages as Array<Record<string, unknown>>) : []
+      let maxPageSeq = 0
+      for (const m of pageMsgs) {
+        if (!m || typeof m !== 'object') continue
+        const mid = String(m.msg_id ?? m.message_id ?? m.id ?? '').trim()
+        const mseq = optionalPositiveInt(m.seq)
+        if (mseq && mseq > maxPageSeq) maxPageSeq = mseq
+        const dedup = mid ? `id:${mid}` : (mseq ? `seq:${mseq}` : `idx:${deltaMessages.length}`)
+        if (!seenMsgKeys.has(dedup)) {
+          seenMsgKeys.add(dedup)
+          deltaMessages.push(m)
+        }
+        if (!triggerMessage && matchTriggerMessage(m)) {
+          triggerMessage = m
+        }
+      }
+
+      const rawNextCursor = normalizeContextCursor(page.next_cursor)
+        ?? (maxPageSeq > 0 ? String(maxPageSeq) : undefined)
+      if (rawNextCursor) {
+        cursor = rawNextCursor
+        this.setContextCursor(instanceKey, rawNextCursor)
+      }
+
+      const hasMore = page.has_more === true
+      const cursorAdvanced = Boolean(rawNextCursor && rawNextCursor !== prevCursor)
+      if (!hasMore || !cursorAdvanced) break
+      // When targeting a specific trigger message and it has already been located, stop fetching later pages
+      if ((triggerMessageId || triggerSeq !== undefined) && triggerMessage) break
+      // Without a specific trigger target, cap unsolicited pagination to 5 pages
+      if (!triggerMessageId && triggerSeq === undefined && pagesLoaded >= 5) break
+    }
+
+    context.messages = deltaMessages
+    if (cursor) context.next_cursor = cursor
 
     // Sync authoritative current_hold & pending_request into lease
     const currentHold = parseHoldObject(context.current_hold)
@@ -692,6 +1005,10 @@ export class WorkerMcpSessionManager {
       taskRef: opts.taskRef,
       taskRevision: opts.taskRevision,
       context,
+      ...(triggerMessage ? { triggerMessage } : {}),
+      deltaMessages,
+      pagesLoaded,
+      ...(cursor ? { nextCursor: cursor } : {}),
       catalog: finalCatalog,
       currentHold,
     }
@@ -888,6 +1205,7 @@ export class WorkerMcpSessionManager {
     const catalogRev = description.catalog_revision || this.catalogByInstance.get(instanceKey)?.revision || lease.catalogRevision || ''
     const opId = description.operation_id
     const argsDigest = stableArgsDigest(cleanArgs)
+    const requestSummary = buildSanitizedRequestSummary(opts.toolName, cleanArgs)
     const isSideEffect = Boolean(opId || description.effect === 'write' || description.effect === 'job')
 
     if (opId) {
@@ -909,6 +1227,7 @@ export class WorkerMcpSessionManager {
         source: release.source === 'machine' ? 'machine' : release.source === 'market' ? 'market' : 'order',
         catalogRevision: catalogRev,
         argsDigest,
+        requestSummary,
         ...(lease.activeHold?.machine ? { machine: lease.activeHold.machine } : {}),
         holdId: lease.activeHold?.holdId ?? null,
         holdRevision: lease.holdRevision,
@@ -935,7 +1254,11 @@ export class WorkerMcpSessionManager {
         opts.signal,
       )
 
-      const resOpId = res.operation_id || opId
+      // R2-07: Preserve original business `operation_id` (NEVER substitute proxy-generated `op_rpc_*`!).
+      const returnedOpId = typeof res.operation_id === 'string' && !res.operation_id.startsWith('op_rpc_')
+        ? res.operation_id.trim()
+        : undefined
+      const resOpId = opId || returnedOpId
       const normalized = normalizeOperationStatus(res as Record<string, unknown>, {
         tool: opts.toolName,
         source: opSource,
@@ -951,6 +1274,7 @@ export class WorkerMcpSessionManager {
           source: opSource,
           catalogRevision: catalogRev,
           argsDigest,
+          requestSummary,
           ...(lease.activeHold?.machine ? { machine: lease.activeHold.machine } : {}),
           holdId: lease.activeHold?.holdId ?? null,
           holdRevision: lease.holdRevision,
@@ -1031,11 +1355,8 @@ export class WorkerMcpSessionManager {
         } else if (code === 'denied' && release.source === 'market') {
           this.invalidateInstance(instanceKey)
         }
+        const classified = classifySideEffectError(error)
         if (opId) {
-          const opStatus: OperationStatus = code === 'unknown' ? 'unknown' : code === 'unavailable' ? 'unavailable' : 'failed'
-          const terminalReason: OperationTerminalReason | undefined = opStatus === 'failed'
-            ? (code === 'cancelled' || code === 'canceled' ? 'cancelled' : code === 'expired' ? 'expired' : 'failed')
-            : undefined
           this.saveOperation(instanceKey, {
             operationId: opId,
             taskRef,
@@ -1045,28 +1366,30 @@ export class WorkerMcpSessionManager {
             source: opSource,
             catalogRevision: catalogRev,
             argsDigest,
+            requestSummary,
             ...(lease.activeHold?.machine ? { machine: lease.activeHold.machine } : {}),
             holdId: lease.activeHold?.holdId ?? null,
             holdRevision: lease.holdRevision,
-            status: opStatus,
-            ...(terminalReason ? { terminalReason } : {}),
-            errorCode: error.code,
-            errorMessage: error.rawMessage,
+            status: classified.status,
+            ...(classified.terminalReason ? { terminalReason: classified.terminalReason } : {}),
+            errorCode: classified.code,
+            errorMessage: classified.message,
             updatedAt: new Date().toISOString(),
           })
         }
-        if (code === 'unknown' && opId) {
+        if (classified.isUnknownAmbiguous && opId) {
           throw new OpsApiError(
             503,
             'unknown',
-            `操作 ${opId} 执行结果未知（严禁自动重发写入）。请调用 ops_lookup_operation(operation_id="${opId}") 查询实际回执状态。`,
-            { operation_id: opId, original: error.detail },
+            `操作 ${opId} 提交后回包异常或结果不明（严禁自动重发写入）。已登记待核队列，请等待后台对账或调用 ops_lookup_operation(operation_id="${opId}") 查询实际回执。`,
+            { operation_id: opId, original_code: error.code, original_status: error.status },
           )
         }
         throw error
       }
-      // Network drop / timeout after submitting a side-effecting call: mark `unknown` & forbid auto-retry!
-      if (isSideEffect && opId && isTransportOrTimeoutError(error)) {
+      // Post-send network drop / stream reset / truncated JSON / timeout: classify via R2-07 & forbid auto-retry!
+      if (isSideEffect && opId) {
+        const classified = classifySideEffectError(error)
         this.saveOperation(instanceKey, {
           operationId: opId,
           taskRef,
@@ -1076,20 +1399,24 @@ export class WorkerMcpSessionManager {
           source: opSource,
           catalogRevision: catalogRev,
           argsDigest,
+          requestSummary,
           ...(lease.activeHold?.machine ? { machine: lease.activeHold.machine } : {}),
           holdId: lease.activeHold?.holdId ?? null,
           holdRevision: lease.holdRevision,
-          status: 'unknown',
-          errorCode: 'transport_timeout_unknown',
-          errorMessage: error instanceof Error ? error.message : String(error),
+          status: classified.status,
+          ...(classified.terminalReason ? { terminalReason: classified.terminalReason } : {}),
+          errorCode: classified.code,
+          errorMessage: classified.message,
           updatedAt: new Date().toISOString(),
         })
-        throw new OpsApiError(
-          503,
-          'unknown',
-          `工具 ${opts.toolName} 网络超时或连接中断，操作 ${opId} 结果未知（严禁自动切回旧接口或重复写入）。请调用 ops_lookup_operation(operation_id="${opId}") 核对实际回执。`,
-          { operation_id: opId },
-        )
+        if (classified.isUnknownAmbiguous || isTransportOrTimeoutError(error)) {
+          throw new OpsApiError(
+            503,
+            'unknown',
+            `工具 ${opts.toolName} 网络超时或回包中断，操作 ${opId} 结果未知（严禁自动切回旧接口或重复写入）。已登记待核队列，请通过 ops_lookup_operation(operation_id="${opId}") 核对实际回执。`,
+            { operation_id: opId },
+          )
+        }
       }
       throw error
     }
@@ -1176,12 +1503,26 @@ export class WorkerMcpSessionManager {
 
     const runQuery = (async (): Promise<AgentMcpLookupOperationResult> => {
       const client = this.leases.clientForInstance(instanceKey)
-      const res = await client.mcpLookupOperation(
-        lease.woId,
-        lease.runId,
-        { task_ref: taskRef, revision: taskRev, operation_id: operationId },
-        opts.signal,
-      )
+      let res: AgentMcpLookupOperationResult
+      try {
+        res = await client.mcpLookupOperation(
+          lease.woId,
+          lease.runId,
+          { task_ref: taskRef, revision: taskRev, operation_id: operationId },
+          opts.signal,
+        )
+      } catch (error) {
+        // R2-07: On transient/transport/5xx lookup failure, keep persisted `unknown`/`queued`/`running` intact!
+        if (existingOp && !isTerminalOperationStatus(existingOp.status)) {
+          const nowIso = new Date().toISOString()
+          this.saveOperation(instanceKey, {
+            ...existingOp,
+            lastQueriedAt: nowIso,
+            updatedAt: nowIso,
+          })
+        }
+        throw error
+      }
       const normalized = normalizeOperationStatus(res as Record<string, unknown>, {
         tool: existingOp?.tool ?? '',
         source: existingOp?.source ?? 'order',

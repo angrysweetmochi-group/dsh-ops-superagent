@@ -30,7 +30,7 @@ export interface MainToolsHost {
   readonly resources: ResourceHost
   readonly skillsDir?: string
   readonly opsClient?: () => OpsApiClient | undefined
-  readonly dispatchWorkOrder?: (woId: string, note?: string) => Promise<Record<string, unknown>>
+  readonly dispatchWorkOrder?: (woId: string, note?: string, initialTask?: boolean) => Promise<Record<string, unknown>>
   /** Schedules a pass to carry out work queued by an Engine command (such as an Eval or ticket resume). */
   requestPass(): void
   sendReplies(): Promise<void>
@@ -320,11 +320,12 @@ export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
       description: '由主控手动为指定工单号（WO-...）派驻或唤醒专属 Worker 会话并签发单工单 opsworker 租约。',
       schema: z.object({
         work_order_id: z.string().min(1).describe('工单号，如 WO-20261214-001'),
-        note: z.string().max(500).optional().describe('可选派单补充说明'),
+        note: z.string().max(500).optional().describe('可选派单补充说明（明确附带初始任务时填写）'),
+        initial_task: z.boolean().optional().describe('是否显式附带初始任务（false=仅派驻待命不启动模型；true=派驻并下发唯一初始任务；留空按 note 是否非空判定）'),
       }).strict(),
       execute: async args => {
         if (!host.dispatchWorkOrder) throw new Error('工单派驻入口尚未就绪')
-        return host.dispatchWorkOrder(args.work_order_id.trim(), args.note)
+        return host.dispatchWorkOrder(args.work_order_id.trim(), args.note, args.initial_task)
       },
     }),
     tool({

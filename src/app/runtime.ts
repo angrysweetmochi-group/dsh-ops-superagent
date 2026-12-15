@@ -276,12 +276,17 @@ export class Runtime extends Service implements SourceHost {
         resources,
         skillsDir: machine.skillsDir,
         opsClient: () => this.opsClient(),
-        dispatchWorkOrder: async (woId, note) => {
+        dispatchWorkOrder: async (woId, note, initialTask) => {
+          const cleanNote = (note ?? '').trim()
           const res = await this.opsController.ensureDispatchedWorkOrder(
             woId,
             woId,
-            `主控手动派单 ${woId}${note ? `：${note}` : ''}。请调用 ops_get_work_order 拉取完整信息并开始排查。`,
-            { note },
+            `主控手动派单 ${woId}${cleanNote ? `：${cleanNote}` : ''}。请调用 ops_get_work_order 拉取完整信息并开始排查。`,
+            {
+              note: cleanNote || undefined,
+              taskScope: cleanNote,
+              initialTask: initialTask ?? cleanNote.length > 0,
+            },
           )
           passes.request()
           return res

@@ -17,7 +17,7 @@ export interface PersistedMachineHold {
   machineCatalogRevision?: string
 }
 
-/** Durable local task queue item written BEFORE advancing SSE/WS cursors. */
+/** Durable local task queue item written BEFORE advancing SSE/WS cursors (3-stage accounting: inbox -> claimed -> dispatched). */
 export interface PersistedTaskQueueItem {
   eventId: string
   taskRef: string
@@ -32,8 +32,31 @@ export interface PersistedTaskQueueItem {
   decision?: 'approved' | 'rejected'
   holdId?: string | null
   holdRevision?: number
+  decisionNote?: string
+  senderId?: string
+  senderName?: string
+  senderType?: string
+  text?: string
+  seq?: number
+  triggerMessageId?: string
+  createdAt?: string
+  bindingRevision?: number
+  runRevision?: number
+  leaseRevision?: number
   enqueuedAt: string
-  state: 'queued' | 'claimed' | 'waiting_approval' | 'done' | 'failed' | 'deferred' | 'expired'
+  /**
+   * 3-stage durable task accounting (R2-05 / R2-10):
+   * - `inbox` (legacy alias `queued`): durably persisted before channel cursor advance; NOT yet claimed on Center
+   * - `claimed`: claimed on Center (`claim_task` succeeded); NOT yet handed to executor (recoverable across restart/workspace delay)
+   * - `dispatched`: handed to executor (`deliverDirect` called & linked via `executorTriggerId`)
+   * - `waiting_approval` / `done` / `failed` / `deferred` / `expired`: sealed / terminal states
+   */
+  state: 'queued' | 'inbox' | 'claimed' | 'dispatched' | 'waiting_approval' | 'done' | 'failed' | 'deferred' | 'expired'
+  claimedAt?: string
+  dispatchedAt?: string
+  executorTriggerId?: string
+  lastAttemptAt?: string
+  lastError?: string
 }
 
 /** Shared three-party operation lifecycle state (P0-04). */
@@ -71,14 +94,17 @@ export interface PersistedEarlyTaskEvent {
   holdId?: string | null
   holdRevision?: number
   decisionNote?: string
+  senderId?: string
   senderName?: string
   senderType?: string
   text?: string
   seq?: number
+  triggerMessageId?: string
+  createdAt?: string
   receivedAt: string
 }
 
-/** Tracks an in-flight, queued, running, unknown, or terminal `operation_id` (P0-04). */
+/** Tracks an in-flight, queued, running, unknown, or terminal `operation_id` (P0-04 / R2-07). */
 export interface PersistedOperationRecord {
   operationId: string
   taskRef: string
@@ -88,6 +114,7 @@ export interface PersistedOperationRecord {
   source: 'order' | 'machine' | 'market'
   catalogRevision: string
   argsDigest: string
+  requestSummary?: string
   machine?: string
   holdId?: string | null
   holdRevision?: number
@@ -208,7 +235,9 @@ export const KV = {
     earlyTasksByWo: family<PersistedEarlyTaskEvent[], [woKey: string]>('ops-early-tasks:'),
     processedEventsByInstance: family<string[], [instanceKey: string]>('ops-inst-events:'),
     operationsByInstance: family<Record<string, PersistedOperationRecord>, [instanceKey: string]>('ops-inst-ops:'),
+    contextCursorByInstance: family<string, [instanceKey: string]>('ops-inst-ctx-cursor:'),
     legacyMigrationConflictByWo: family<LegacyMigrationConflict, [woId: string]>('ops-legacy-conflict:'),
+    lastHubInstanceId: record<string>('ops-sse-hub-instance-id'),
     /** Legacy single-per-work-order keys (retained for safe migration & read-only trace). */
     ticketByWo: family<string, [woId: string]>('ops-wo-ticket:'),
     woByTicket: family<string, [ticketId: string]>('ops-ticket-wo:'),

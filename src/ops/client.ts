@@ -576,7 +576,7 @@ export class OpsApiClient {
         const json = JSON.parse(raw)
         parsed = json && typeof json === 'object' ? (json as Record<string, unknown>) : { value: json }
       } catch {
-        parsed = { raw }
+        parsed = { raw, _non_json: true }
       }
     }
     if (!resp.ok) {
@@ -643,7 +643,18 @@ export class OpsApiClient {
     }>('GET', '/actors', { signal })
   }
 
-  async getControlState(signal?: AbortSignal) {
+  async getControlState(
+    signalOrOpts?: AbortSignal | {
+      signal?: AbortSignal
+      tasksCursor?: string | number
+      tasksAfterDeliveryId?: string
+      tasksLimit?: number
+      tasksOffset?: number
+    },
+  ) {
+    const opts = signalOrOpts && typeof signalOrOpts === 'object' && !('aborted' in signalOrOpts)
+      ? signalOrOpts
+      : { signal: signalOrOpts as AbortSignal | undefined }
     const res = await this.request<{
       ok?: boolean
       env_scope?: string
@@ -651,8 +662,33 @@ export class OpsApiClient {
       agent_actor_id?: string
       runs?: Array<Record<string, unknown>>
       pending_commands?: Array<Record<string, unknown>>
-    }>('GET', '/v3/agent/control-state', { query: { env_scope: this.envScope }, signal })
+      pending_worker_tasks?: Array<Record<string, unknown>>
+      pending_worker_tasks_next_cursor?: string | number | null
+      pending_worker_tasks_has_more?: boolean
+      next_tasks_cursor?: string | number | null
+      has_more_tasks?: boolean
+    }>('GET', '/v3/agent/control-state', {
+      query: {
+        env_scope: this.envScope,
+        ...(opts.tasksCursor !== undefined && opts.tasksCursor !== '' ? { tasks_cursor: opts.tasksCursor } : {}),
+        ...(opts.tasksAfterDeliveryId ? { after_delivery_id: opts.tasksAfterDeliveryId } : {}),
+        ...(opts.tasksLimit !== undefined ? { tasks_limit: opts.tasksLimit } : {}),
+        ...(opts.tasksOffset !== undefined ? { tasks_offset: opts.tasksOffset } : {}),
+      },
+      signal: opts.signal,
+    })
     return this.assertEnvScope(res) as typeof res
+  }
+
+  async getMachineAuthStatus(woId: string, sinceRevision?: number, signal?: AbortSignal) {
+    return this.request<Record<string, unknown>>(
+      'GET',
+      `/v3/work-orders/${encodeURIComponent(woId)}/machine-auth/status`,
+      {
+        query: sinceRevision !== undefined ? { since_revision: sinceRevision } : undefined,
+        signal,
+      },
+    )
   }
 
   async getRunState(runId: string, signal?: AbortSignal) {
@@ -1136,6 +1172,7 @@ export class OpsApiClient {
       targetRunId?: string
       templateId?: string
       templateRevision?: number
+      initialTask?: boolean
     } = {},
     signal?: AbortSignal,
   ) {
@@ -1151,6 +1188,7 @@ export class OpsApiClient {
         ...(opts.targetRunId ? { target_run_id: opts.targetRunId } : {}),
         ...(opts.templateId ? { template_id: opts.templateId } : {}),
         ...(opts.templateRevision !== undefined ? { template_revision: opts.templateRevision } : {}),
+        ...(opts.initialTask !== undefined ? { initial_task: opts.initialTask } : {}),
       },
       signal,
     })
@@ -1294,6 +1332,14 @@ export class OpsApiClient {
       },
       signal,
     )
+    if ((rpcResp as Record<string, unknown>)._non_json === true || (rpcResp.result === undefined && rpcResp.error === undefined)) {
+      throw new OpsApiError(
+        502,
+        'invalid_json_response',
+        `MCP tool ${toolName} returned truncated or non-JSON proxy response`,
+        rpcResp,
+      )
+    }
     if (rpcResp.error) {
       throw new OpsApiError(
         502,
@@ -1312,7 +1358,12 @@ export class OpsApiClient {
         const parsed = JSON.parse(firstText)
         payload = parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : { value: parsed }
       } catch {
-        payload = { raw: firstText }
+        throw new OpsApiError(
+          502,
+          'invalid_json_response',
+          `MCP tool ${toolName} returned malformed JSON text content`,
+          { raw: firstText.slice(0, 240) },
+        )
       }
     } else if (result && typeof result === 'object') {
       payload = result as Record<string, unknown>
@@ -1346,7 +1397,7 @@ export class OpsApiClient {
   mcpGetContext(
     woId: string,
     runId: string,
-    args: { task_ref: string; revision: number; known_cursor?: string; known_catalog?: string },
+    args: { task_ref: string; revision: number; known_cursor?: string | number; known_catalog?: string; limit?: number },
     signal?: AbortSignal,
   ) {
     return this.callAgentMcpTool<Record<string, unknown>>(woId, runId, 'get_context', args, signal)

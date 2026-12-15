@@ -37,6 +37,7 @@ const NON_FALLBACK_RENEW_CODES = new Set([
   'control_halted',
   'run_stopped_use_restart',
   'template_required',
+  'stale_binding',
 ])
 
 function positiveIntOrUndefined(raw: unknown): number | undefined {
@@ -115,7 +116,8 @@ export function parseDispatchLease(
   resp: Record<string, unknown>,
   opts: { fallbackRoundNo?: number; envScope?: EnvScope; allowMissingToken?: boolean } = {},
 ): PersistedWorkerLease {
-  const lease = (resp.lease && typeof resp.lease === 'object' ? resp.lease : resp) as Record<string, unknown>
+  const worker = (resp.worker && typeof resp.worker === 'object' ? resp.worker : null) as Record<string, unknown> | null
+  const lease = (resp.lease && typeof resp.lease === 'object' ? resp.lease : worker ?? resp) as Record<string, unknown>
   const run = (resp.run && typeof resp.run === 'object' ? resp.run : {}) as Record<string, unknown>
   const binding = (resp.binding && typeof resp.binding === 'object' ? resp.binding : {}) as Record<string, unknown>
   const workerToken = String(resp.worker_token_once ?? resp.worker_token ?? lease.worker_token_once ?? lease.worker_token ?? '').trim()
@@ -145,8 +147,8 @@ export function parseDispatchLease(
   const policyRevision = positiveIntOrUndefined(resp.policy_revision ?? lease.policy_revision ?? binding.policy_revision)
   const runRevision = positiveIntOrUndefined(run.run_revision ?? resp.run_revision ?? lease.run_revision)
   const leaseRevision = positiveIntOrUndefined(lease.lease_revision ?? resp.lease_revision)
-  const rawBindingStatus = String(resp.binding_status ?? lease.binding_status ?? binding.status ?? '').trim().toLowerCase()
-  const explicitPending = rawBindingStatus === 'pending_binding' || rawBindingStatus === 'waiting_binding' || resp.binding_pending === true || lease.binding_pending === true
+  const rawBindingStatus = String(resp.binding_status ?? resp.center_bind_status ?? lease.binding_status ?? lease.center_bind_status ?? binding.status ?? '').trim().toLowerCase()
+  const explicitPending = rawBindingStatus === 'pending_binding' || rawBindingStatus === 'pending_bind' || rawBindingStatus === 'waiting_binding' || resp.binding_pending === true || lease.binding_pending === true
 
   const hasV11Metadata = Boolean(
     instanceId
@@ -671,6 +673,7 @@ export class WorkerLeaseManager {
       reuseExisting?: boolean
       allowMultipleInstances?: boolean
       roundNo?: number
+      initialTask?: boolean
     } = {},
     signal?: AbortSignal,
   ): Promise<PersistedWorkerLease> {
@@ -706,18 +709,10 @@ export class WorkerLeaseManager {
     // Renew expiring active lease in-place without minting a duplicate suffix or swapping template
     if (existing && existing.workerRole === 'worker' && existing.status === 'active' && existing.leaseId && !opts.targetRunId) {
       try {
-        const extended = await this.masterClient().renewWorker(woId, existing.leaseId, opts.ttlMinutes ?? 180, signal)
-        const leaseObj = (extended.lease && typeof extended.lease === 'object' ? extended.lease : extended) as Record<string, unknown>
-        const nextExpires = String(leaseObj.expires_at ?? extended.expires_at ?? existing.expiresAt).trim()
-        const nextLeaseRev = positiveIntOrUndefined(leaseObj.lease_revision ?? extended.lease_revision)
-        const nextInstId = String(leaseObj.instance_id ?? extended.instance_id ?? existing.instanceId ?? '').trim()
-        return this.save({
-          ...existing,
+        return await this.renewLeaseInPlace(leaseKeyOf(existing), {
           ticketId,
-          ...(nextLeaseRev !== undefined ? { leaseRevision: nextLeaseRev } : {}),
-          ...(nextInstId ? { instanceId: nextInstId, bindingStatus: 'bound' as const } : {}),
-          expiresAt: nextExpires,
-          updatedAt: new Date().toISOString(),
+          ttlMinutes: opts.ttlMinutes ?? 180,
+          signal,
         })
       } catch (error) {
         if (error instanceof OpsApiError && NON_FALLBACK_RENEW_CODES.has(error.code)) {
@@ -731,9 +726,10 @@ export class WorkerLeaseManager {
         {
           workerRole: 'worker',
           workerSuffix: existing.workerSuffix || opts.workerSuffix || 'W1',
-          taskScope: opts.taskScope ?? `Renewed DSH Worker #${existing.workerSuffix || 'W1'} for ${woId}`,
+          taskScope: opts.taskScope ?? '',
           ttlMinutes: opts.ttlMinutes ?? 180,
           reuseExisting: true,
+          initialTask: false,
           ...(existing.runId ? { targetRunId: existing.runId } : {}),
           ...(existing.templateId ? { templateId: existing.templateId } : {}),
           ...(existing.templateRevision !== undefined ? { templateRevision: existing.templateRevision } : {}),
@@ -748,9 +744,10 @@ export class WorkerLeaseManager {
       {
         workerRole: 'worker',
         workerSuffix: opts.workerSuffix ?? '',
-        taskScope: opts.taskScope ?? `DSH Worker for ${woId}`,
+        taskScope: opts.taskScope ?? '',
         ttlMinutes: opts.ttlMinutes ?? 180,
         reuseExisting: opts.reuseExisting ?? Boolean(!opts.allowMultipleInstances && (opts.workerSuffix || opts.targetRunId)),
+        ...(opts.initialTask !== undefined ? { initialTask: opts.initialTask } : {}),
         ...(opts.targetRunId ? { targetRunId: opts.targetRunId } : {}),
         ...(opts.templateId ? { templateId: opts.templateId } : {}),
         ...(opts.templateRevision !== undefined ? { templateRevision: opts.templateRevision } : {}),
@@ -758,6 +755,100 @@ export class WorkerLeaseManager {
       signal,
     )
     return this.save(parseDispatchLease(woId, ticketId, 'worker', resp, { fallbackRoundNo: opts.roundNo, envScope }))
+  }
+
+  /**
+   * Renews an active lease in-place via `POST /v3/work-orders/{wo_id}/workers/{lease_id}/renew` (R2-02).
+   * Reads M's current `worker` object while remaining compatible with `lease` and flat payload formats,
+   * persists actual `expires_at` and monotonic revisions, and REFUSES in-place carryover if `run_id`
+   * or `instance_id` changed (new run/instance MUST create a fresh binding without inheriting old holds).
+   */
+  async renewLeaseInPlace(
+    instanceKey: string,
+    opts: { ticketId?: string; ttlMinutes?: number; signal?: AbortSignal } = {},
+  ): Promise<PersistedWorkerLease> {
+    const existing = this.getByInstanceKey(instanceKey)
+    if (!existing || !existing.leaseId) {
+      throw new OpsApiError(404, 'worker_lease_not_found', `未找到实例 ${instanceKey} 的有效租约`)
+    }
+    const extended = await this.masterClient().renewWorker(
+      existing.woId,
+      existing.leaseId,
+      opts.ttlMinutes ?? 180,
+      opts.signal,
+    )
+    const workerObj = (extended.worker && typeof extended.worker === 'object' ? extended.worker : null) as Record<string, unknown> | null
+    const leaseNested = (extended.lease && typeof extended.lease === 'object' ? extended.lease : null) as Record<string, unknown> | null
+    const bindingNested = (extended.binding && typeof extended.binding === 'object' ? extended.binding : null) as Record<string, unknown> | null
+    const runNested = (extended.run && typeof extended.run === 'object' ? extended.run : null) as Record<string, unknown> | null
+    const leaseObj: Record<string, unknown> = workerObj ?? leaseNested ?? extended
+
+    const nextRunId = String(leaseObj.run_id ?? runNested?.run_id ?? extended.run_id ?? '').trim()
+    const nextInstId = String(leaseObj.instance_id ?? bindingNested?.instance_id ?? extended.instance_id ?? '').trim()
+    const nextLeaseId = String(leaseObj.lease_id ?? extended.lease_id ?? '').trim()
+
+    // Strict same-binding guard (R2-02): changed run_id or changed instance_id MUST NOT reuse old holds/auth in-place!
+    if (nextRunId && existing.runId && nextRunId !== existing.runId) {
+      throw new OpsApiError(
+        409,
+        'stale_binding',
+        `续租返回的 run_id (${nextRunId}) 与原绑定 (${existing.runId}) 不一致，必须走新绑定，禁止沿用旧授权`,
+        { expected_run_id: existing.runId, actual_run_id: nextRunId },
+      )
+    }
+    if (nextInstId && existing.instanceId && nextInstId !== existing.instanceId) {
+      throw new OpsApiError(
+        409,
+        'stale_binding',
+        `续租返回的 instance_id (${nextInstId}) 与原绑定 (${existing.instanceId}) 不一致，必须走新绑定，禁止沿用旧授权`,
+        { expected_instance_id: existing.instanceId, actual_instance_id: nextInstId },
+      )
+    }
+    if (nextLeaseId && existing.leaseId && nextLeaseId !== existing.leaseId) {
+      throw new OpsApiError(
+        409,
+        'stale_binding',
+        `续租返回的 lease_id (${nextLeaseId}) 与原租约 (${existing.leaseId}) 不一致，必须走新绑定`,
+        { expected_lease_id: existing.leaseId, actual_lease_id: nextLeaseId },
+      )
+    }
+
+    const nextExpires = String(leaseObj.expires_at ?? extended.expires_at ?? existing.expiresAt).trim() || existing.expiresAt
+    const rawLeaseRev = positiveIntOrUndefined(leaseObj.lease_revision ?? extended.lease_revision)
+    const nextLeaseRev = rawLeaseRev !== undefined
+      ? Math.max(rawLeaseRev, existing.leaseRevision ?? 0)
+      : existing.leaseRevision
+    const rawBindingRev = positiveIntOrUndefined(leaseObj.binding_revision ?? bindingNested?.binding_revision ?? extended.binding_revision)
+    const nextBindingRev = rawBindingRev !== undefined
+      ? Math.max(rawBindingRev, existing.bindingRevision ?? 0)
+      : existing.bindingRevision
+    const rawRunRev = positiveIntOrUndefined(leaseObj.run_revision ?? runNested?.run_revision ?? extended.run_revision)
+    const nextRunRev = rawRunRev !== undefined
+      ? Math.max(rawRunRev, existing.runRevision ?? 0)
+      : existing.runRevision
+    const rawPolicyRev = positiveIntOrUndefined(leaseObj.policy_revision ?? bindingNested?.policy_revision ?? extended.policy_revision)
+    const nextPolicyRev = rawPolicyRev !== undefined
+      ? Math.max(rawPolicyRev, existing.policyRevision ?? 0)
+      : existing.policyRevision
+    const nextAgentId = String(leaseObj.agent_id ?? bindingNested?.agent_id ?? extended.agent_id ?? existing.agentId ?? '').trim()
+    const resolvedInstId = nextInstId || existing.instanceId || ''
+    const resolvedBindingStatus = resolvedInstId
+      ? 'bound' as const
+      : existing.bindingStatus
+
+    return this.save({
+      ...existing,
+      ...(opts.ticketId ? { ticketId: opts.ticketId } : {}),
+      ...(nextLeaseRev !== undefined ? { leaseRevision: nextLeaseRev } : {}),
+      ...(nextBindingRev !== undefined ? { bindingRevision: nextBindingRev } : {}),
+      ...(nextRunRev !== undefined ? { runRevision: nextRunRev } : {}),
+      ...(nextPolicyRev !== undefined ? { policyRevision: nextPolicyRev } : {}),
+      ...(nextAgentId ? { agentId: nextAgentId } : {}),
+      ...(resolvedInstId ? { instanceId: resolvedInstId } : {}),
+      ...(resolvedBindingStatus ? { bindingStatus: resolvedBindingStatus } : {}),
+      expiresAt: nextExpires,
+      updatedAt: new Date().toISOString(),
+    })
   }
 
   private recordLeaseGuardErrorByKey(instanceKey: string, error: OpsApiError): void {
@@ -827,9 +918,10 @@ export class WorkerLeaseManager {
         {
           workerRole: 'worker',
           workerSuffix: suffix,
-          taskScope: (opts.taskScope ?? `Restarted DSH Worker #${suffix} for ${woId}`).slice(0, 400),
+          taskScope: (opts.taskScope ?? '').slice(0, 400),
           ttlMinutes: 180,
           reuseExisting: true,
+          initialTask: false,
           ...(targetRunId ? { targetRunId } : {}),
           ...(opts.templateId ? { templateId: opts.templateId } : {}),
           ...(opts.templateRevision !== undefined ? { templateRevision: opts.templateRevision } : {}),
@@ -849,9 +941,10 @@ export class WorkerLeaseManager {
             woId,
             {
               workerRole: 'worker',
-              taskScope: (opts.taskScope ?? `Successor DSH Worker for ${woId}`).slice(0, 400),
+              taskScope: (opts.taskScope ?? '').slice(0, 400),
               ttlMinutes: 180,
               reuseExisting: false,
+              initialTask: false,
             },
             signal,
           )
@@ -888,6 +981,7 @@ export class WorkerLeaseManager {
         taskScope: `Mandatory closure knowledge summary & context archive for ${woId}`,
         ttlMinutes: 30,
         reuseExisting: true,
+        initialTask: false,
       },
       signal,
     )
