@@ -104,7 +104,15 @@ function assertWritableWorkMode(lease: PersistedWorkerLease): void {
 }
 
 function assertBindingReady(lease: PersistedWorkerLease, actionLabel: string): void {
-  if (lease.bindingStatus === 'pending_binding') {
+  if (lease.centerBindStatus === 'bind_failed' || lease.bindingStatus === 'bind_failed') {
+    throw new Error(`bind_failed: 当前实例（${lease.workerActorId}）中心绑定失败，禁止${actionLabel}`)
+  }
+  if (
+    lease.centerBindStatus === 'pending_bind'
+    || lease.centerBindStatus === 'unbound'
+    || lease.bindingStatus === 'pending_binding'
+    || lease.bindingStatus === 'unbound'
+  ) {
     throw new Error(`pending_binding: 当前实例（${lease.workerActorId}）仍在等待中心完成 instance_id 绑定，禁止自行合成实例标识或${actionLabel}`)
   }
 }
@@ -551,6 +559,7 @@ export function opsWorkerTools(host: OpsWorkerToolsHost, ticket: Ticket): Tool[]
             worker_suffix: lease.workerSuffix,
             worker_role: lease.workerRole,
             instance_id: lease.instanceId ?? '',
+            center_bind_status: lease.centerBindStatus ?? (lease.bindingStatus === 'pending_binding' ? 'pending_bind' : lease.bindingStatus ?? 'unbound'),
             binding_status: lease.bindingStatus ?? 'legacy',
             template_id: lease.templateId ?? '',
             template_revision: lease.templateRevision,

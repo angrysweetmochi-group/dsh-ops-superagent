@@ -708,16 +708,16 @@ describe('Unified Agent & L2 MCP v1.1 Worker Protocol Acceptance (D01–D06)', (
       commandId: '', action: 'mentioned', taskRef: 'WO_TASK_W2', taskRevision: 1, triggerReason: 'direct_mention', data: { text: '查 B' },
     })
 
-    // Pause ONLY W1 (ins_1 / run_7)
+    // Pause ONLY W1 (ins_1 / run_7) via command `agent.pause` (only commands ACK per v1.2 §4.1!)
     await h.controller.handleControlEvent({
-      seqId: 3, event: 'work.paused', eventId: 'evt_pause_w1', hubInstanceId: 'hub-demo', envScope: 'demo',
+      seqId: 3, event: 'agent.pause', eventId: 'evt_pause_w1', hubInstanceId: 'hub-demo', envScope: 'demo',
       workOrderId: 'WO-DEMO-101', actorId: 'worker:WO-DEMO-101:W1', instanceId: 'ins_1', runId: 'run_7', runRevision: 5,
       commandId: 'cmd_pause_w1', action: 'pause', data: { reason: 'engineer_joined' },
     })
 
     expect(h.leases.getByTicket(d1.ticketId)!.status).toBe('paused')
     expect(h.leases.getByTicket(d2.ticketId)!.status).toBe('active')
-    expect(h.halted).toEqual([{ ticketId: d1.ticketId, reason: 'work.paused' }])
+    expect(h.halted).toEqual([{ ticketId: d1.ticketId, reason: 'agent.pause' }])
     expect(h.log.acks).toHaveLength(1)
     expect(h.log.acks[0]!.runId).toBe('run_7')
 
@@ -882,7 +882,7 @@ describe('Unified Agent & L2 MCP v1.1 Worker Protocol Acceptance (D01–D06)', (
     expect(h.leases.getByTicket(disp.ticketId)!.activeHold).toBeNull()
   })
 
-  it('D03: stops inference while waiting_approval (keeps heartbeat), seals early approval before claiming once, and deduplicates duplicate/legacy decisions', async () => {
+  it('D03: stops inference while waiting_approval (keeps heartbeat), leaves active task unsealed on early approval until explicit finish, and deduplicates duplicate/legacy decisions', async () => {
     const h = await createV11DemoHarness()
     const w1State: MockInstanceState = {
       woId: 'WO-DEMO-101',
@@ -931,7 +931,9 @@ describe('Unified Agent & L2 MCP v1.1 Worker Protocol Acceptance (D01–D06)', (
       access_level: 'read_only',
     }, signal) as { request_id: string }
 
-    // Case A: Early decision arrives BEFORE `finish_task` sealed WO_TASK_17!
+    // Case A (v1.2 Step 6): Early approval arrives BEFORE `finish_task` sealed WO_TASK_17!
+    // MUST NOT proxy-seal WO_TASK_17 (removed `early_decision` path); WO_TASK_17 stays `claimed` until explicitly finished,
+    // and only AFTER WO_TASK_17 finishes with `waiting_approval` does WO_TASK_18 claim & deliver ONCE!
     w1State.currentHold = { hold_id: 'hold_A', hold_revision: 2, machine: 'demo_A', machine_label: '模拟机台A', app_id: 'pyccd', permissions: ['READ'] }
     w1State.holdRevision = 2
     w1State.catalogRevision = 'cat_A_2'
@@ -951,8 +953,21 @@ describe('Unified Agent & L2 MCP v1.1 Worker Protocol Acceptance (D01–D06)', (
       data: {},
     })
 
-    // Old task WO_TASK_17 was sealed FIRST, then WO_TASK_18 was claimed & delivered ONCE!
-    expect(h.log.finishHits.some(f => f.task_ref === 'WO_TASK_17' && f.outcome === 'waiting_approval')).toBe(true)
+    // WO_TASK_17 MUST NOT be proxy-sealed; WO_TASK_18 waits in inbox until WO_TASK_17 explicitly seals!
+    expect(h.log.finishHits.some(f => f.task_ref === 'WO_TASK_17')).toBe(false)
+    expect(h.leases.getByTicket(disp.ticketId)!.activeTaskRef).toBe('WO_TASK_17')
+    expect(h.leases.getByTicket(disp.ticketId)!.activeTaskState).toBe('claimed')
+    expect(h.delivered.length - deliveredBefore).toBe(0)
+
+    // Now WO_TASK_17 explicitly seals via `ops_finish_task(outcome="waiting_approval", request_id)` and goes idle -> WO_TASK_18 delivers ONCE!
+    await tools.get('ops_finish_task')!.execute({
+      outcome: 'waiting_approval',
+      request_id: reqRes.request_id,
+      summary: '等待本次机台授权',
+    }, signal)
+    h.activeTurns.delete(disp.ticketId)
+    await h.controller.handleWorkerIdle(disp.ticketId)
+    expect(h.log.finishHits.some(f => f.task_ref === 'WO_TASK_17' && f.outcome === 'waiting_approval' && f.request_id === reqRes.request_id)).toBe(true)
     expect(h.delivered.length - deliveredBefore).toBe(1)
 
     // Case B: Duplicate structured delivery + legacy approval card message + polling message MUST NOT re-trigger!
@@ -1612,15 +1627,17 @@ describe('Unified Agent & L2 MCP v1.1 Worker Protocol Acceptance (D01–D06)', (
     expect(h.workerMcp.getCachedCatalog(d1.instanceKey)).toBeUndefined()
     expect(h.leases.getByInstanceKey(d2.instanceKey)!.status).toBe('active')
 
-    // 03-B: Pause W1 -> approval during pause causes 0 wakes -> resume -> single deferred continuation -> 2nd pause/resume causes 0 wakes!
+    // 03-B: Seal WO_TASK_P03_1 with waiting_approval -> Pause W1 -> approval during pause causes 0 wakes -> resume while deferred causes 0 wakes -> Center releases single continuation -> 2nd pause/resume causes 0 wakes!
+    await h.workerMcp.finishTask(d1.instanceKey, { taskRef: 'WO_TASK_P03_1', taskRevision: 1, outcome: 'waiting_approval', requestId: 'req_def', summary: '等待审批' })
+    h.activeTurns.delete(d1.ticketId)
     const wakesBeforePause = h.delivered.length
     await h.controller.handleControlEvent({
       seqId: 63, event: 'work.paused', eventId: 'evt_p03_pause1', hubInstanceId: 'hub-demo', envScope: 'demo',
       workOrderId: 'WO-DEMO-101', actorId: 'worker_demo_1', instanceId: 'ins_1', bindingRevision: 3, runId: 'run_7', runRevision: 7,
-      commandId: 'cmd_p03_pause1', action: 'pause', data: { reason: 'engineer_joined' },
+      commandId: '', action: 'pause', controlOnly: true, wakeAllowed: false, data: { reason: 'engineer_joined' },
     })
     expect(h.leases.getByInstanceKey(d1.instanceKey)!.status).toBe('paused')
-    h.tasks.set('WO_TASK_DEF', { state: 'queued', trigger_reason: 'machine_auth_approved', woId: 'WO-DEMO-101', runId: 'run_7' })
+    h.tasks.set('WO_TASK_DEF', { state: 'deferred', trigger_reason: 'machine_auth_approved', woId: 'WO-DEMO-101', runId: 'run_7' })
     await h.controller.handleControlEvent({
       seqId: 64, event: 'agent.mentioned', eventId: 'evt_during_pause', hubInstanceId: 'hub-demo', envScope: 'demo',
       workOrderId: 'WO-DEMO-101', actorId: 'worker_demo_1', instanceId: 'ins_1', bindingRevision: 3, runId: 'run_7', runRevision: 7,
@@ -1629,16 +1646,18 @@ describe('Unified Agent & L2 MCP v1.1 Worker Protocol Acceptance (D01–D06)', (
     })
     expect(h.delivered.length).toBe(wakesBeforePause)
 
-    // Explicit `work.resumed` restores eligibility WITHOUT waking model by itself
+    // Explicit `work.resumed` restores eligibility WITHOUT waking model while Center task is still `deferred`
     await h.controller.handleControlEvent({
       seqId: 65, event: 'work.resumed', eventId: 'evt_p03_resume1', hubInstanceId: 'hub-demo', envScope: 'demo',
       workOrderId: 'WO-DEMO-101', actorId: 'worker_demo_1', instanceId: 'ins_1', bindingRevision: 3, runId: 'run_7', runRevision: 8,
-      commandId: '', action: 'resumed', data: {},
+      commandId: '', action: 'resumed', controlOnly: true, wakeAllowed: false, data: {},
     })
     expect(h.leases.getByInstanceKey(d1.instanceKey)!.status).toBe('active')
     expect(h.delivered.length).toBe(wakesBeforePause)
 
-    // Center releases deferred approval task ONCE -> 1 wake!
+    // Center verifies & releases deferred approval task (`deferred -> queued`) ONCE -> 1 wake!
+    h.tasks.set('WO_TASK_DEF', { state: 'queued', trigger_reason: 'machine_auth_approved', woId: 'WO-DEMO-101', runId: 'run_7' })
+    h.workerMcp.requeueDeferredTasks(d1.instanceKey, 'run_7')
     await h.controller.handleControlEvent({
       seqId: 66, event: 'agent.mentioned', eventId: 'evt_after_resume', hubInstanceId: 'hub-demo', envScope: 'demo',
       workOrderId: 'WO-DEMO-101', actorId: 'worker_demo_1', instanceId: 'ins_1', bindingRevision: 3, runId: 'run_7', runRevision: 8,
@@ -2006,25 +2025,28 @@ describe('Unified Agent & L2 MCP v1.1 Worker Protocol Acceptance (D01–D06)', (
 
     const requestedCursors: string[] = []
     h.setMasterControlStateHandler(url => {
-      const c = url.searchParams.get('tasks_cursor') ?? ''
+      expect(url.searchParams.has('tasks_cursor')).toBe(false)
+      expect(url.searchParams.has('after_delivery_id')).toBe(false)
+      expect(url.searchParams.has('tasks_offset')).toBe(false)
+      const c = url.searchParams.get('tasks_after_id') ?? ''
       requestedCursors.push(c)
-      if (!c) {
+      if (c === '0') {
         return {
-          ok: true, env_scope: 'demo', hub_instance_id: 'hub-demo-2', agent_actor_id: 'bot:resolver',
-          runs: [], pending_commands: [], pending_worker_tasks: page1Tasks,
-          pending_worker_tasks_has_more: true, pending_worker_tasks_next_cursor: 'page_2_cur',
+          ok: true, env_scope: 'demo', hub_instance_id: 'hub-demo-2', controller_id: 'bot:resolver', agent_actor_id: 'bot:resolver',
+          runs: [], pending_commands: [], worker_holds: [], pending_worker_tasks: page1Tasks,
+          pending_worker_tasks_has_more: true, pending_worker_tasks_next_cursor: 50, pending_worker_tasks_total: 65,
         }
       }
       return {
-        ok: true, env_scope: 'demo', hub_instance_id: 'hub-demo-2', agent_actor_id: 'bot:resolver',
-        runs: [], pending_commands: [], pending_worker_tasks: page2Tasks,
-        pending_worker_tasks_has_more: false, pending_worker_tasks_next_cursor: null,
+        ok: true, env_scope: 'demo', hub_instance_id: 'hub-demo-2', controller_id: 'bot:resolver', agent_actor_id: 'bot:resolver',
+        runs: [], pending_commands: [], worker_holds: [], pending_worker_tasks: page2Tasks,
+        pending_worker_tasks_has_more: false, pending_worker_tasks_next_cursor: 65, pending_worker_tasks_total: 65,
       }
     })
 
     // D reconnects WITHOUT any new messages arriving!
     const recon1 = await h.controller.reconcileAfterReconnect()
-    expect(requestedCursors).toEqual(['', 'page_2_cur'])
+    expect(requestedCursors).toEqual(['0', '50'])
     expect(recon1.caughtUp).toBeGreaterThanOrEqual(64)
 
     // W1 (ready workspace): claimed & dispatched strictly ONCE!
@@ -2097,7 +2119,8 @@ describe('Unified Agent & L2 MCP v1.1 Worker Protocol Acceptance (D01–D06)', (
     const claimCallsBefore = h.log.mcpCalls.filter(c => c.name === 'claim_task' && c.args.task_ref === 'WO_TASK_CRASH_AFTER_CLAIM').length
     const deliveredBeforeCrashRecovery = h.delivered.filter(d => d.ticketId === d1.ticketId).length
     await restartedController.processPendingInboxTasks(d1.instanceKey)
-    expect(h.log.mcpCalls.filter(c => c.name === 'claim_task' && c.args.task_ref === 'WO_TASK_CRASH_AFTER_CLAIM')).toHaveLength(claimCallsBefore)
+    // v1.2 Step 6: Even when `get_task.state === 'claimed'`, D MUST call `claim_task` idempotently to verify same execution session!
+    expect(h.log.mcpCalls.filter(c => c.name === 'claim_task' && c.args.task_ref === 'WO_TASK_CRASH_AFTER_CLAIM')).toHaveLength(claimCallsBefore + 1)
     expect(h.delivered.filter(d => d.ticketId === d1.ticketId)).toHaveLength(deliveredBeforeCrashRecovery + 1)
     expect(restartedMcp.getInboxTask(d1.instanceKey, 'WO_TASK_CRASH_AFTER_CLAIM', 1)?.state).toBe('dispatched')
   })
@@ -2115,9 +2138,9 @@ describe('Unified Agent & L2 MCP v1.1 Worker Protocol Acceptance (D01–D06)', (
       workerSuffix: 'W1', instanceId: 'ins_r206_1', preDispatchedLease: h.registerMockInstance(w1State),
     })
 
-    // 1. Engineer joins -> work.paused -> Worker acks paused with ask_division=true
+    // 1. Engineer joins -> command `agent.pause` -> Worker acks paused with ask_division=true (only commands ACK per v1.2 §4.1!)
     await h.controller.handleControlEvent({
-      seqId: 201, event: 'work.paused', eventId: 'evt_r206_pause1', hubInstanceId: 'hub-demo', envScope: 'demo',
+      seqId: 201, event: 'agent.pause', eventId: 'evt_r206_pause1', hubInstanceId: 'hub-demo', envScope: 'demo',
       workOrderId: 'WO-DEMO-101', actorId: w1State.actorId, instanceId: w1State.instanceId, runId: w1State.runId,
       bindingRevision: 2, runRevision: 4, commandId: 'cmd_r206_p1', action: 'pause', data: { reason: 'engineer_joined' },
     })

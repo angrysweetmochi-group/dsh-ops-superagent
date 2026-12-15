@@ -9,10 +9,15 @@ import type { SettingsSave } from './policy.ts'
 export interface PersistedMachineHold {
   holdId: string
   holdRevision: number
+  requestId?: string
+  /** Canonical M machine identifier (`machine_key`); `machine` mirrors this for backward compatibility. */
+  machineKey?: string
   machine: string
   machineLabel?: string
   appId?: string
   permissions: string[]
+  status?: string
+  activationState?: 'none' | 'provisioning' | 'active' | 'paused'
   machineInstanceRevision?: string
   machineCatalogRevision?: string
 }
@@ -20,6 +25,8 @@ export interface PersistedMachineHold {
 /** Durable local task queue item written BEFORE advancing SSE/WS cursors (3-stage accounting: inbox -> claimed -> dispatched). */
 export interface PersistedTaskQueueItem {
   eventId: string
+  deliveryId?: string
+  deliverySeq?: number
   taskRef: string
   taskRevision: number
   triggerReason: string
@@ -28,11 +35,13 @@ export interface PersistedTaskQueueItem {
   runId: string
   workOrderId: string
   parentTaskRef?: string
+  sourceRequestId?: string
   requestId?: string
   decision?: 'approved' | 'rejected'
   holdId?: string | null
   holdRevision?: number
   decisionNote?: string
+  machineAuth?: Record<string, unknown>
   senderId?: string
   senderName?: string
   senderType?: string
@@ -45,18 +54,37 @@ export interface PersistedTaskQueueItem {
   leaseRevision?: number
   enqueuedAt: string
   /**
-   * 3-stage durable task accounting (R2-05 / R2-10):
+   * 3-stage durable task accounting (21-01 / 21-07):
    * - `inbox` (legacy alias `queued`): durably persisted before channel cursor advance; NOT yet claimed on Center
    * - `claimed`: claimed on Center (`claim_task` succeeded); NOT yet handed to executor (recoverable across restart/workspace delay)
-   * - `dispatched`: handed to executor (`deliverDirect` called & linked via `executorTriggerId`)
+   * - `dispatched`: handed to executor (`deliverDirect` confirmed durably persisted & linked via `executorTriggerId`)
+   * - `pending_verification`: context anchor missing (`trigger_message_unavailable`) or awaiting Center verification; does NOT advance cursor
    * - `waiting_approval` / `done` / `failed` / `deferred` / `expired`: sealed / terminal states
    */
-  state: 'queued' | 'inbox' | 'claimed' | 'dispatched' | 'waiting_approval' | 'done' | 'failed' | 'deferred' | 'expired'
+  state: 'queued' | 'inbox' | 'claimed' | 'dispatched' | 'pending_verification' | 'waiting_approval' | 'done' | 'failed' | 'deferred' | 'expired'
   claimedAt?: string
   dispatchedAt?: string
   executorTriggerId?: string
+  pendingContextCursor?: string
+  unavailableReason?: string
   lastAttemptAt?: string
   lastError?: string
+}
+
+/** Pending command ACK awaiting server confirmation (21-02: never mark acked before M confirms). */
+export interface PersistedPendingControlAck {
+  commandId: string
+  runId: string
+  status: 'paused' | 'stopped'
+  done_summary: string
+  current_progress: string
+  remaining_items: string
+  blockers: string
+  suggestion: string
+  ask_division: boolean
+  attempts: number
+  lastError?: string
+  updatedAt: string
 }
 
 /** Shared three-party operation lifecycle state (P0-04). */
@@ -76,12 +104,16 @@ export type OperationTerminalReason = 'failed' | 'cancelled' | 'expired'
 /** Structured task event persisted before local Ticket/workspace finishes initializing (order-independent recovery). */
 export interface PersistedEarlyTaskEvent {
   eventId: string
+  deliveryId?: string
+  deliverySeq?: number
   envScope: 'prod' | 'demo'
   workOrderId: string
+  controllerId?: string
   actorId?: string
   targetWorkerId?: string
   instanceId?: string
   runId?: string
+  leaseId?: string
   bindingRevision?: number
   runRevision?: number
   leaseRevision?: number
@@ -89,11 +121,13 @@ export interface PersistedEarlyTaskEvent {
   taskRevision: number
   triggerReason: string
   parentTaskRef?: string
+  sourceRequestId?: string
   requestId?: string
   decision?: 'approved' | 'rejected'
   holdId?: string | null
   holdRevision?: number
   decisionNote?: string
+  machineAuth?: Record<string, unknown>
   senderId?: string
   senderName?: string
   senderType?: string
@@ -104,7 +138,7 @@ export interface PersistedEarlyTaskEvent {
   receivedAt: string
 }
 
-/** Tracks an in-flight, queued, running, unknown, or terminal `operation_id` (P0-04 / R2-07). */
+/** Tracks an in-flight, queued, running, unknown, or terminal `operation_id` (P0-04 / 21-05). */
 export interface PersistedOperationRecord {
   operationId: string
   taskRef: string
@@ -120,6 +154,10 @@ export interface PersistedOperationRecord {
   holdRevision?: number
   jobId?: string
   status: OperationStatus
+  stopPolling?: boolean
+  inProgress?: boolean
+  retryAfterMs?: number
+  reason?: string
   terminalReason?: OperationTerminalReason
   receiptId?: string
   resultRef?: string
@@ -164,7 +202,9 @@ export interface PersistedWorkerLease {
   divisionVersion: number
   /** v1.1 unified protocol binding state; `instanceId` is strictly server-issued (never synthesized locally). */
   protocolMode?: 'v1.1' | 'legacy'
-  bindingStatus?: 'bound' | 'pending_binding' | 'legacy'
+  controllerId?: string
+  centerBindStatus?: 'bound' | 'pending_bind' | 'bind_failed' | 'unbound'
+  bindingStatus?: 'bound' | 'pending_binding' | 'bind_failed' | 'unbound' | 'legacy'
   agentId?: string
   instanceId?: string
   templateId?: string
@@ -236,6 +276,10 @@ export const KV = {
     processedEventsByInstance: family<string[], [instanceKey: string]>('ops-inst-events:'),
     operationsByInstance: family<Record<string, PersistedOperationRecord>, [instanceKey: string]>('ops-inst-ops:'),
     contextCursorByInstance: family<string, [instanceKey: string]>('ops-inst-ctx-cursor:'),
+    pendingControlAcksByInstance: family<PersistedPendingControlAck[], [instanceKey: string]>('ops-inst-pending-acks:'),
+    ackedCommandsByInstance: family<string[], [instanceKey: string]>('ops-inst-acked-cmds:'),
+    masterTasksCursorByEnv: family<number, [scopeKey: string]>('ops-master-tasks-cursor:'),
+    operationIdByAction: family<string, [actionKey: string]>('ops-action-opid:'),
     legacyMigrationConflictByWo: family<LegacyMigrationConflict, [woId: string]>('ops-legacy-conflict:'),
     lastHubInstanceId: record<string>('ops-sse-hub-instance-id'),
     /** Legacy single-per-work-order keys (retained for safe migration & read-only trace). */

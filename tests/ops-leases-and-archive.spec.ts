@@ -69,7 +69,7 @@ describe('WorkerLeaseManager & ContextArchiver', () => {
     await woClient.getWorkOrder('WO-20261214-001')
   })
 
-  it('degrades gracefully when unpatched ops-api rejects renewForRestart target_run_id (Review Focus #5)', async () => {
+  it('fails closed on 409 conflict during renewForRestart without stripping target_run_id or issuing plain dispatch (21-04 Step 3)', async () => {
     const { store } = makeStore()
     const calls: Array<Record<string, unknown>> = []
     const master = new OpsApiClient({
@@ -80,34 +80,17 @@ describe('WorkerLeaseManager & ContextArchiver', () => {
       fetchImpl: async (_url, init) => {
         const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
         calls.push(body)
-        if (body.target_run_id) {
-          return new Response(JSON.stringify({ detail: { code: 'lease_not_active', message: 'unpatched 409' } }), { status: 409 })
-        }
-        return new Response(JSON.stringify({
-          ok: true,
-          lease_id: 'wl-002',
-          work_order_id: 'WO-20261214-002',
-          run_id: 'run-wo2-w2',
-          worker_actor_id: 'worker:WO-20261214-002:W2',
-          worker_suffix: 'W2',
-          worker_display_name: 'DSH SuperAgent #W2',
-          worker_role: 'worker',
-          status: 'active',
-          expires_at: new Date(Date.now() + 3600_000).toISOString(),
-          worker_token_once: 'opsworker_w2_fallback_token_xyz',
-          division_version: 2,
-          run: { run_id: 'run-wo2-w2', division_version: 2 },
-        }), { status: 200 })
+        return new Response(JSON.stringify({ detail: { code: 'stale_binding', center_bind_status: 'bind_failed', message: 'bind conflict 409' } }), { status: 409 })
       },
     })
 
     const leases = new WorkerLeaseManager(store, () => master)
-    const renewed = await leases.renewForRestart('WO-20261214-002', 't-2', 'W1', 'run-restarted-w1')
-    expect(calls).toHaveLength(2)
+    await expect(leases.renewForRestart('WO-20261214-002', 't-2', 'W1', 'run-restarted-w1')).rejects.toThrow(OpsApiError)
+    expect(calls).toHaveLength(1)
     expect(calls[0]!.target_run_id).toBe('run-restarted-w1')
-    expect(calls[1]!.reuse_existing).toBe(false)
-    expect(renewed.workerSuffix).toBe('W2')
-    expect(renewed.status).toBe('active')
+    expect(calls[0]!.reuse_existing).toBe(false)
+    expect(calls[0]!.initial_task).toBe(false)
+    expect(typeof calls[0]!.operation_id).toBe('string')
   })
 
   it('redacts all secret tokens from snapshotEvents before uploading worker context and cleans up only inside workRoot (Review Focus #1)', async () => {

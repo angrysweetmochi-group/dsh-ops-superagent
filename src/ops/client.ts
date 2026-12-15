@@ -158,10 +158,48 @@ export interface ParsedSseFrame {
 
 export interface ControlEventMachineAuth {
   request_id?: string
+  request_revision?: number
   decision?: 'approved' | 'rejected' | string
   hold_id?: string | null
   hold_revision?: number
+  machine_key?: string
+  app_id?: string
+  permissions?: string[]
+  status?: string
+  activation_state?: string
   note?: string
+}
+
+export interface ControlStateWorkerHold {
+  env_scope?: string
+  work_order_id?: string
+  actor_id?: string
+  controller_id?: string
+  agent_id?: string
+  binding_revision?: number
+  run_id?: string
+  run_revision?: number
+  instance_id?: string
+  lease_id?: string
+  lease_revision?: number
+  protocol_version?: string
+  template_id?: string
+  template_revision?: number
+  policy_revision?: number
+  expires_at?: string
+  center_bind_status?: string
+  worker_suffix?: string
+  worker_role?: string
+  run_status?: string
+  hold_revision?: number
+  hold_id?: string | null
+  request_id?: string | null
+  machine_key?: string | null
+  app_id?: string | null
+  permissions?: string[]
+  status?: string
+  activation_state?: string
+  [key: string]: unknown
 }
 
 export interface ControlEventEnvelope {
@@ -171,25 +209,40 @@ export interface ControlEventEnvelope {
   hubInstanceId: string
   envScope: string
   runId: string
+  prevRunId?: string
   workOrderId: string
   commandId: string
   action: string
   divisionVersion?: number
-  /** v1.1 structured targeting, revisions, task & approval fields. */
+  /** v1.1 / v1.2 structured targeting, revisions, task & approval fields. */
+  controllerId?: string
   actorId?: string
   targetWorkerId?: string
+  workerSuffix?: string
   agentId?: string
   instanceId?: string
+  leaseId?: string
   bindingRevision?: number
   runRevision?: number
   leaseRevision?: number
   taskRef?: string
   taskRevision?: number
   triggerReason?: string
+  triggerMessageId?: string
   parentTaskRef?: string
+  deliveryId?: string
+  deliverySeq?: number
+  createdAt?: string
+  controlOnly?: boolean
+  wakeAllowed?: boolean
+  reason?: string
   machineAuth?: ControlEventMachineAuth
+  previousHoldId?: string | null
   holdId?: string | null
   holdRevision?: number
+  machineKey?: string | null
+  activationState?: string
+  aliasConflict?: boolean
   data: Record<string, unknown>
 }
 
@@ -418,17 +471,35 @@ export function extractControlEvent(frame: ParsedSseFrame): ControlEventEnvelope
     : payload
 
   const eventId = String(inner.event_id ?? payload.event_id ?? '').trim() || undefined
-  const actorId = String(inner.actor_id ?? inner.agent_actor_id ?? payload.actor_id ?? payload.agent_actor_id ?? '').trim() || undefined
+  const controllerId = String(inner.controller_id ?? payload.controller_id ?? '').trim() || undefined
+  const canonicalActor = String(inner.actor_id ?? payload.actor_id ?? '').trim()
+  const legacyActor = String(inner.worker_actor_id ?? payload.worker_actor_id ?? inner.target_worker_id ?? payload.target_worker_id ?? '').trim()
+  const fallbackSubActor = String(inner.agent_actor_id ?? payload.agent_actor_id ?? '').trim()
+  const actorId = canonicalActor || legacyActor || fallbackSubActor || undefined
   const targetWorkerId = String(inner.target_worker_id ?? payload.target_worker_id ?? '').trim() || undefined
+  const workerSuffix = String(inner.worker_suffix ?? payload.worker_suffix ?? '').trim() || undefined
   const agentId = String(inner.agent_id ?? payload.agent_id ?? '').trim() || undefined
   const instanceId = String(inner.instance_id ?? payload.instance_id ?? '').trim() || undefined
+  const leaseId = String(inner.lease_id ?? payload.lease_id ?? '').trim() || undefined
+  const prevRunId = String(inner.prev_run_id ?? payload.prev_run_id ?? '').trim() || undefined
   const bindingRevision = optionalInt(inner.binding_revision ?? payload.binding_revision)
   const runRevision = optionalInt(inner.run_revision ?? payload.run_revision)
   const leaseRevision = optionalInt(inner.lease_revision ?? payload.lease_revision)
   const taskRef = String(inner.task_ref ?? payload.task_ref ?? '').trim() || undefined
   const taskRevision = optionalInt(inner.task_revision ?? inner.revision ?? payload.task_revision ?? payload.revision)
   const triggerReason = String(inner.trigger_reason ?? payload.trigger_reason ?? '').trim() || undefined
+  const triggerMessageId = String(inner.trigger_message_id ?? inner.message_id ?? payload.trigger_message_id ?? payload.message_id ?? '').trim() || undefined
   const parentTaskRef = String(inner.parent_task_ref ?? payload.parent_task_ref ?? '').trim() || undefined
+  const deliveryId = String(inner.delivery_id ?? payload.delivery_id ?? '').trim() || undefined
+  const deliverySeq = optionalInt(inner.delivery_seq ?? payload.delivery_seq)
+  const createdAt = String(inner.created_at ?? payload.created_at ?? '').trim() || undefined
+  const controlOnly = typeof (inner.control_only ?? payload.control_only) === 'boolean'
+    ? Boolean(inner.control_only ?? payload.control_only)
+    : undefined
+  const wakeAllowed = typeof (inner.wake_allowed ?? payload.wake_allowed) === 'boolean'
+    ? Boolean(inner.wake_allowed ?? payload.wake_allowed)
+    : undefined
+  const reason = String(inner.reason ?? payload.reason ?? '').trim() || undefined
   const rawMachineAuth = (inner.machine_auth && typeof inner.machine_auth === 'object'
     ? inner.machine_auth
     : payload.machine_auth && typeof payload.machine_auth === 'object'
@@ -437,17 +508,37 @@ export function extractControlEvent(frame: ParsedSseFrame): ControlEventEnvelope
   const machineAuth: ControlEventMachineAuth | undefined = rawMachineAuth
     ? {
       request_id: String(rawMachineAuth.request_id ?? '').trim() || undefined,
+      request_revision: optionalInt(rawMachineAuth.request_revision),
       decision: String(rawMachineAuth.decision ?? '').trim() || undefined,
       hold_id: rawMachineAuth.hold_id === null ? null : (String(rawMachineAuth.hold_id ?? '').trim() || undefined),
       hold_revision: optionalInt(rawMachineAuth.hold_revision),
+      machine_key: String(rawMachineAuth.machine_key ?? '').trim() || undefined,
+      app_id: String(rawMachineAuth.app_id ?? '').trim() || undefined,
+      permissions: Array.isArray(rawMachineAuth.permissions)
+        ? rawMachineAuth.permissions.map(p => String(p).trim().toUpperCase()).filter(Boolean)
+        : undefined,
+      status: String(rawMachineAuth.status ?? '').trim() || undefined,
+      activation_state: String(rawMachineAuth.activation_state ?? '').trim().toLowerCase() || undefined,
       note: typeof rawMachineAuth.note === 'string' ? rawMachineAuth.note : undefined,
     }
     : undefined
+
+  // Canonical `previous_hold_id` with read-only compat fallback to `released_hold_id` (v1.2 §4.1)
+  const rawCanonicalPrevHold = inner.previous_hold_id !== undefined ? inner.previous_hold_id : payload.previous_hold_id
+  const rawLegacyPrevHold = inner.released_hold_id !== undefined ? inner.released_hold_id : payload.released_hold_id
+  const canonicalPrevStr = rawCanonicalPrevHold === null ? null : (String(rawCanonicalPrevHold ?? '').trim() || undefined)
+  const legacyPrevStr = rawLegacyPrevHold === null ? null : (String(rawLegacyPrevHold ?? '').trim() || undefined)
+  const prevHoldConflict = canonicalPrevStr !== undefined && legacyPrevStr !== undefined && canonicalPrevStr !== legacyPrevStr
+  const previousHoldId = canonicalPrevStr !== undefined ? canonicalPrevStr : legacyPrevStr
+
   const rawHoldId = inner.hold_id !== undefined ? inner.hold_id
     : payload.hold_id !== undefined ? payload.hold_id
       : rawMachineAuth?.hold_id
   const holdId = rawHoldId === null ? null : (String(rawHoldId ?? '').trim() || undefined)
   const holdRevision = optionalInt(inner.hold_revision ?? payload.hold_revision ?? rawMachineAuth?.hold_revision)
+  const rawMachineKey = inner.machine_key !== undefined ? inner.machine_key : payload.machine_key
+  const machineKey = rawMachineKey === null ? null : (String(rawMachineKey ?? '').trim() || undefined)
+  const activationState = String(inner.activation_state ?? payload.activation_state ?? rawMachineAuth?.activation_state ?? '').trim().toLowerCase() || undefined
 
   return {
     seqId,
@@ -456,24 +547,39 @@ export function extractControlEvent(frame: ParsedSseFrame): ControlEventEnvelope
     hubInstanceId: String(payload.hub_instance_id ?? inner.hub_instance_id ?? '').trim(),
     envScope: String(payload.env_scope ?? inner.env_scope ?? '').trim().toLowerCase(),
     runId: String(inner.run_id ?? payload.run_id ?? '').trim(),
+    ...(prevRunId ? { prevRunId } : {}),
     workOrderId: String(inner.work_order_id ?? payload.work_order_id ?? '').trim(),
     commandId: String(inner.command_id ?? payload.command_id ?? '').trim(),
     action: String(inner.action ?? inner.command_type ?? payload.action ?? payload.command_type ?? '').trim().toLowerCase(),
     ...(divisionVersion !== undefined ? { divisionVersion } : {}),
+    ...(controllerId ? { controllerId } : {}),
     ...(actorId ? { actorId } : {}),
     ...(targetWorkerId ? { targetWorkerId } : {}),
+    ...(workerSuffix ? { workerSuffix } : {}),
     ...(agentId ? { agentId } : {}),
     ...(instanceId ? { instanceId } : {}),
+    ...(leaseId ? { leaseId } : {}),
     ...(bindingRevision !== undefined ? { bindingRevision } : {}),
     ...(runRevision !== undefined ? { runRevision } : {}),
     ...(leaseRevision !== undefined ? { leaseRevision } : {}),
     ...(taskRef ? { taskRef } : {}),
     ...(taskRevision !== undefined ? { taskRevision } : {}),
     ...(triggerReason ? { triggerReason } : {}),
+    ...(triggerMessageId ? { triggerMessageId } : {}),
     ...(parentTaskRef ? { parentTaskRef } : {}),
+    ...(deliveryId ? { deliveryId } : {}),
+    ...(deliverySeq !== undefined ? { deliverySeq } : {}),
+    ...(createdAt ? { createdAt } : {}),
+    ...(controlOnly !== undefined ? { controlOnly } : {}),
+    ...(wakeAllowed !== undefined ? { wakeAllowed } : {}),
+    ...(reason ? { reason } : {}),
     ...(machineAuth ? { machineAuth } : {}),
+    ...(previousHoldId !== undefined ? { previousHoldId } : {}),
     ...(holdId !== undefined ? { holdId } : {}),
     ...(holdRevision !== undefined ? { holdRevision } : {}),
+    ...(machineKey !== undefined ? { machineKey } : {}),
+    ...(activationState ? { activationState } : {}),
+    ...(prevHoldConflict ? { aliasConflict: true } : {}),
     data: mergedData,
   }
 }
@@ -576,8 +682,10 @@ export class OpsApiClient {
         const json = JSON.parse(raw)
         parsed = json && typeof json === 'object' ? (json as Record<string, unknown>) : { value: json }
       } catch {
-        parsed = { raw, _non_json: true }
+        parsed = { raw, _non_json: true, _http_status: resp.status }
       }
+    } else {
+      parsed = { _empty_body: true, _http_status: resp.status }
     }
     if (!resp.ok) {
       const detail = parsed.detail
@@ -646,34 +754,37 @@ export class OpsApiClient {
   async getControlState(
     signalOrOpts?: AbortSignal | {
       signal?: AbortSignal
-      tasksCursor?: string | number
-      tasksAfterDeliveryId?: string
+      tasksAfterId?: number
       tasksLimit?: number
-      tasksOffset?: number
     },
   ) {
     const opts = signalOrOpts && typeof signalOrOpts === 'object' && !('aborted' in signalOrOpts)
       ? signalOrOpts
       : { signal: signalOrOpts as AbortSignal | undefined }
+    const tasksAfterId = typeof opts.tasksAfterId === 'number' && Number.isFinite(opts.tasksAfterId) && opts.tasksAfterId >= 0
+      ? Math.trunc(opts.tasksAfterId)
+      : 0
+    const tasksLimit = typeof opts.tasksLimit === 'number' && Number.isFinite(opts.tasksLimit)
+      ? Math.max(1, Math.min(200, Math.trunc(opts.tasksLimit)))
+      : 50
     const res = await this.request<{
       ok?: boolean
       env_scope?: string
       hub_instance_id?: string
+      controller_id?: string
       agent_actor_id?: string
       runs?: Array<Record<string, unknown>>
       pending_commands?: Array<Record<string, unknown>>
+      worker_holds?: ControlStateWorkerHold[]
       pending_worker_tasks?: Array<Record<string, unknown>>
-      pending_worker_tasks_next_cursor?: string | number | null
+      pending_worker_tasks_next_cursor?: number | null
       pending_worker_tasks_has_more?: boolean
-      next_tasks_cursor?: string | number | null
-      has_more_tasks?: boolean
+      pending_worker_tasks_total?: number
     }>('GET', '/v3/agent/control-state', {
       query: {
         env_scope: this.envScope,
-        ...(opts.tasksCursor !== undefined && opts.tasksCursor !== '' ? { tasks_cursor: opts.tasksCursor } : {}),
-        ...(opts.tasksAfterDeliveryId ? { after_delivery_id: opts.tasksAfterDeliveryId } : {}),
-        ...(opts.tasksLimit !== undefined ? { tasks_limit: opts.tasksLimit } : {}),
-        ...(opts.tasksOffset !== undefined ? { tasks_offset: opts.tasksOffset } : {}),
+        tasks_after_id: tasksAfterId,
+        tasks_limit: tasksLimit,
       },
       signal: opts.signal,
     })
@@ -1162,6 +1273,7 @@ export class OpsApiClient {
   dispatchWorker(
     woId: string,
     opts: {
+      operationId?: string
       workerSuffix?: string
       workerRole?: 'worker' | 'kb_summary'
       taskScope?: string
@@ -1178,6 +1290,7 @@ export class OpsApiClient {
   ) {
     return this.request<Record<string, unknown>>('POST', `/v3/work-orders/${encodeURIComponent(woId)}/dispatch-worker`, {
       body: {
+        ...(opts.operationId ? { operation_id: opts.operationId } : {}),
         worker_suffix: opts.workerSuffix ?? '',
         worker_role: opts.workerRole ?? 'worker',
         task_scope: opts.taskScope ?? '',
@@ -1202,11 +1315,25 @@ export class OpsApiClient {
     )
   }
 
-  renewWorker(woId: string, leaseId: string, extendMinutes = 180, signal?: AbortSignal) {
+  renewWorker(
+    woId: string,
+    leaseId: string,
+    extendMinutes = 180,
+    signalOrOpts?: AbortSignal | { operationId?: string; signal?: AbortSignal },
+  ) {
+    const opts = signalOrOpts && typeof signalOrOpts === 'object' && !('aborted' in signalOrOpts)
+      ? signalOrOpts
+      : { signal: signalOrOpts as AbortSignal | undefined }
     return this.request<Record<string, unknown>>(
       'POST',
       `/v3/work-orders/${encodeURIComponent(woId)}/workers/${encodeURIComponent(leaseId)}/renew`,
-      { body: { extend_minutes: Math.max(10, Math.min(1440, Math.trunc(extendMinutes))) }, signal },
+      {
+        body: {
+          ...(opts.operationId ? { operation_id: opts.operationId } : {}),
+          extend_minutes: Math.max(10, Math.min(1440, Math.trunc(extendMinutes))),
+        },
+        signal: opts.signal,
+      },
     )
   }
 
@@ -1332,11 +1459,13 @@ export class OpsApiClient {
       },
       signal,
     )
-    if ((rpcResp as Record<string, unknown>)._non_json === true || (rpcResp.result === undefined && rpcResp.error === undefined)) {
+    const rawRpc = rpcResp as Record<string, unknown>
+    if (rawRpc._empty_body === true || rawRpc._non_json === true || (rpcResp.result === undefined && rpcResp.error === undefined)) {
+      const httpStatus = typeof rawRpc._http_status === 'number' ? rawRpc._http_status : 502
       throw new OpsApiError(
-        502,
-        'invalid_json_response',
-        `MCP tool ${toolName} returned truncated or non-JSON proxy response`,
+        httpStatus === 202 ? 202 : 502,
+        'unconfirmed_response',
+        `MCP tool ${toolName} returned empty, truncated, or unconfirmed proxy response (HTTP ${httpStatus})`,
         rpcResp,
       )
     }

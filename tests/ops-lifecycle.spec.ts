@@ -659,7 +659,8 @@ describe('Task 6: OpsWorkOrderSource full lifecycle (pool, messages, hold vs pau
     expect(afterRestart.runId).toBe('run-WO-20261214-301-r2-deadbeef')
     expect(afterRestart.roundNo).toBe(2)
     expect(h.log.dispatches.at(-1)!.body).toMatchObject({
-      reuse_existing: true,
+      reuse_existing: false,
+      initial_task: false,
       worker_suffix: 'W1',
       target_run_id: 'run-WO-20261214-301-r2-deadbeef',
       task_scope: '复核最新日志',
