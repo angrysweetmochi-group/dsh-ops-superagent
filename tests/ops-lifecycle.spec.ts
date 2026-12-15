@@ -25,7 +25,15 @@ interface MockOrder {
   is_demo: number
   active_hold?: { status: string; reason?: string } | null
   runs?: Array<Record<string, unknown>>
-  messages: Array<{ seq: number; sender_actor_id: string; sender_type: string; sender_name: string; text: string; created_at: string }>
+  messages: Array<{
+    seq: number
+    sender_actor_id: string
+    sender_type: string
+    sender_name: string
+    text: string
+    created_at: string
+    mentions?: Array<{ kind: string; id: string; display_name?: string }>
+  }>
 }
 
 describe('Task 6: OpsWorkOrderSource full lifecycle (pool, messages, hold vs pause, stop/restart, kb_summary)', () => {
@@ -311,7 +319,7 @@ describe('Task 6: OpsWorkOrderSource full lifecycle (pool, messages, hold vs pau
     }
   }
 
-  it('auto-dispatches open-pool work orders with #W1 (never master /claim or /join) and routes machine/human message deltas', async () => {
+  it('auto-dispatches open-pool work orders with lightweight ask-first prompt and enforces strict @mention-only trigger during polling', async () => {
     const h = await createHarness()
     h.orders.set('WO-20261214-101', {
       work_order_id: 'WO-20261214-101',
@@ -320,7 +328,7 @@ describe('Task 6: OpsWorkOrderSource full lifecycle (pool, messages, hold vs pau
       status: 'open',
       is_demo: 0,
       messages: [
-        { seq: 1, sender_actor_id: 'machine:019b', sender_type: 'machine', sender_name: '卷绕机007', text: '出现偏移报警', created_at: '2026-12-14T08:00:00Z' },
+        { seq: 1, sender_actor_id: 'machine:019b', sender_type: 'machine', sender_name: '卷绕机007', text: '出现偏移报警', created_at: '2026-12-14T08:00:00Z', mentions: [] },
       ],
     })
 
@@ -333,19 +341,56 @@ describe('Task 6: OpsWorkOrderSource full lifecycle (pool, messages, hold vs pau
     expect(ticketId).toBeTruthy()
     expect(h.started).toEqual([ticketId])
 
-    // Simulate assignment running, then a new machine follow-up message arrives
+    // Verify lightweight ask-first initial trigger prompt (no unsolicited full analysis)
     const ticket = h.store.tickets.get(ticketId)!
+    const originTrig = h.store.triggers.get(ticket.origin.triggerId)!
+    expect(originTrig.text).toContain('默认不要下载大文件')
+    expect(originTrig.text).toContain('@我')
+    expect(originTrig.text).toContain('orchestrator_report(state="waiting")')
+
+    // Ordinary non-mention chat messages MUST advance seq cursor WITHOUT waking the Worker
     h.engine.assignmentStarted(ticketId, ticket.assignments[0]!.id)
     h.orders.get('WO-20261214-101')!.messages.push({
       seq: 2,
       sender_actor_id: 'machine:019b',
       sender_type: 'machine',
       sender_name: '卷绕机007',
-      text: '已补充上传原图',
+      text: '已补充上传原图到共享区',
       created_at: '2026-12-14T08:01:00Z',
+      mentions: [],
+    }, {
+      seq: 3,
+      sender_actor_id: 'human:eng_a',
+      sender_type: 'human',
+      sender_name: '程庆宇',
+      text: '好的我先看下机台侧参数',
+      created_at: '2026-12-14T08:02:00Z',
+      mentions: [{ kind: 'machine', id: 'machine:019b', display_name: '卷绕机007' }],
     })
-    await h.controller.syncOnce()
-    expect(h.delivered).toContain(ticketId)
+    const syncedNormal = await h.controller.syncOnce()
+    expect(syncedNormal.messages).toBe(0)
+    expect(h.delivered).toEqual([])
+
+    // Explicit @mention of this Worker wakes it with context-catchup hint & immediately sends `working` heartbeat
+    const lease = h.leases.get('WO-20261214-101')!
+    h.orders.get('WO-20261214-101')!.messages.push({
+      seq: 4,
+      sender_actor_id: 'machine:019b',
+      sender_type: 'machine',
+      sender_name: '卷绕机007',
+      text: '@DSH SuperAgent #W1 请看下共享区刚传的原图',
+      created_at: '2026-12-14T08:03:00Z',
+      mentions: [{ kind: 'worker', id: lease.workerActorId, display_name: 'DSH SuperAgent #W1' }],
+    })
+    const syncedMention = await h.controller.syncOnce()
+    expect(syncedMention.messages).toBe(1)
+    expect(h.delivered).toEqual([ticketId])
+    expect(h.log.heartbeats.at(-1)!.body.activity_state).toBe('working')
+    const updatedTicket = h.store.tickets.get(ticketId)!
+    const latestTrigId = [...updatedTicket.inputs].reverse().find(i => i.kind === 'trigger')?.triggerId
+    const latestTrig = latestTrigId ? h.store.triggers.get(latestTrigId) : undefined
+    expect(latestTrig?.text).toContain('ops_get_work_order(after_seq=0)')
+    expect(latestTrig?.text).toContain('ops_download_file')
   })
 
   it('does NOT cancel in-flight turn on negotiated hold (checkpoints on idle), while immediately cancelling on agent.pause and waking on division_confirmed (Review Focus #3)', async () => {
@@ -688,5 +733,128 @@ describe('Task 6: OpsWorkOrderSource full lifecycle (pool, messages, hold vs pau
     })
     expect(h.leases.get('WO-20261214-301')!.removedFromOrder).toBe(true)
     expect(h.leases.listRestartEligible().some(r => r.woId === 'WO-20261214-301')).toBe(false)
+  })
+
+  it('handles real-time SSE agent.mentioned with polling dedup, idle standby/waiting_reply heartbeat transitions, and paused/stopped/bot guards', async () => {
+    const h = await createHarness()
+    h.orders.set('WO-20261215-001', {
+      work_order_id: 'WO-20261215-001',
+      folder_key: 'WO-20261215-001__PYCCD__张力日志问答协作',
+      issue_title: '张力日志问答协作',
+      stage: 'open',
+      status: 'open',
+      is_demo: 0,
+      messages: [
+        { seq: 1, sender_actor_id: 'machine:m01', sender_type: 'machine', sender_name: '卷绕机01', text: '张力偶发抖动', created_at: '2026-12-15T01:00:00Z', mentions: [] },
+      ],
+    })
+
+    await h.controller.syncOnce()
+    const ticketId = h.leases.ticketIdFor('WO-20261215-001')!
+    const lease = h.leases.get('WO-20261215-001')!
+    const ticket = h.store.tickets.get(ticketId)!
+    h.engine.assignmentStarted(ticketId, ticket.assignments[0]!.id)
+
+    // 1) Worker finishes turn with `waiting` report asking 发起人 -> handleWorkerIdle immediately sends `waiting_reply` heartbeat
+    h.engine.report(ticketId, { state: 'waiting', summary: '已向发起人提出2个澄清问题，等待 @ 回复' })
+    h.activeTurns.delete(ticketId)
+    await h.controller.handleWorkerIdle(ticketId)
+    expect(h.log.heartbeats.at(-1)!.body).toMatchObject({
+      activity_state: 'waiting_reply',
+      waiting_for: '发起人',
+    })
+
+    // Periodic heartbeat preserves `waiting_reply` while idle
+    await h.controller.sendActiveHeartbeats()
+    expect(h.log.heartbeats.at(-1)!.body).toMatchObject({
+      activity_state: 'waiting_reply',
+      waiting_for: '发起人',
+    })
+
+    // 2) Real-time SSE `agent.mentioned` (seq=5) wakes Worker immediately with `working` heartbeat
+    await h.controller.handleControlEvent({
+      seqId: 50,
+      event: 'agent.mentioned',
+      hubInstanceId: 'hub-mock',
+      envScope: 'prod',
+      runId: lease.runId,
+      workOrderId: 'WO-20261215-001',
+      commandId: '',
+      action: 'mention',
+      data: {
+        work_order_id: 'WO-20261215-001',
+        msg_id: 'msg-5',
+        seq: 5,
+        sender_id: 'human:eng_a',
+        sender_type: 'human',
+        sender_name: '程庆宇',
+        text: '@DSH SuperAgent #W1 结合刚才聊天和共享区日志给个判断',
+        target_worker_id: lease.workerActorId,
+        mentioned_id: lease.workerActorId,
+      },
+    })
+    expect(h.delivered).toHaveLength(1)
+    expect(h.log.heartbeats.at(-1)!.body.activity_state).toBe('working')
+
+    // 3) Subsequent 15s polling returning the SAME seq=5 MUST deduplicate (0 extra deliveries!)
+    h.orders.get('WO-20261215-001')!.messages.push({
+      seq: 5,
+      sender_actor_id: 'human:eng_a',
+      sender_type: 'human',
+      sender_name: '程庆宇',
+      text: '@DSH SuperAgent #W1 结合刚才聊天和共享区日志给个判断',
+      created_at: '2026-12-15T01:05:00Z',
+      mentions: [{ kind: 'worker', id: lease.workerActorId, display_name: 'DSH SuperAgent #W1' }],
+    })
+    const dupPoll = await h.controller.syncOnce()
+    expect(dupPoll.messages).toBe(0)
+    expect(h.delivered).toHaveLength(1)
+
+    // 4) Bot sender, wrong target_worker_id, and paused/stopped leases are strictly rejected on `agent.mentioned`
+    await h.controller.handleControlEvent({
+      seqId: 51,
+      event: 'agent.mentioned',
+      hubInstanceId: 'hub-mock',
+      envScope: 'prod',
+      runId: lease.runId,
+      workOrderId: 'WO-20261215-001',
+      commandId: '',
+      action: 'mention',
+      data: { work_order_id: 'WO-20261215-001', seq: 6, sender_id: 'bot:triage', sender_type: 'bot', sender_name: '分流', text: '@W1 ping', target_worker_id: lease.workerActorId },
+    })
+    await h.controller.handleControlEvent({
+      seqId: 52,
+      event: 'agent.mentioned',
+      hubInstanceId: 'hub-mock',
+      envScope: 'prod',
+      runId: lease.runId,
+      workOrderId: 'WO-20261215-001',
+      commandId: '',
+      action: 'mention',
+      data: { work_order_id: 'WO-20261215-001', seq: 7, sender_id: 'human:eng_a', sender_type: 'human', sender_name: '程庆宇', text: '@W2 ping', target_worker_id: 'worker:WO-20261215-001:W2' },
+    })
+    h.leases.updateControlState('WO-20261215-001', { status: 'paused' })
+    await h.controller.handleControlEvent({
+      seqId: 53,
+      event: 'agent.mentioned',
+      hubInstanceId: 'hub-mock',
+      envScope: 'prod',
+      runId: lease.runId,
+      workOrderId: 'WO-20261215-001',
+      commandId: '',
+      action: 'mention',
+      data: { work_order_id: 'WO-20261215-001', seq: 8, sender_id: 'human:eng_a', sender_type: 'human', sender_name: '程庆宇', text: '@W1 paused test', target_worker_id: lease.workerActorId },
+    })
+    expect(h.delivered).toHaveLength(1)
+
+    // 5) When active and idle without a `waiting` report (e.g., `progress` report), handleWorkerIdle sends `standby`
+    h.leases.updateControlState('WO-20261215-001', { status: 'active' })
+    h.engine.report(ticketId, { state: 'progress', summary: '单步核对完成' })
+    h.activeTurns.delete(ticketId)
+    await h.controller.handleWorkerIdle(ticketId)
+    expect(h.log.heartbeats.at(-1)!.body).toMatchObject({
+      activity_state: 'standby',
+      waiting_for: '',
+    })
   })
 })

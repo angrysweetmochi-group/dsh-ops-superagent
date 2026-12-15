@@ -21,7 +21,8 @@
 
 | 平台指令 / 事件 | 宿主行为 | Worker 行为 |
 |---|---|---|
-| `agent.invited` / 开放池新单 | 跳过平台级 BUG 单（`source_app=平台BUG反馈箱` / `bug_dispatch:`）；签发 `opsworker_...`（`#W1`）并**立即发送首次心跳**（后续每 45 秒保活），使工作台即刻变绿 `active` | 唤醒专属 Worker，读取工单与附件开始排查 |
+| `agent.invited` / 开放池新单 | 跳过平台级 BUG 单（`source_app=平台BUG反馈箱` / `bug_dispatch:`）；签发 `opsworker_...`（`#W1`）并立即发 `working` 心跳；入单后仅投递轻量先问后做提示，回合结束 `handleWorkerIdle` 1 秒内切回蓝色 `standby` / `waiting_reply` 待命心跳（后续每 45 秒保活） | 轻量读 `ops_get_work_order(after_seq=0)`，缺信息则简短提问并提示「回复时 `@我`」，立刻 `waiting` 休眠，不擅自下载大文件或跑 F2 |
+| 严格 `@` 触发（`agent.mentioned` SSE + 15s 轮询 `msg.mentions` 双路去重） | 普通对话推进 `lastSeqByWo` 但**绝不唤醒**；仅当 `mentions` 命中当前活跃 Worker / `bot:resolver` 且发送方为人类/机台时去重投递并立刻上报 `working` 心跳 | 唤醒后先调 `ops_get_work_order(after_seq=0)` 补读休眠期间全部普通对话与共享区文件，按需 `ops_download_file` / F2 响应本轮指令后即刻回到蓝色待命态 |
 | 协商挂起（`active_hold`） | 等待当前分析轮自然结束后置为挂起并归档上下文，释放槽位 | 完成本轮回复后立刻 `orchestrator_report(state="waiting")` 并退出 |
 | 硬暂停（`agent.pause` / `pause_unconfirmed`） | 立即取消正在运行的轮次并终止残留后台作业，存盘并回执 `ack(paused)`；若返回 `409 stop_takes_precedence` 自动升级为 `ack(stopped)` | 暂停进展上报、产物上传与 F2 调用直至平台恢复 |
 | 分工恢复（`agent.division_confirmed`） | 更新本地 `division_version`、**立即发送恢复后首次心跳**，将 `agent_task` / `human_task` 投递给原 Worker | 读取最新分工与版本号继续排查（`409 division_version_conflict` 自动对齐） |

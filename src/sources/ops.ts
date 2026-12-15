@@ -11,17 +11,19 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { z } from 'zod'
 import {
   key,
+  latestReport,
   liveTicket,
   type EngineForSources,
   type EngineForPeople,
   type OutboundMessage,
+  type Ticket,
   type Trigger,
 } from '../core/index.ts'
 import type { Store } from '../app/store.ts'
 import { workerSessionId } from '../executor/dsh.ts'
 import { resolveWorkOrderFolderName } from '../infra/environment.ts'
 import { KV } from '../kv.ts'
-import { OpsApiError, type BotWsEvent, type ControlEventEnvelope, type OpsApiClient } from '../ops/client.ts'
+import { OpsApiError, type BotWsEvent, type ControlEventEnvelope, type OpsApiClient, type WorkerActivityState } from '../ops/client.ts'
 import type { ContextArchiver } from '../ops/context-archive.ts'
 import type { WorkerLeaseManager } from '../ops/leases.ts'
 import { health, sourceContext, type SourceContext } from './host.ts'
@@ -49,6 +51,45 @@ export function isPlatformBugOrder(row: Record<string, unknown>): boolean {
   return app === '平台BUG反馈箱' || extRef.startsWith('bug_dispatch:')
 }
 
+/** Lightweight ask-first initial trigger prompt (dialogue-driven, strict @mention mode). */
+function buildInitialIntakePrompt(woId: string, title: string): string {
+  return `已接入工单 ${woId}（${title}）。请先轻量调用 ops_get_work_order(after_seq=0) 阅读标题、描述、已有对话与共享区文件清单（默认不要下载大文件、不要主动调用 F2 工具、不要做长篇全量分析）。若工单未给出明确可执行指令或缺少现场关键信息，请用 ops_post_message 发一条简短回复，向发起人/工程师提出 1~3 个澄清问题并提示「需要我协助请在回复中 @我」，然后立刻调用 orchestrator_report(state="waiting") 进入待命休眠。`
+}
+
+function buildMentionTriggerPrompt(senderName: string, senderType: string, seq: number, text: string): string {
+  return [
+    `[收到 @ 触发 | 发送人：${senderName}(${senderType || 'human'}) | seq=${seq}]`,
+    text,
+    '（提示：休眠期间工单内可能已有新的普通对话或共享区文件，请先调用 ops_get_work_order(after_seq=0) 查看最新完整对话历史与共享区文件清单，按需用 ops_download_file 取件后再答复。）',
+  ].join('\n')
+}
+
+function resolveIdleHeartbeatActivity(ticket?: Ticket): {
+  activityState: WorkerActivityState
+  waitingFor: string
+  actionText: string
+} {
+  const report = ticket ? latestReport(ticket) : undefined
+  if (report?.state === 'waiting') {
+    const summary = String(report.summary ?? '')
+    const waitingFor = /发起人|机台/.test(summary)
+      ? '发起人'
+      : /工程师/.test(summary)
+        ? '工程师'
+        : '发起人'
+    return {
+      activityState: 'waiting_reply',
+      waitingFor,
+      actionText: `已回复工单并等待${waitingFor}反馈（回复时 @我 即可继续）`,
+    }
+  }
+  return {
+    activityState: 'standby',
+    waitingFor: '',
+    actionText: 'DSH Worker 在线待命（聊天中 @我 即可触发响应）',
+  }
+}
+
 export interface OpsControllerHost {
   readonly store: Pick<Store, 'get' | 'set' | 'delete' | 'keys' | 'tickets' | 'atomic'>
   readonly engine: Pick<EngineForSources, 'dispatchDirect' | 'deliverDirect' | 'wakeForSummary'> & Pick<EngineForPeople, 'stopTicket'>
@@ -71,6 +112,7 @@ export class OpsWorkOrderController {
   private readonly activeHolds = new Map<string, string>()
   private readonly ackedCommands = new Set<string>()
   private readonly inFlightCommands = new Set<string>()
+  private readonly deliveredMentionSeqs = new Set<string>()
   private readonly inflightWo = new Set<string>()
   private readonly woLocks = new Map<string, Promise<unknown>>()
 
@@ -207,7 +249,7 @@ export class OpsWorkOrderController {
         woId,
         opts.actorId || 'ops-platform',
         opts.human ?? true,
-        initialText || `新工单 ${woId}：${title}。请调用 ops_get_work_order 获取完整上下文并开始处理。`,
+        initialText || buildInitialIntakePrompt(woId, title),
         new Date().toISOString(),
         { dispatch: true },
       )
@@ -253,8 +295,11 @@ export class OpsWorkOrderController {
       } else {
         this.host.leases.bindTicket(woId, ticket.id, 'work')
       }
-      // Immediately send initial liveness heartbeat so workbench transitions from `waiting_executor` -> green `active`.
-      await this.sendHeartbeat(woId, 'DSH Worker 已接单上线，正在读取工单上下文', 'DSH-Worker', woId, opts.signal)
+      // Immediately send initial liveness heartbeat (`working` while lightweight intake runs; `handleWorkerIdle` flips to `standby`/`waiting_reply` as soon as the turn ends).
+      await this.sendHeartbeat(woId, 'DSH Worker 已接入工单，正在轻量读取上下文', 'DSH-Worker', woId, opts.signal, {
+        activityState: 'working',
+        waitingFor: '',
+      })
       return {
         woId,
         ticketId: ticket.id,
@@ -300,7 +345,7 @@ export class OpsWorkOrderController {
           const res = await this.ensureDispatchedWorkOrder(
             woId,
             title,
-            `开放池新工单 ${woId}（${title}）。请调用 ops_get_work_order 拉取完整信息与附件，开始排查并直接通过 ops_post_message 汇报进展。`,
+            buildInitialIntakePrompt(woId, title),
             { folderKey: String(item.folder_key ?? '').trim() || undefined, signal },
           )
           if (res.created) dispatched++
@@ -336,6 +381,7 @@ export class OpsWorkOrderController {
     toolName = 'DSH-Worker',
     targetName = '',
     signal?: AbortSignal,
+    activity?: { activityState?: WorkerActivityState; waitingFor?: string },
   ): Promise<boolean> {
     const lease = this.host.leases.get(woId)
     if (!lease || lease.workerRole !== 'worker' || lease.status !== 'active' || !lease.runId || !lease.workerToken) {
@@ -344,7 +390,13 @@ export class OpsWorkOrderController {
     try {
       await this.host.leases.clientFor(woId).reportHeartbeat(
         lease.runId,
-        { action_text: actionText, tool_name: toolName, target_name: targetName || woId },
+        {
+          action_text: actionText,
+          tool_name: toolName,
+          target_name: targetName || woId,
+          ...(activity?.activityState ? { activity_state: activity.activityState } : {}),
+          ...(activity?.waitingFor !== undefined ? { waiting_for: activity.waitingFor } : {}),
+        },
         signal,
       )
       return true
@@ -374,18 +426,22 @@ export class OpsWorkOrderController {
     }
   }
 
-  /** Sends periodic liveness heartbeats (45s cadence < 120s server threshold) for all active Worker leases. */
+  /** Sends periodic liveness heartbeats (45s cadence < 120s server threshold) with accurate `working` / `standby` / `waiting_reply` activity state. */
   async sendActiveHeartbeats(signal?: AbortSignal): Promise<number> {
     let sent = 0
     for (const lease of this.host.leases.listActive()) {
       if (lease.workerRole !== 'worker' || lease.status !== 'active' || !lease.runId || !lease.workerToken) continue
       const running = this.host.isTurnRunning(lease.ticketId)
+      const idleActivity = running
+        ? { activityState: 'working' as const, waitingFor: '', actionText: 'DSH Worker 正在响应 @ 指令' }
+        : resolveIdleHeartbeatActivity(this.host.store.tickets.get(lease.ticketId))
       const ok = await this.sendHeartbeat(
         lease.woId,
-        running ? 'DSH Worker 正在执行分析任务' : 'DSH Worker 在线待命（等待新消息或指令）',
+        idleActivity.actionText,
         'DSH-Worker',
         lease.woId,
         signal,
+        { activityState: idleActivity.activityState, waitingFor: idleActivity.waitingFor },
       )
       if (ok) sent++
     }
@@ -509,45 +565,75 @@ export class OpsWorkOrderController {
       : Array.isArray(detail.messages)
         ? (detail.messages as Array<Record<string, unknown>>)
         : []
-    let maxSeq = this.host.store.get(KV.ops.lastSeqByWo(woId)) ?? 0
-    let deliveredCount = 0
-    for (const msg of rawMessages) {
-      const seq = Number(msg.seq ?? 0)
-      if (!Number.isFinite(seq) || seq <= maxSeq) continue
-      maxSeq = seq
-      const senderId = String(msg.sender_actor_id ?? msg.sender_id ?? '').trim()
-      const senderType = String(msg.sender_type ?? '').trim().toLowerCase()
-      const text = String(msg.text ?? msg.content ?? '').trim()
-      if (!text) continue
-      // Never feed our own Worker's messages or master bot's own messages back as Triggers
-      if (senderId === workerActorId || senderId === 'bot:resolver' || senderId.startsWith(`worker:${woId}:`)) continue
-      const senderName = String(msg.sender_name ?? senderId ?? '用户').trim()
-      const isHuman = senderType !== 'bot' && senderType !== 'system'
-      const trig = this.buildTrigger(
-        key('ops', 'msg', woId, String(seq)),
-        woId,
-        senderId || senderName,
-        isHuman,
-        `[${senderName}] ${text}`,
-        String(msg.created_at ?? new Date().toISOString()),
-        { seq, senderType, senderName },
+    return this.withWoLock(woId, async () => {
+      const freshLease = this.host.leases.get(woId)
+      const canTrigger = Boolean(
+        freshLease
+        && freshLease.status === 'active'
+        && freshLease.workerRole === 'worker'
+        && !freshLease.adminOverrideStopped
+        && !freshLease.removedFromOrder,
       )
-      const ticket = this.host.store.tickets.get(ticketId)
-      if (ticket && liveTicket(ticket)) {
-        this.host.engine.deliverDirect(ticketId, trig)
-        deliveredCount++
+      let maxSeq = this.host.store.get(KV.ops.lastSeqByWo(woId)) ?? 0
+      let deliveredCount = 0
+      for (const msg of rawMessages) {
+        const seq = Number(msg.seq ?? 0)
+        if (!Number.isFinite(seq) || seq <= maxSeq) continue
+        maxSeq = seq
+        if (!canTrigger) continue
+        const senderId = String(msg.sender_actor_id ?? msg.sender_id ?? '').trim()
+        const senderType = String(msg.sender_type ?? '').trim().toLowerCase()
+        const text = String(msg.text ?? msg.content ?? '').trim()
+        if (!text) continue
+        // Never feed bot/system messages or our own Worker/master messages back as Triggers
+        if (senderType === 'bot' || senderType === 'system') continue
+        if (senderId === workerActorId || senderId === 'bot:resolver' || senderId.startsWith(`worker:${woId}:`)) continue
+        // Strict @mention-only trigger: ordinary chat messages NEVER wake the Worker
+        const mentions = Array.isArray(msg.mentions) ? (msg.mentions as Array<Record<string, unknown>>) : []
+        const isMentionedMe = mentions.some(m => {
+          const mid = String(m.id ?? '').trim()
+          return mid === workerActorId || mid === 'bot:resolver'
+        })
+        if (!isMentionedMe) continue
+        const dedupKey = `${woId}:${seq}`
+        if (this.deliveredMentionSeqs.has(dedupKey)) continue
+        const senderName = String(msg.sender_name ?? senderId ?? '用户').trim()
+        const trig = this.buildTrigger(
+          key('ops', 'mention', woId, String(seq)),
+          woId,
+          senderId || senderName,
+          true,
+          buildMentionTriggerPrompt(senderName, senderType, seq, text),
+          String(msg.created_at ?? new Date().toISOString()),
+          { seq, senderType, senderName, mentioned: true },
+        )
+        const ticket = this.host.store.tickets.get(ticketId)
+        if (ticket && liveTicket(ticket)) {
+          this.deliveredMentionSeqs.add(dedupKey)
+          this.host.engine.deliverDirect(ticketId, trig, 'mention_only')
+          deliveredCount++
+        }
       }
-    }
-    if (maxSeq > (this.host.store.get(KV.ops.lastSeqByWo(woId)) ?? 0)) {
-      this.host.store.set(KV.ops.lastSeqByWo(woId), maxSeq)
-    }
-    return deliveredCount
+      if (maxSeq > (this.host.store.get(KV.ops.lastSeqByWo(woId)) ?? 0)) {
+        this.host.store.set(KV.ops.lastSeqByWo(woId), maxSeq)
+      }
+      if (deliveredCount > 0) {
+        await this.sendHeartbeat(woId, '收到 @ 指令，正在读取最新上下文并响应', 'DSH-Worker', woId, signal, {
+          activityState: 'working',
+          waitingFor: '',
+        })
+      }
+      return deliveredCount
+    })
   }
 
   /**
    * Invoked by `DshExecutor` whenever a Worker session naturally transitions to `idle`.
-   * If the order is in negotiated `hold`, kills any lingering `ctx.jobs` and uploads a real
-   * `snapshotEvents()` checkpoint (`checkpoint_reason='hold'`) once per hold cycle.
+   * 1) Runs any deferred post-archive workspace cleanup.
+   * 2) If the order is in negotiated `hold`, kills any lingering `ctx.jobs` and uploads a real
+   *    `snapshotEvents()` checkpoint (`checkpoint_reason='hold'`) once per hold cycle.
+   * 3) Immediately sends a `standby` / `waiting_reply` heartbeat so the workbench switches from green
+   *    `响应中` back to blue `待命中 · @触发` within 1 second (no waiting for the 45s timer).
    */
   async handleWorkerIdle(ticketId: string, signal?: AbortSignal): Promise<void> {
     const woId = this.host.leases.woIdFor(ticketId)
@@ -559,8 +645,17 @@ export class OpsWorkOrderController {
         this.host.store.delete(KV.ops.pendingWorkspaceCleanupByWo(woId))
       }
       const holdSig = this.activeHolds.get(woId)
-      if (!holdSig) return
-      await this.checkpointNegotiatedHoldInner(woId, ticketId, holdSig, signal)
+      if (holdSig) {
+        await this.checkpointNegotiatedHoldInner(woId, ticketId, holdSig, signal)
+      }
+      const lease = this.host.leases.get(woId)
+      if (lease && lease.workerRole === 'worker' && lease.status === 'active' && !this.host.isTurnRunning(ticketId)) {
+        const idle = resolveIdleHeartbeatActivity(this.host.store.tickets.get(ticketId))
+        await this.sendHeartbeat(woId, idle.actionText, 'DSH-Worker', woId, signal, {
+          activityState: idle.activityState,
+          waitingFor: idle.waitingFor,
+        })
+      }
     })
   }
 
@@ -751,7 +846,7 @@ export class OpsWorkOrderController {
       await this.ensureDispatchedWorkOrder(
         woId,
         title,
-        `工程师已邀请接入工单 ${woId}（${title}）。请调用 ops_get_work_order 拉取工单详情、附件与已有协作记录并开始处理。`,
+        buildInitialIntakePrompt(woId, title),
         {
           actorId: String(ev.data.invited_by ?? 'engineer'),
           human: true,
@@ -760,6 +855,61 @@ export class OpsWorkOrderController {
           signal,
         },
       )
+      return
+    }
+
+    if (ev.event === 'agent.mentioned') {
+      await this.withWoLock(woId, async () => {
+        const lease = this.host.leases.get(woId)
+        const ticketId = lease?.ticketId ?? this.host.leases.ticketIdFor(woId)
+        if (!lease || !ticketId) return
+        if (lease.status !== 'active' || lease.workerRole !== 'worker' || lease.adminOverrideStopped || lease.removedFromOrder) return
+
+        const senderId = String(ev.data.sender_id ?? ev.data.sender_actor_id ?? '').trim()
+        const senderType = String(ev.data.sender_type ?? '').trim().toLowerCase()
+        const senderName = String(ev.data.sender_name ?? senderId ?? '用户').trim()
+        const text = String(ev.data.text ?? ev.data.content ?? '').trim()
+        const seq = Number(ev.data.seq ?? 0)
+        const targetWorkerId = String(ev.data.target_worker_id ?? ev.data.mentioned_id ?? '').trim()
+
+        if (!text) return
+        if (senderType === 'bot' || senderType === 'system') return
+        if (senderId === lease.workerActorId || senderId === 'bot:resolver' || senderId.startsWith(`worker:${woId}:`)) return
+        if (targetWorkerId && targetWorkerId !== 'bot:resolver' && targetWorkerId !== lease.workerActorId) return
+
+        const prevSeq = this.host.store.get(KV.ops.lastSeqByWo(woId)) ?? 0
+        const dedupKey = seq > 0 ? `${woId}:${seq}` : `${woId}:msg:${String(ev.data.msg_id ?? ev.seqId ?? Date.now())}`
+        if (this.deliveredMentionSeqs.has(dedupKey)) return
+        if (Number.isFinite(seq) && seq > 0 && seq <= prevSeq) return
+
+        const ticket = this.host.store.tickets.get(ticketId)
+        if (!ticket || !liveTicket(ticket)) return
+
+        const trig = this.buildTrigger(
+          key('ops', 'mention', woId, seq > 0 ? String(seq) : String(ev.data.msg_id ?? ev.seqId ?? Date.now())),
+          woId,
+          senderId || senderName,
+          true,
+          buildMentionTriggerPrompt(senderName, senderType, Number.isFinite(seq) ? seq : 0, text),
+          String(ev.data.created_at ?? new Date().toISOString()),
+          {
+            seq: Number.isFinite(seq) ? seq : 0,
+            msgId: String(ev.data.msg_id ?? ''),
+            senderType,
+            senderName,
+            mentioned: true,
+          },
+        )
+        this.deliveredMentionSeqs.add(dedupKey)
+        if (Number.isFinite(seq) && seq > prevSeq) {
+          this.host.store.set(KV.ops.lastSeqByWo(woId), seq)
+        }
+        this.host.engine.deliverDirect(ticketId, trig, 'mention_only')
+        await this.sendHeartbeat(woId, '收到 @ 指令，正在读取最新上下文并响应', 'DSH-Worker', woId, signal, {
+          activityState: 'working',
+          waitingFor: '',
+        })
+      })
       return
     }
 
@@ -888,8 +1038,11 @@ export class OpsWorkOrderController {
         const nextDiv = ev.divisionVersion ?? Number(ev.data.division_version ?? lease.divisionVersion + 1)
         if (lease.status === 'active' && nextDiv <= lease.divisionVersion) return
         this.host.leases.updateControlState(woId, { status: 'active', divisionVersion: nextDiv })
-        // Section 4.4: server resets `executor_acked_at = NULL` on /division resume; send immediate heartbeat so card turns green.
-        await this.sendHeartbeat(woId, `已确认分工 (v${nextDiv})，恢复分析执行`, 'DSH-Worker', woId, signal)
+        // Section 4.4: server resets `executor_acked_at = NULL` on /division resume; send immediate `working` heartbeat so card turns green.
+        await this.sendHeartbeat(woId, `已确认分工 (v${nextDiv})，恢复响应`, 'DSH-Worker', woId, signal, {
+          activityState: 'working',
+          waitingFor: '',
+        })
         const agentTask = String(ev.data.agent_task ?? '').trim()
         const humanTask = String(ev.data.human_task ?? '').trim()
         const divisionText = String(ev.data.division_text ?? ev.data.note ?? '').trim()
@@ -958,15 +1111,24 @@ export class OpsWorkOrderController {
           if (ev.divisionVersion && ev.divisionVersion > renewed.divisionVersion) {
             this.host.leases.updateControlState(woId, { divisionVersion: ev.divisionVersion })
           }
-          // Section 6.3 step 4: immediately report liveness heartbeat on new run_id so workbench switches from `waiting_executor` -> green `active`.
-          await this.sendHeartbeat(woId, agentTask ? `新一轮任务已拉起：${agentTask}` : '新一轮 Worker 已续签上线', 'DSH-Worker', woId, signal)
+          // Section 6.3 step 4: immediately report `working` heartbeat on new run_id so workbench switches from `waiting_executor` -> green `active`.
+          await this.sendHeartbeat(
+            woId,
+            agentTask ? `新一轮任务已拉起：${agentTask}` : '新一轮 Worker 已续签上线',
+            'DSH-Worker',
+            woId,
+            signal,
+            { activityState: 'working', waitingFor: '' },
+          )
 
           const wakeLines = [
             `工程师 ${restartedByName} 已重新拉起本工单 Worker（#${renewed.workerSuffix}${roundNo ? ` · 第 ${roundNo} 轮` : ''}，新租约已续签，run_id=${renewed.runId}${prevRunId ? `，接续自 ${prevRunId}` : ''}）。`,
             agentTask ? `本轮 Agent 任务范围：${agentTask}` : '',
             humanTask ? `本轮工程师分工：${humanTask}` : '',
             reason ? `重拉说明：${reason}` : '',
-            '请先调用 ops_get_work_order 核对最新工单状态与分工后继续处理。',
+            agentTask
+              ? '请先调用 ops_get_work_order(after_seq=0) 核对最新对话与共享区文件清单；若上述任务范围已明确给出具体步骤请直接按步协助，完成后立即回复并调用 orchestrator_report(state="waiting") 回到待命态等待 @ 指令。'
+              : '请轻量调用 ops_get_work_order(after_seq=0) 核对最新上下文后简短回复并调用 orchestrator_report(state="waiting") 进入待命态，等待人工在对话中 @我 下达具体指令。',
           ].filter(Boolean).join('\n')
 
           const trig = this.buildTrigger(
@@ -997,7 +1159,9 @@ export class OpsWorkOrderController {
                 `工程师 ${restartedByName} 已重新拉起工单 ${woId}（#${suffix}${roundNo ? ` · 第 ${roundNo} 轮` : ''}，run_id=${targetRunId}${prevRunId ? `，接续自 ${prevRunId}` : ''}）。`,
                 agentTask ? `本轮 Agent 任务范围：${agentTask}` : '',
                 humanTask ? `本轮工程师分工：${humanTask}` : '',
-                '请调用 ops_get_work_order 拉取最新上下文并开始处理。',
+                agentTask
+                  ? '请先调用 ops_get_work_order(after_seq=0) 核对最新对话与共享区文件清单；若任务范围明确请先执行该步骤，完成后简短汇报并进入待命等待 @ 指令。'
+                  : '请轻量调用 ops_get_work_order(after_seq=0) 核对最新上下文后简短回复并进入待命态，等待人工在对话中 @我 下达具体指令。',
               ].filter(Boolean).join('\n'),
               {
                 actorId: restartedBy,
@@ -1069,7 +1233,7 @@ export class OpsWorkOrderController {
         await this.ensureDispatchedWorkOrder(
           woId,
           title,
-          `新工单 ${woId}（${title}）已创建。请调用 ops_get_work_order 拉取完整信息并开始排查。`,
+          buildInitialIntakePrompt(woId, title),
           { folderKey: String(ev.data.folder_key ?? '').trim() || undefined, signal },
         )
       } catch (error) {

@@ -7,6 +7,7 @@ import { basename, extname } from 'node:path'
 
 export const AGENT_KIT_PROTOCOL_VERSION = '2'
 export type EnvScope = 'prod' | 'demo'
+export type WorkerActivityState = 'working' | 'standby' | 'waiting_reply'
 export type F2Action = 'access' | 'software' | 'search' | 'describe' | 'call' | 'read'
 
 /** Structured HTTP/protocol error returned by ops-platform-v3 API endpoints. */
@@ -372,6 +373,8 @@ export class OpsApiClient {
       action_text?: string
       tool_name?: string
       target_name?: string
+      activity_state?: WorkerActivityState
+      waiting_for?: string
     } = {},
     signal?: AbortSignal,
   ) {
@@ -380,6 +383,8 @@ export class OpsApiClient {
         action_text: (payload.action_text ?? '').slice(0, 400),
         tool_name: (payload.tool_name ?? 'DSH-Worker').slice(0, 80),
         target_name: (payload.target_name ?? '').slice(0, 200),
+        ...(payload.activity_state ? { activity_state: payload.activity_state } : {}),
+        ...(payload.waiting_for !== undefined ? { waiting_for: payload.waiting_for.slice(0, 80) } : {}),
       },
       signal,
     })
