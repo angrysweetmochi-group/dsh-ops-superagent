@@ -34,7 +34,7 @@
 
 在 `src/app/tools/ops-worker.ts` 中直接注册到每个工单 Worker 的作用域内，自动注入当前 `work_order_id`、`opsworker_...` 租约与 `division_version`：
 
-- **16 个工单协作、Checklist、计划表与归档工具**：`ops_get_work_order`、`ops_download_file`、`ops_post_message`、`ops_report_progress`、`ops_upload_artifact`、`ops_update_summary`、`ops_ack_control`、`ops_get_run_state`、`ops_archive_context`、`ops_submit_knowledge_summary`、`ops_checklist_item_create`、`ops_checklist_item_update`、`ops_checklist_item_delete`、`ops_plan_item_create`、`ops_plan_item_update`、`ops_plan_item_delete`。
+- **16 个工单协作、Checklist、计划表与归档工具**：`ops_get_work_order`、`ops_download_file`、`ops_post_message`、`ops_report_progress`、`ops_upload_artifact`（全文件类型/不限体积，>8 MiB 自动走 100 MiB 流式分片续传 + 实时进度条，默认直出工单聊天）、`ops_update_summary`、`ops_ack_control`、`ops_get_run_state`、`ops_archive_context`、`ops_submit_knowledge_summary`、`ops_checklist_item_create`、`ops_checklist_item_update`、`ops_checklist_item_delete`、`ops_plan_item_create`、`ops_plan_item_update`、`ops_plan_item_delete`。
 - **6 个 F2 现场机台只读工具**：`f2_machine_get_access`、`f2_machine_list_software`、`f2_machine_search_tools`、`f2_machine_describe_tool`、`f2_machine_call_tool`、`f2_machine_get_result`。
   - 仅允许在 `envScope === 'prod'` 且 `https://` 地址下执行（fail-closed）；
   - 严格校验 `division_version` 与暂停/停止状态，所有返回体统一附加 `_untrusted_diagnostic_data: true`。

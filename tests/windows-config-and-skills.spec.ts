@@ -407,11 +407,17 @@ describe('Task 5: 16 native ops/F2 Worker tools, external MCP/Skill pass-through
     expect(submitted.some(s => s.url.includes('/files/fb-1/download?rel_path=cam1%2Fng_01.png'))).toBe(true)
 
     // ops_upload_artifact & ops_report_progress & ops_update_summary & ops_archive_context
+    const sampleCase = join(workDir, 'site_pack.pyccdcase')
+    writeFileSync(sampleCase, Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x01, 0x02]))
     await byName.get('ops_upload_artifact')!.execute({ file_path: sampleImg, artifact_role: 'compare_image', compare_label: '偏移对比' }, execCtx)
+    await byName.get('ops_upload_artifact')!.execute({ file_path: sampleCase, note: 'PyCCD 现场复现包' }, execCtx)
+    await byName.get('ops_upload_artifact')!.execute({ file_path: sampleCase, artifact_role: 'package', post_to_chat: false }, execCtx)
     await byName.get('ops_report_progress')!.execute({ action_text: '校验相机基准', step: 1, total: 3 }, execCtx)
     await byName.get('ops_update_summary')!.execute({ verified_facts: '基准线偏移 1.2mm', next_step: '现场校准后复测' }, execCtx)
     await byName.get('ops_archive_context')!.execute({ checkpoint_reason: 'hold', context_summary: '阶段检查点' }, execCtx)
-    expect(submitted.some(s => s.url.includes('/artifact') && s.body.artifact_role === 'compare_image')).toBe(true)
+    expect(submitted.some(s => s.url.includes('/artifact') && s.body.artifact_role === 'compare_image' && s.body.post_to_chat === true)).toBe(true)
+    expect(submitted.some(s => s.url.includes('/artifact') && s.body.filename === 'site_pack.pyccdcase' && s.body.artifact_role === 'file' && s.body.post_to_chat === true && String(s.body.data_url).startsWith('data:application/octet-stream;base64,'))).toBe(true)
+    expect(submitted.some(s => s.url.includes('/artifact') && s.body.filename === 'site_pack.pyccdcase' && s.body.artifact_role === 'package' && s.body.post_to_chat === false)).toBe(true)
     expect(submitted.some(s => s.url.includes('/worker-context') && s.body.checkpoint_reason === 'hold')).toBe(true)
 
     // F2 request_id schema rejects invalid colon character before hitting broker

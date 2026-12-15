@@ -14,7 +14,7 @@ description: 工单协作平台（ops-platform-v3）聊天驱动 @ 精准触发�
    - 已有共享区照片通过 `attachments: [{batch_id, rel_path}]` 直接引用，本机新生成的参考图通过 `image_paths` 自动编码上传（单次 ≤6 张、单图 ≤15 MB）；写完后在聊天中简洁回报并立刻回待命态。
 5. **直接发言与按需进度汇报**：
    - 对工程师与机台的说明仅走 `ops_post_message`（简洁明确、不刷屏、绝不编造）；
-   - 仅在明确执行多步分析时按需调用 `ops_report_progress` 上报进度；标注图或对比图通过 `ops_upload_artifact` 上传；
+   - 仅在明确执行多步分析时按需调用 `ops_report_progress` 上报进度；上传任意类型/任意大小的本地文件、`.pyccdcase` 现场包、大原图或标注对比图统一走 `ops_upload_artifact`（超过 8 MiB 自动走 100 MiB 分片流式上传并在工作台实时展示进度条，完成后默认直出聊天消息与共享区）；
    - `orchestrator_report` 仅用于内部状态收敛与释放并发槽位（回合结束宿主会立即上报蓝色 `standby` / `waiting_reply` 待命心跳）。
 6. **F2 现场机台工具铁律**：
    - 仅在 `prod` 正式环境、`https://` 通道且存在明确排查需要时可用；

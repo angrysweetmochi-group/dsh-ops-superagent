@@ -317,26 +317,29 @@ export function opsWorkerTools(host: OpsWorkerToolsHost, ticket: Ticket): Tool[]
 
     tool({
       name: 'ops_upload_artifact',
-      description: '上传本地生成的图像产物（仅支持 PNG/JPEG/WebP/GIF/BMP/SVG 标注图或分析图）到本工单文件区与进度卡片。',
+      description: '上传任意类型、任意大小的本地文件或图片到本工单（无单文件上限，支持 1.3 GB+ 工业原图、.pyccdcase 现场包、日志、压缩包、报告与标注图；超过 8 MiB 自动按 100 MiB 流式分片上传并在工作台/机台端 Agent 卡片实时显示进度条，完成后默认直出工单聊天消息并归档到共享文件）。',
       schema: z.object({
-        file_path: z.string().min(1).describe('本地图片文件绝对路径（PNG/JPEG/WebP/GIF/BMP/SVG）'),
-        artifact_role: z.enum(['compare_image', 'analysis_artifact']).default('compare_image').describe('产物角色：compare_image 或 analysis_artifact'),
-        source_batch_id: z.string().max(80).optional().describe('可选原图批次 ID'),
-        compare_label: z.string().max(80).optional().describe('展示标签'),
-        note: z.string().max(400).optional().describe('产物说明'),
+        file_path: z.string().min(1).describe('本地文件绝对路径（任意类型、任意大小：图片、.pyccdcase、.tiff、.zip、.log、.pdf、.md、.json 等）'),
+        artifact_role: z.enum(['compare_image', 'analysis_artifact', 'file', 'package', 'report', 'log', 'attachment', 'raw_input']).optional().describe('产物角色（省略时图片默认 compare_image，非图片默认 file）'),
+        source_batch_id: z.string().max(80).optional().describe('可选原图/源批次 ID'),
+        compare_label: z.string().max(120).optional().describe('展示标签'),
+        note: z.string().max(400).optional().describe('文件/产物说明'),
+        post_to_chat: z.boolean().default(true).optional().describe('是否同步在工单会话中发出带附件/缩略图的消息（默认 true）'),
       }).strict(),
       execute: async (args, signal) => {
         const lease = requireLease(host, woId)
-        assertActiveWorkRun(lease, '上传分析产物')
+        assertActiveWorkRun(lease, '上传工单文件或产物')
         try {
           return await host.leases.clientFor(woId).uploadArtifact(
             lease.runId,
             args.file_path,
             {
+              workOrderId: woId,
               artifactRole: args.artifact_role,
               sourceBatchId: args.source_batch_id,
               compareLabel: args.compare_label,
               note: args.note,
+              postToChat: args.post_to_chat ?? true,
               divisionVersion: lease.divisionVersion,
             },
             signal,

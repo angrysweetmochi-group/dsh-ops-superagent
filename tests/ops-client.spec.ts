@@ -1,7 +1,10 @@
 /** Task 3 tests: OpsApiClient REST, SSE env_scope guard, F2 HTTPS+prod guard, and native /bots/ws handshake. */
 import { createHash } from 'node:crypto'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer, type IncomingMessage, type Server } from 'node:http'
 import type { Socket } from 'node:net'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { OpsApiClient, OpsApiError, extractControlEvent, parseSseLines, type BotWsEvent } from '../src/ops/client.ts'
 
@@ -49,12 +52,14 @@ function decodeWsFrames(buffer: Buffer): { messages: string[]; rest: Buffer } {
 describe('OpsApiClient REST, SSE, F2 guards, and /bots/ws', () => {
   const servers: Server[] = []
   const sockets: Socket[] = []
+  const tempDirs: string[] = []
   afterEach(async () => {
     for (const sock of sockets.splice(0)) sock.destroy()
     for (const s of servers.splice(0)) {
       s.closeAllConnections?.()
       await new Promise<void>(resolve => s.close(() => resolve()))
     }
+    for (const d of tempDirs.splice(0)) rmSync(d, { recursive: true, force: true })
   })
 
   async function startServer(
@@ -206,5 +211,248 @@ describe('OpsApiClient REST, SSE, F2 guards, and /bots/ws', () => {
     expect(events[0]!.eventId).toBe(77)
     expect(events[0]!.event).toBe('work_order.archive_knowledge_summary')
     expect(events[0]!.data.work_order_id).toBe('WO-20261214-099')
+  })
+
+  it('streams Channel A chunked uploads over real HTTP with retry, Content-Range, and SHA-256 verification', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'dsh-ops-chunk-'))
+    tempDirs.push(dir)
+    const rawBytes = Buffer.alloc(2500)
+    for (let i = 0; i < rawBytes.length; i++) rawBytes[i] = (i * 37 + 13) & 0xff
+    const expectedSha = createHash('sha256').update(rawBytes).digest('hex')
+    const filePath = join(dir, 'line_scan_raw.tiff')
+    writeFileSync(filePath, rawBytes)
+
+    let initBody: Record<string, unknown> = {}
+    let completeBody: Record<string, unknown> = {}
+    let part2Attempts = 0
+    let cancelCalled = false
+    const partRanges: string[] = []
+    const receivedChunks = new Map<number, Buffer>()
+
+    const srv = createServer((req, res) => {
+      const bufs: Buffer[] = []
+      req.on('data', c => bufs.push(c as Buffer))
+      req.on('end', () => {
+        const bodyBuf = Buffer.concat(bufs)
+        const u = new URL(req.url ?? '/', 'http://127.0.0.1')
+        if (req.method === 'POST' && u.pathname.endsWith('/uploads/init')) {
+          initBody = JSON.parse(bodyBuf.toString('utf8')) as Record<string, unknown>
+          res.writeHead(201, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({ ok: true, upload_id: 'up-001', chunk_bytes: 1024 }))
+          return
+        }
+        if (req.method === 'PUT' && u.pathname.endsWith('/uploads/up-001/part')) {
+          const offset = Number(u.searchParams.get('offset') ?? '-1')
+          partRanges.push(String(req.headers['content-range'] ?? ''))
+          if (offset === 1024 && part2Attempts === 0) {
+            part2Attempts++
+            res.writeHead(502, { 'Content-Type': 'application/json' })
+            res.end(JSON.stringify({ detail: { code: 'upstream_timeout', message: 'transient 502' } }))
+            return
+          }
+          if (offset === 1024) part2Attempts++
+          receivedChunks.set(offset, bodyBuf)
+          res.writeHead(200, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({ ok: true, offset, received_bytes: bodyBuf.length }))
+          return
+        }
+        if (req.method === 'POST' && u.pathname.endsWith('/uploads/up-001/complete')) {
+          completeBody = JSON.parse(bodyBuf.toString('utf8')) as Record<string, unknown>
+          res.writeHead(201, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({ ok: true, upload_id: 'up-001', batch: { batch_id: 'fb-up1' }, message: { seq: 15 } }))
+          return
+        }
+        if (req.method === 'DELETE' && u.pathname.endsWith('/uploads/up-001')) {
+          cancelCalled = true
+          res.writeHead(200, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({ ok: true }))
+          return
+        }
+        res.writeHead(404)
+        res.end('{}')
+      })
+    })
+    servers.push(srv)
+    await new Promise<void>(resolve => srv.listen(0, '127.0.0.1', () => resolve()))
+    const addr = srv.address() as { port: number }
+
+    const client = new OpsApiClient({
+      baseUrl: `http://127.0.0.1:${addr.port}`,
+      token: 'opsworker_chunk_tok',
+      envScope: 'prod',
+      analysisHost: 'AG-07',
+    })
+
+    const res = await client.uploadArtifact('run-chunk-1', filePath, {
+      workOrderId: 'WO-20261215-010',
+      note: '1.3G 线扫原图分片测试',
+      compareLabel: 'line_scan_raw',
+      smallBase64LimitBytes: 1024,
+      chunkBytes: 1024,
+    })
+
+    expect(initBody).toMatchObject({
+      filename: 'line_scan_raw.tiff',
+      total_bytes: 2500,
+      mime_type: 'image/tiff',
+      artifact_role: 'file',
+      post_to_chat: true,
+      run_id: 'run-chunk-1',
+    })
+    expect(part2Attempts).toBe(2)
+    expect(partRanges).toEqual([
+      'bytes 0-1023/2500',
+      'bytes 1024-2047/2500',
+      'bytes 1024-2047/2500',
+      'bytes 2048-2499/2500',
+    ])
+    const reassembled = Buffer.concat([
+      receivedChunks.get(0)!,
+      receivedChunks.get(1024)!,
+      receivedChunks.get(2048)!,
+    ])
+    expect(reassembled.equals(rawBytes)).toBe(true)
+    expect(completeBody.expected_sha256).toBe(expectedSha)
+    expect(completeBody.post_to_chat).toBe(true)
+    expect(cancelCalled).toBe(false)
+    expect(res).toMatchObject({ ok: true, upload_channel: 'chunked', total_bytes: 2500, sha256: expectedSha })
+  })
+
+  it('aborts Channel A immediately without retry on 409 control_halted and invokes DELETE cancel cleanup', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'dsh-ops-halt-'))
+    tempDirs.push(dir)
+    const filePath = join(dir, 'bundle.pyccdcase')
+    writeFileSync(filePath, Buffer.alloc(2500, 0x42))
+
+    let part1Hits = 0
+    let completeCalled = false
+    let cancelCalled = false
+
+    const srv = createServer((req, res) => {
+      const bufs: Buffer[] = []
+      req.on('data', c => bufs.push(c as Buffer))
+      req.on('end', () => {
+        const u = new URL(req.url ?? '/', 'http://127.0.0.1')
+        if (req.method === 'POST' && u.pathname.endsWith('/uploads/init')) {
+          res.writeHead(201, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({ ok: true, upload_id: 'up-halt', chunk_bytes: 1024 }))
+          return
+        }
+        if (req.method === 'PUT' && u.pathname.endsWith('/uploads/up-halt/part')) {
+          const offset = Number(u.searchParams.get('offset') ?? '-1')
+          if (offset === 0) {
+            res.writeHead(200, { 'Content-Type': 'application/json' })
+            res.end(JSON.stringify({ ok: true }))
+            return
+          }
+          part1Hits++
+          res.writeHead(409, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({ detail: { code: 'control_halted', message: 'run paused by engineer' } }))
+          return
+        }
+        if (req.method === 'POST' && u.pathname.endsWith('/uploads/up-halt/complete')) {
+          completeCalled = true
+          res.writeHead(201, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({ ok: true }))
+          return
+        }
+        if (req.method === 'DELETE' && u.pathname.endsWith('/uploads/up-halt')) {
+          cancelCalled = true
+          res.writeHead(200, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({ ok: true }))
+          return
+        }
+        res.writeHead(404)
+        res.end('{}')
+      })
+    })
+    servers.push(srv)
+    await new Promise<void>(resolve => srv.listen(0, '127.0.0.1', () => resolve()))
+    const addr = srv.address() as { port: number }
+
+    const client = new OpsApiClient({
+      baseUrl: `http://127.0.0.1:${addr.port}`,
+      token: 'opsworker_halt_tok',
+      envScope: 'prod',
+      analysisHost: 'AG-07',
+    })
+
+    await expect(client.uploadArtifact('run-halt-1', filePath, {
+      workOrderId: 'WO-20261215-010',
+      smallBase64LimitBytes: 1024,
+      chunkBytes: 1024,
+      maxPartRetries: 3,
+    })).rejects.toMatchObject({ status: 409, code: 'control_halted' })
+
+    expect(part1Hits).toBe(1)
+    expect(completeCalled).toBe(false)
+    expect(cancelCalled).toBe(true)
+  })
+
+  it('supports Channel B multipart file upload and heartbeat upload_progress payload', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'dsh-ops-mp-'))
+    tempDirs.push(dir)
+    const filePath = join(dir, 'site_capture.pyccdcase')
+    writeFileSync(filePath, Buffer.from('PYCCDCASE-PAYLOAD-12345', 'utf8'))
+
+    let multipartContentType = ''
+    let multipartRaw = ''
+    let hbBody: Record<string, unknown> = {}
+
+    const baseUrl = await startServer((req, body, res) => {
+      if (req.method === 'POST' && req.url?.endsWith('/v3/work-orders/WO-20261215-010/files')) {
+        multipartContentType = String(req.headers['content-type'] ?? '')
+        multipartRaw = body
+        res.writeHead(201, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ ok: true, batch: { batch_id: 'fb-mp1' } }))
+        return
+      }
+      if (req.method === 'POST' && req.url?.endsWith('/v3/agent/runs/run-mp-1/heartbeat')) {
+        hbBody = JSON.parse(body) as Record<string, unknown>
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ ok: true }))
+        return
+      }
+      res.writeHead(404)
+      res.end('{}')
+    })
+
+    const client = new OpsApiClient({
+      baseUrl,
+      token: 'opsworker_mp_tok',
+      envScope: 'prod',
+      analysisHost: 'AG-07',
+    })
+
+    const upRes = await client.uploadWorkOrderFileMultipart('WO-20261215-010', filePath, {
+      note: '现场打包',
+      category: 'agent_artifact',
+      postToChat: true,
+      runId: 'run-mp-1',
+    })
+    expect(upRes.ok).toBe(true)
+    expect(multipartContentType).toContain('multipart/form-data')
+    expect(multipartRaw).toContain('filename="site_capture.pyccdcase"')
+    expect(multipartRaw).toContain('PYCCDCASE-PAYLOAD-12345')
+    expect(multipartRaw).toContain('name="post_to_chat"')
+    expect(multipartRaw).toContain('name="run_id"')
+
+    await client.reportHeartbeat('run-mp-1', {
+      activity_state: 'working',
+      upload_progress: {
+        filename: 'line_scan_1p3g.tiff',
+        uploaded_bytes: 681574400,
+        total_bytes: 1395864371,
+        speed_bps: 26214400,
+        phase: 'uploading',
+      },
+    })
+    expect(hbBody.upload_progress).toEqual({
+      filename: 'line_scan_1p3g.tiff',
+      uploaded_bytes: 681574400,
+      total_bytes: 1395864371,
+      speed_bps: 26214400,
+      phase: 'uploading',
+    })
   })
 })

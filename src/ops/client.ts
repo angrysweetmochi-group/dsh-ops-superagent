@@ -2,14 +2,73 @@
  * Zero-dependency Node.js 22+ HTTP, SSE, and WebSocket client for ops-platform-v3 (`ops-api` v3.1.0+).
  * Runs strictly inside the host process so master and worker tokens never enter worker shell environments.
  */
-import { readFile } from 'node:fs/promises'
+import { createHash } from 'node:crypto'
+import { createReadStream } from 'node:fs'
+import { readFile, stat } from 'node:fs/promises'
 import { basename, extname } from 'node:path'
+import { Readable } from 'node:stream'
+import { setTimeout as delay } from 'node:timers/promises'
 
 export const AGENT_KIT_PROTOCOL_VERSION = '2'
 export type EnvScope = 'prod' | 'demo'
 export type WorkerActivityState = 'working' | 'standby' | 'waiting_reply'
+export type OpsArtifactRole = 'compare_image' | 'analysis_artifact' | 'file' | 'package' | 'report' | 'log' | 'attachment' | 'raw_input'
 export type ChecklistItemStatus = 'pending' | 'passed' | 'failed' | 'na' | 'skip' | 'skipped'
 export type PlanItemStatus = 'pending' | 'in_progress' | 'done' | 'cancelled'
+
+export interface OpsUploadProgress {
+  filename: string
+  uploaded_bytes: number
+  total_bytes: number
+  speed_bps?: number
+  phase?: 'uploading' | 'verifying' | 'done' | string
+  finished?: boolean
+}
+
+const SMALL_BASE64_UPLOAD_LIMIT = 8 * 1024 * 1024
+const DEFAULT_CHUNK_UPLOAD_BYTES = 100 * 1024 * 1024
+const STANDARD_IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp', '.svg'])
+const MIME_BY_EXT: Record<string, string> = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+  '.bmp': 'image/bmp',
+  '.svg': 'image/svg+xml',
+  '.tif': 'image/tiff',
+  '.tiff': 'image/tiff',
+  '.pdf': 'application/pdf',
+  '.zip': 'application/zip',
+  '.7z': 'application/x-7z-compressed',
+  '.gz': 'application/gzip',
+  '.tar': 'application/x-tar',
+  '.json': 'application/json',
+  '.txt': 'text/plain',
+  '.log': 'text/plain',
+  '.md': 'text/markdown',
+  '.csv': 'text/csv',
+  '.py': 'text/x-python',
+  '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+}
+
+function guessMimeType(filename: string): string {
+  return MIME_BY_EXT[extname(filename).toLowerCase()] ?? 'application/octet-stream'
+}
+
+function isStandardImageFile(filename: string): boolean {
+  return STANDARD_IMAGE_EXTS.has(extname(filename).toLowerCase())
+}
+
+async function computeFileSha256Streaming(filePath: string): Promise<string> {
+  const hash = createHash('sha256')
+  const stream = createReadStream(filePath, { highWaterMark: 4 * 1024 * 1024 })
+  for await (const chunk of stream) {
+    hash.update(chunk as Buffer)
+  }
+  return hash.digest('hex')
+}
 
 export interface OpsItemAttachmentRef {
   batch_id: string
@@ -441,6 +500,7 @@ export class OpsApiClient {
       target_name?: string
       activity_state?: WorkerActivityState
       waiting_for?: string
+      upload_progress?: OpsUploadProgress
     } = {},
     signal?: AbortSignal,
   ) {
@@ -451,6 +511,7 @@ export class OpsApiClient {
         target_name: (payload.target_name ?? '').slice(0, 200),
         ...(payload.activity_state ? { activity_state: payload.activity_state } : {}),
         ...(payload.waiting_for !== undefined ? { waiting_for: payload.waiting_for.slice(0, 80) } : {}),
+        ...(payload.upload_progress ? { upload_progress: payload.upload_progress } : {}),
       },
       signal,
     })
@@ -483,29 +544,269 @@ export class OpsApiClient {
     })
   }
 
+  initChunkUpload(
+    woId: string,
+    body: {
+      filename: string
+      total_bytes: number
+      mime_type?: string
+      note?: string
+      category?: string
+      post_to_chat?: boolean
+      artifact_role?: string
+      compare_label?: string
+      source_batch_id?: string
+      run_id?: string
+      expected_sha256?: string
+      chunk_bytes?: number
+    },
+    signal?: AbortSignal,
+  ) {
+    return this.request<Record<string, unknown>>('POST', `/v3/work-orders/${encodeURIComponent(woId)}/uploads/init`, {
+      body: body as Record<string, unknown>,
+      signal,
+    })
+  }
+
+  async uploadChunkPart(
+    woId: string,
+    uploadId: string,
+    offset: number,
+    totalBytes: number,
+    partBytes: number,
+    bodyStream: ReadableStream<Uint8Array> | Uint8Array,
+    signal?: AbortSignal,
+  ): Promise<Record<string, unknown>> {
+    const url = this.buildUrl(`/v3/work-orders/${encodeURIComponent(woId)}/uploads/${encodeURIComponent(uploadId)}/part`, { offset })
+    const timeout = AbortSignal.timeout(10 * 60_000)
+    const mergedSignal = signal ? AbortSignal.any([signal, timeout]) : timeout
+    const endInclusive = offset + partBytes - 1
+    const init: RequestInit & { duplex?: 'half' } = {
+      method: 'PUT',
+      headers: this.headers({
+        'Content-Type': 'application/octet-stream',
+        'Content-Length': String(partBytes),
+        'Content-Range': `bytes ${offset}-${endInclusive}/${totalBytes}`,
+      }),
+      body: bodyStream as BodyInit,
+      signal: mergedSignal,
+      ...(bodyStream instanceof Uint8Array ? {} : { duplex: 'half' }),
+    }
+    const resp = await this.fetchImpl(url, init)
+    const raw = await resp.text()
+    let parsed: Record<string, unknown> = {}
+    if (raw) {
+      try {
+        parsed = JSON.parse(raw) as Record<string, unknown>
+      } catch {
+        parsed = { raw }
+      }
+    }
+    if (!resp.ok) {
+      const detail = parsed.detail
+      if (detail && typeof detail === 'object') {
+        const d = detail as Record<string, unknown>
+        throw new OpsApiError(resp.status, String(d.code ?? 'http_error'), String(d.message ?? raw), d)
+      }
+      throw new OpsApiError(resp.status, String(parsed.code ?? 'http_error'), String(detail ?? parsed.message ?? raw), parsed)
+    }
+    return parsed
+  }
+
+  completeChunkUpload(
+    woId: string,
+    uploadId: string,
+    body: {
+      expected_sha256?: string
+      note?: string
+      post_to_chat?: boolean
+      compare_label?: string
+    } = {},
+    signal?: AbortSignal,
+  ) {
+    return this.request<Record<string, unknown>>(
+      'POST',
+      `/v3/work-orders/${encodeURIComponent(woId)}/uploads/${encodeURIComponent(uploadId)}/complete`,
+      { body: body as Record<string, unknown>, timeoutMs: 5 * 60_000, signal },
+    )
+  }
+
+  cancelChunkUpload(woId: string, uploadId: string, signal?: AbortSignal) {
+    return this.request<Record<string, unknown>>(
+      'DELETE',
+      `/v3/work-orders/${encodeURIComponent(woId)}/uploads/${encodeURIComponent(uploadId)}`,
+      { signal },
+    )
+  }
+
+  /** Channel B: streaming multipart upload (`POST /v3/work-orders/{wo_id}/files`) for small/medium files. */
+  async uploadWorkOrderFileMultipart(
+    woId: string,
+    filePath: string,
+    opts: { note?: string; category?: string; postToChat?: boolean; runId?: string } = {},
+    signal?: AbortSignal,
+  ): Promise<Record<string, unknown>> {
+    const name = basename(filePath)
+    const mime = guessMimeType(name)
+    const raw = await readFile(filePath)
+    const form = new FormData()
+    form.append('file', new Blob([raw], { type: mime }), name)
+    if (opts.note) form.append('note', opts.note)
+    if (opts.category) form.append('category', opts.category)
+    form.append('post_to_chat', String(opts.postToChat ?? true))
+    if (opts.runId) form.append('run_id', opts.runId)
+    const url = this.buildUrl(`/v3/work-orders/${encodeURIComponent(woId)}/files`)
+    const timeout = AbortSignal.timeout(5 * 60_000)
+    const mergedSignal = signal ? AbortSignal.any([signal, timeout]) : timeout
+    const resp = await this.fetchImpl(url, {
+      method: 'POST',
+      headers: this.headers(),
+      body: form,
+      signal: mergedSignal,
+    })
+    const text = await resp.text()
+    let parsed: Record<string, unknown> = {}
+    if (text) {
+      try { parsed = JSON.parse(text) as Record<string, unknown> } catch { parsed = { raw: text } }
+    }
+    if (!resp.ok) {
+      const detail = parsed.detail
+      if (detail && typeof detail === 'object') {
+        const d = detail as Record<string, unknown>
+        throw new OpsApiError(resp.status, String(d.code ?? 'http_error'), String(d.message ?? text), d)
+      }
+      throw new OpsApiError(resp.status, String(parsed.code ?? 'http_error'), String(detail ?? parsed.message ?? text), parsed)
+    }
+    return parsed
+  }
+
+  /**
+   * Uploads any local file or image (no size limit, including 1.3 GB+ raw images and `.pyccdcase` packages):
+   * - `total_bytes > smallBase64LimitBytes` (default 8 MiB) with `workOrderId`: uses Channel A (100 MiB streaming
+   *   chunked upload `uploads/init -> PUT /part?offset=... (3x retry) -> /complete` with constant ~4 MiB RAM,
+   *   streaming SHA-256 verification, real-time Agent card progress bar, and auto-cancel cleanup on fatal error).
+   * - `total_bytes <= smallBase64LimitBytes`: uses Channel C (`POST /v3/agent/runs/{run_id}/artifact`) with `post_to_chat`.
+   */
   async uploadArtifact(
     runId: string,
     filePath: string,
     opts: {
-      artifactRole?: 'compare_image' | 'analysis_artifact'
+      workOrderId?: string
+      artifactRole?: OpsArtifactRole
       sourceBatchId?: string
       compareLabel?: string
       note?: string
+      category?: string
+      postToChat?: boolean
       divisionVersion?: number
+      /** Override 8 MiB threshold (primarily for tests). */
+      smallBase64LimitBytes?: number
+      /** Override 100 MiB chunk size (primarily for tests). */
+      chunkBytes?: number
+      /** Retries per failed part (default 3). */
+      maxPartRetries?: number
     } = {},
     signal?: AbortSignal,
   ) {
-    const raw = await readFile(filePath)
+    const info = await stat(filePath)
+    const totalBytes = info.size
+    if (totalBytes <= 0) {
+      throw new OpsApiError(422, 'empty_file', `待上传文件为空：${basename(filePath)}`)
+    }
     const name = basename(filePath)
     const stem = name.slice(0, name.length - extname(name).length) || name
+    const mime = guessMimeType(name)
+    const role: OpsArtifactRole = opts.artifactRole ?? (isStandardImageFile(name) ? 'compare_image' : 'file')
+    const postToChat = opts.postToChat ?? true
+    const smallLimit = opts.smallBase64LimitBytes ?? SMALL_BASE64_UPLOAD_LIMIT
+
+    if (opts.workOrderId && totalBytes > smallLimit) {
+      const woId = opts.workOrderId
+      const requestedChunk = Math.max(256 * 1024, Math.min(256 * 1024 * 1024, opts.chunkBytes ?? DEFAULT_CHUNK_UPLOAD_BYTES))
+      const initRes = await this.initChunkUpload(
+        woId,
+        {
+          filename: name,
+          total_bytes: totalBytes,
+          mime_type: mime,
+          note: opts.note ?? '',
+          category: opts.category ?? '',
+          post_to_chat: postToChat,
+          artifact_role: role,
+          compare_label: opts.compareLabel ?? stem,
+          source_batch_id: opts.sourceBatchId ?? '',
+          run_id: runId,
+          chunk_bytes: requestedChunk,
+        },
+        signal,
+      )
+      const uploadId = String(initRes.upload_id ?? '').trim()
+      if (!uploadId) {
+        throw new OpsApiError(502, 'missing_upload_id', `uploads/init for ${woId} returned no upload_id`)
+      }
+      const rawServerChunk = Number(initRes.chunk_bytes ?? requestedChunk)
+      const effChunkBytes = Number.isFinite(rawServerChunk) && rawServerChunk >= 1
+        ? Math.trunc(rawServerChunk)
+        : requestedChunk
+      const maxRetries = Math.max(0, Math.trunc(opts.maxPartRetries ?? 3))
+
+      try {
+        let offset = 0
+        while (offset < totalBytes) {
+          const partLen = Math.min(effChunkBytes, totalBytes - offset)
+          const endInclusive = offset + partLen - 1
+          let attempt = 0
+          while (true) {
+            try {
+              const nodeStream = createReadStream(filePath, {
+                start: offset,
+                end: endInclusive,
+                highWaterMark: 4 * 1024 * 1024,
+              })
+              const webStream = Readable.toWeb(nodeStream) as unknown as ReadableStream<Uint8Array>
+              await this.uploadChunkPart(woId, uploadId, offset, totalBytes, partLen, webStream, signal)
+              break
+            } catch (error) {
+              // Never retry non-transient auth/control/session errors or caller aborts
+              const nonRetryable = signal?.aborted
+                || (error instanceof OpsApiError && (error.status === 400 || error.status === 401 || error.status === 403 || error.status === 404 || error.status === 409 || error.status === 422))
+              if (nonRetryable || attempt >= maxRetries) throw error
+              attempt++
+              await delay(Math.min(1000 * attempt, 5000), undefined, { signal }).catch(() => {})
+            }
+          }
+          offset += partLen
+        }
+        const sha256 = await computeFileSha256Streaming(filePath)
+        const completed = await this.completeChunkUpload(
+          woId,
+          uploadId,
+          {
+            expected_sha256: sha256,
+            note: opts.note ?? '',
+            post_to_chat: postToChat,
+            compare_label: opts.compareLabel ?? stem,
+          },
+          signal,
+        )
+        return { ...completed, upload_channel: 'chunked', total_bytes: totalBytes, sha256 }
+      } catch (error) {
+        await this.cancelChunkUpload(woId, uploadId).catch(() => {})
+        throw error
+      }
+    }
+
+    const raw = await readFile(filePath)
+    const dataUrl = `data:${mime};base64,${raw.toString('base64')}`
     return this.request<Record<string, unknown>>('POST', `/v3/agent/runs/${encodeURIComponent(runId)}/artifact`, {
       body: {
         filename: name,
-        data_url: raw.toString('base64'),
-        artifact_role: opts.artifactRole ?? 'compare_image',
+        data_url: dataUrl,
+        artifact_role: role,
         source_batch_id: opts.sourceBatchId ?? '',
         compare_label: opts.compareLabel ?? stem,
         note: opts.note ?? '',
+        post_to_chat: postToChat,
         ...(opts.divisionVersion !== undefined ? { division_version: opts.divisionVersion } : {}),
       },
       signal,
