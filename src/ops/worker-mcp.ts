@@ -45,12 +45,146 @@ const RESERVED_EXACT_NAMES = new Set([
   'hub_execute',
 ])
 
+export const F2_MACHINE_UPLOAD_TOOLS = new Set(['upload.files', 'upload.flow', 'result.upload'])
+export const UPLOAD_PROMPT_CONFIRM_REQUIRED = '请工程师确认本次上传材料（注意：确认材料仅代表允许本次上传，不代表文件已上传落单；确认后需再次执行上传并核对实际工单附件与回执）。'
+export const UPLOAD_PROMPT_VERIFYING = '正在核对原操作，请勿重复上传'
+
 const UPLOAD_PERMISSION_PATTERN = /(?:^|[._-])(upload|capture|commit_f2_asset)(?:$|[._-])/i
 const UPLOAD_RECEIPT_REQUIRED_PATTERN = /(?:^|[._-])(upload|commit_f2_asset)(?:$|[._-])/i
 const CAPTURE_PROOF_REQUIRED_PATTERN = /(?:^|[._-])(capture)(?:$|[._-])/i
 const HALTED_STATUSES = new Set(['paused', 'stopped', 'revoked', 'completed'])
 const MAX_PROCESSED_EVENT_HISTORY = 5000
 const MAX_CONTEXT_PAGES = 20
+
+/** Returns true for machine upload tools that MUST produce an independent attached work-order `receipt_id` (A06). */
+export function isMachineUploadTool(toolName: string): boolean {
+  const clean = toolName.trim().toLowerCase()
+  if (!clean) return false
+  return F2_MACHINE_UPLOAD_TOOLS.has(clean) || UPLOAD_RECEIPT_REQUIRED_PATTERN.test(clean)
+}
+
+/** Checks whether a Center task state matches the requested `finish_task` outcome (A05 §3/§4). */
+export function doesFinishStateMatchOutcome(
+  state: string,
+  outcome: 'done' | 'waiting_approval' | 'failed',
+): boolean {
+  const s = state.trim().toLowerCase()
+  if (!s) return false
+  if (outcome === 'done') return s === 'done' || s === 'completed' || s === 'finished'
+  if (outcome === 'waiting_approval') return s === 'waiting_approval'
+  return s === 'failed' || s === 'cancelled' || s === 'canceled' || s === 'expired'
+}
+
+/**
+ * Validates `finish_task` server receipt consistency against `(task_ref, revision, outcome, state, receipt_id)`
+ * BEFORE writing local finished state (A05 §3).
+ */
+export function validateFinishTaskReceipt(
+  receipt: unknown,
+  expected: {
+    taskRef: string
+    taskRevision: number
+    outcome: 'done' | 'waiting_approval' | 'failed'
+    requestId?: string
+  },
+  opts: { requireExplicitStateOrOutcome?: boolean } = {},
+): { valid: boolean; ambiguous: boolean; reason?: string } {
+  if (!receipt || typeof receipt !== 'object' || Array.isArray(receipt)) {
+    return { valid: false, ambiguous: true, reason: 'empty_or_non_object_receipt' }
+  }
+  const r = receipt as Record<string, unknown>
+  if (r._empty_body === true || r._non_json === true) {
+    return { valid: false, ambiguous: true, reason: 'unconfirmed_proxy_body' }
+  }
+  if (r.ok === false || r.finished === false) {
+    return { valid: false, ambiguous: false, reason: 'receipt_marked_failed' }
+  }
+  const taskObj = r.task && typeof r.task === 'object' && !Array.isArray(r.task)
+    ? (r.task as Record<string, unknown>)
+    : undefined
+
+  const rawStatus = String(r.status ?? '').trim().toLowerCase()
+  if (rawStatus === 'unknown' || rawStatus === 'queued' || rawStatus === 'running' || rawStatus === 'in_progress') {
+    return { valid: false, ambiguous: true, reason: `non_terminal_status:${rawStatus}` }
+  }
+  if (rawStatus === 'failed' && expected.outcome !== 'failed') {
+    return { valid: false, ambiguous: false, reason: 'receipt_status_failed' }
+  }
+
+  const retTaskRef = String(r.task_ref ?? taskObj?.task_ref ?? '').trim()
+  const retRevision = optionalNonNegInt(r.revision ?? r.task_revision ?? taskObj?.revision ?? taskObj?.task_revision)
+  const retOutcome = String(r.outcome ?? taskObj?.outcome ?? '').trim().toLowerCase()
+  const retState = String(r.state ?? r.task_state ?? taskObj?.state ?? '').trim().toLowerCase()
+  const retRequestId = String(r.request_id ?? taskObj?.request_id ?? '').trim()
+  const hasReceiptIdKey = ('receipt_id' in r) || (taskObj ? 'receipt_id' in taskObj : false)
+  const retReceiptId = String(r.receipt_id ?? taskObj?.receipt_id ?? '').trim()
+  const hasFinishedFlag = r.finished === true
+
+  // Reject bare `{}` or `{"ok": true}` without any task confirmation fields
+  if (!retTaskRef && !retOutcome && !retState && !hasFinishedFlag && !retReceiptId) {
+    return { valid: false, ambiguous: true, reason: 'missing_finish_confirmation_fields' }
+  }
+  if (opts.requireExplicitStateOrOutcome && !retOutcome && !retState) {
+    return { valid: false, ambiguous: true, reason: 'missing_state_or_outcome' }
+  }
+  if (retTaskRef && retTaskRef !== expected.taskRef) {
+    return { valid: false, ambiguous: false, reason: `task_ref_mismatch:${retTaskRef}` }
+  }
+  if (retRevision !== undefined && retRevision !== expected.taskRevision) {
+    return { valid: false, ambiguous: false, reason: `revision_mismatch:${retRevision}` }
+  }
+  if (retOutcome && retOutcome !== expected.outcome) {
+    return { valid: false, ambiguous: false, reason: `outcome_mismatch:${retOutcome}` }
+  }
+  if (retState && !doesFinishStateMatchOutcome(retState, expected.outcome)) {
+    const isPendingState = retState === 'queued' || retState === 'claimed' || retState === 'running' || retState === 'in_progress' || retState === 'unknown'
+    return { valid: false, ambiguous: isPendingState, reason: `state_mismatch:${retState}` }
+  }
+  if (hasReceiptIdKey && !retReceiptId) {
+    return { valid: false, ambiguous: true, reason: 'missing_receipt_id' }
+  }
+  if (expected.outcome === 'waiting_approval' && expected.requestId && retRequestId && retRequestId !== expected.requestId) {
+    return { valid: false, ambiguous: false, reason: `request_id_mismatch:${retRequestId}` }
+  }
+  return { valid: true, ambiguous: false }
+}
+
+function sanitizeAttachedItems(raw: unknown): Array<Record<string, unknown>> | undefined {
+  if (!Array.isArray(raw) || raw.length === 0) return undefined
+  const out: Array<Record<string, unknown>> = []
+  for (const item of raw.slice(0, 20)) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue
+    const obj = item as Record<string, unknown>
+    const clean: Record<string, unknown> = {}
+    for (const k of ['attachment_id', 'file_id', 'batch_id', 'filename', 'file_name', 'name', 'rel_path', 'path', 'mime', 'content_type', 'size_bytes', 'size', 'url', 'sha256', 'artifact_role', 'kind']) {
+      if (obj[k] !== undefined && obj[k] !== null && obj[k] !== '') {
+        clean[k] = obj[k]
+      }
+    }
+    if (Object.keys(clean).length > 0) out.push(clean)
+  }
+  return out.length > 0 ? out : undefined
+}
+
+function formatUploadSuccessDisplayMessage(opts: {
+  receiptId?: string
+  batchId?: string
+  attachedItems?: Array<Record<string, unknown>>
+}): string {
+  const count = opts.attachedItems?.length ?? 0
+  const names = (opts.attachedItems ?? [])
+    .map(a => String(a.filename ?? a.file_name ?? a.name ?? a.rel_path ?? a.attachment_id ?? '').trim())
+    .filter(Boolean)
+    .slice(0, 5)
+  const parts = [
+    opts.receiptId ? `receipt_id=${opts.receiptId}` : '',
+    opts.batchId ? `batch_id=${opts.batchId}` : '',
+    count > 0 ? `实际工单附件 ${count} 项${names.length ? `（${names.join('、')}）` : ''}` : '',
+  ].filter(Boolean)
+  return parts.length > 0
+    ? `机台材料已上传并落单确认（${parts.join('，')}）。`
+    : '机台材料已上传并落单确认。'
+}
 
 const POST_SEND_AMBIGUOUS_PATTERN = /non_json|unconfirmed|read.?timeout|timed.?out|remote.?protocol|stream|truncated|premature|closed|broken pipe|reset|socket|terminated|unexpected end|json|abort|timeout|network|und_err|502|503|504/i
 
@@ -293,7 +427,12 @@ export interface NormalizedOperationResult {
   terminalReason?: OperationTerminalReason
   jobId?: string
   receiptId?: string
+  batchId?: string
+  receiptState?: string
   resultRef?: string
+  attachedItems?: Array<Record<string, unknown>>
+  displayMessage?: string
+  needsMaterialConfirmation?: boolean
   requestId?: string
   holdRevision?: number
   alreadyGrantedHold?: Record<string, unknown>
@@ -337,9 +476,21 @@ export function normalizeOperationStatus(
   const inner = raw.result && typeof raw.result === 'object' && !Array.isArray(raw.result)
     ? (raw.result as Record<string, unknown>)
     : undefined
-  const jobId = String(raw.job_id ?? inner?.job_id ?? opts.priorJobId ?? '').trim() || undefined
-  const receiptId = String(raw.receipt_id ?? inner?.receipt_id ?? '').trim() || undefined
-  const resultRef = String(raw.result_ref ?? inner?.result_ref ?? '').trim() || undefined
+  const hasReceiptKey = ('receipt' in raw) || (inner ? 'receipt' in inner : false)
+  const receiptObj = (raw.receipt && typeof raw.receipt === 'object' && !Array.isArray(raw.receipt)
+    ? (raw.receipt as Record<string, unknown>)
+    : undefined)
+    ?? (inner?.receipt && typeof inner.receipt === 'object' && !Array.isArray(inner.receipt)
+      ? (inner.receipt as Record<string, unknown>)
+      : undefined)
+  const receiptState = String(receiptObj?.state ?? receiptObj?.status ?? '').trim().toLowerCase() || undefined
+  const jobId = String(raw.job_id ?? inner?.job_id ?? receiptObj?.job_id ?? opts.priorJobId ?? '').trim() || undefined
+  const batchId = String(raw.batch_id ?? inner?.batch_id ?? receiptObj?.batch_id ?? '').trim() || undefined
+  const receiptId = String(raw.receipt_id ?? receiptObj?.receipt_id ?? inner?.receipt_id ?? '').trim() || undefined
+  const resultRef = String(raw.result_ref ?? inner?.result_ref ?? receiptObj?.result_ref ?? '').trim() || undefined
+  const attachedItems = sanitizeAttachedItems(
+    raw.attached_items ?? inner?.attached_items ?? receiptObj?.attached_items ?? raw.attachments ?? inner?.attachments ?? receiptObj?.attachments,
+  )
   const requestId = String(raw.request_id ?? inner?.request_id ?? '').trim() || undefined
   const holdObjCandidate = (inner?.hold && typeof inner.hold === 'object' ? (inner.hold as Record<string, unknown>) : undefined)
     ?? (raw.hold && typeof raw.hold === 'object' ? (raw.hold as Record<string, unknown>) : undefined)
@@ -347,6 +498,9 @@ export function normalizeOperationStatus(
   const retryAfterMs = optionalPositiveInt(raw.retry_after_ms ?? inner?.retry_after_ms)
   const reasonStr = String(raw.reason ?? inner?.reason ?? '').trim() || undefined
   const { errorCode, errorMessage } = extractErrorDetails(raw)
+  const isUploadTool = opts.source === 'machine' && isMachineUploadTool(opts.tool)
+  const isMaterialConfirmRequired = (errorCode ?? '').toLowerCase() === 'material_confirmation_required'
+    || (reasonStr ?? '').toLowerCase() === 'material_confirmation_required'
 
   const outerRaw = String(raw.status ?? '').trim().toLowerCase()
   const innerRaw = String(inner?.status ?? '').trim().toLowerCase()
@@ -362,7 +516,10 @@ export function normalizeOperationStatus(
   const base = {
     ...(jobId ? { jobId } : {}),
     ...(receiptId ? { receiptId } : {}),
+    ...(batchId ? { batchId } : {}),
+    ...(receiptState ? { receiptState } : {}),
     ...(resultRef ? { resultRef } : {}),
+    ...(attachedItems ? { attachedItems } : {}),
     ...(requestId ? { requestId } : {}),
     ...(holdRevision !== undefined ? { holdRevision } : {}),
     ...(alreadyGrantedHold ? { alreadyGrantedHold } : {}),
@@ -374,10 +531,26 @@ export function normalizeOperationStatus(
     return { status: 'pending_approval', stopPolling: true, inProgress: false, ...(reasonStr ? { reason: reasonStr } : {}), ...base }
   }
   if (effectiveRaw === 'queued' || effectiveRaw === 'accepted') {
-    return { status: 'queued', stopPolling: false, inProgress: true, retryAfterMs: retryAfterMs ?? 500, ...(reasonStr ? { reason: reasonStr } : {}), ...base }
+    return {
+      status: 'queued',
+      stopPolling: false,
+      inProgress: true,
+      retryAfterMs: retryAfterMs ?? 500,
+      ...(reasonStr ? { reason: reasonStr } : {}),
+      ...(isUploadTool ? { displayMessage: UPLOAD_PROMPT_VERIFYING } : {}),
+      ...base,
+    }
   }
   if (effectiveRaw === 'running' || effectiveRaw === 'in_progress') {
-    return { status: 'running', stopPolling: false, inProgress: true, retryAfterMs: retryAfterMs ?? 500, ...(reasonStr ? { reason: reasonStr } : {}), ...base }
+    return {
+      status: 'running',
+      stopPolling: false,
+      inProgress: true,
+      retryAfterMs: retryAfterMs ?? 500,
+      ...(reasonStr ? { reason: reasonStr } : {}),
+      ...(isUploadTool ? { displayMessage: UPLOAD_PROMPT_VERIFYING } : {}),
+      ...base,
+    }
   }
   if (effectiveRaw === 'cancelled' || effectiveRaw === 'canceled') {
     return { status: 'failed', stopPolling: true, inProgress: false, terminalReason: 'cancelled', reason: reasonStr ?? 'cancelled', ...base }
@@ -385,7 +558,21 @@ export function normalizeOperationStatus(
   if (effectiveRaw === 'expired') {
     return { status: 'failed', stopPolling: true, inProgress: false, terminalReason: 'expired', reason: reasonStr ?? 'expired', ...base }
   }
-  if (effectiveRaw === 'failed') {
+  if (effectiveRaw === 'failed' || isMaterialConfirmRequired) {
+    if (isMaterialConfirmRequired) {
+      return {
+        status: 'failed',
+        stopPolling: true,
+        inProgress: false,
+        terminalReason: 'failed',
+        reason: 'material_confirmation_required',
+        needsMaterialConfirmation: true,
+        displayMessage: UPLOAD_PROMPT_CONFIRM_REQUIRED,
+        ...base,
+        errorCode: 'material_confirmation_required',
+        errorMessage: errorMessage ?? UPLOAD_PROMPT_CONFIRM_REQUIRED,
+      }
+    }
     const tr: OperationTerminalReason = rawTerminalReason === 'cancelled' || rawTerminalReason === 'canceled'
       ? 'cancelled'
       : rawTerminalReason === 'expired'
@@ -403,21 +590,43 @@ export function normalizeOperationStatus(
       inProgress: true,
       retryAfterMs: retryAfterMs ?? 500,
       reason: reasonStr ?? 'unconfirmed_response',
+      ...(isUploadTool ? { displayMessage: UPLOAD_PROMPT_VERIFYING } : {}),
       ...base,
     }
   }
   if (effectiveRaw === 'completed' || effectiveRaw === 'succeeded' || effectiveRaw === 'done' || effectiveRaw === 'ok' || effectiveRaw === 'already_granted') {
-    // 21-05 §8: Upload jobs MUST obtain a real `receipt_id`; capture jobs MUST obtain `result_ref`, `receipt_id`, or explicit `result`!
-    if (opts.source === 'machine' && UPLOAD_RECEIPT_REQUIRED_PATTERN.test(opts.tool) && !receiptId) {
+    // A06 / 21-05 §8: Machine upload jobs (`upload.files`, `upload.flow`, `result.upload`, etc.) MUST obtain a real
+    // attached receipt with an independent `receipt_id` (NOT empty, NOT equal to `batch_id` or `job_id`, NOT `receipt: null`,
+    // and NOT `receipt.state !== 'attached'`). Only `batch_id` / only `result_ref` / missing receipt -> `unknown`!
+    if (isUploadTool) {
+      const receiptIdMissingOrMirrored = !receiptId
+        || (Boolean(batchId) && receiptId === batchId)
+        || (Boolean(jobId) && receiptId === jobId)
+      const receiptNotAttached = (hasReceiptKey && !receiptObj)
+        || (Boolean(receiptObj) && (
+          (Boolean(receiptState) && receiptState !== 'attached')
+          || ('receipt_id' in receiptObj! && !String(receiptObj!.receipt_id ?? '').trim())
+        ))
+      if (receiptIdMissingOrMirrored || receiptNotAttached) {
+        return {
+          status: 'unknown',
+          stopPolling: false,
+          inProgress: true,
+          retryAfterMs: retryAfterMs ?? 500,
+          reason: 'missing_upload_receipt',
+          displayMessage: UPLOAD_PROMPT_VERIFYING,
+          ...base,
+          errorCode: errorCode ?? 'missing_upload_receipt',
+          errorMessage: errorMessage ?? `${UPLOAD_PROMPT_VERIFYING}（尚未取得最终落单回执及独立 receipt_id，不得报成功）`,
+        }
+      }
       return {
-        status: 'unknown',
-        stopPolling: false,
-        inProgress: true,
-        retryAfterMs: retryAfterMs ?? 500,
-        reason: 'missing_upload_receipt',
+        status: 'succeeded',
+        stopPolling: true,
+        inProgress: false,
+        ...(reasonStr ? { reason: reasonStr } : {}),
+        displayMessage: formatUploadSuccessDisplayMessage({ receiptId, batchId, attachedItems }),
         ...base,
-        errorCode: errorCode ?? 'missing_upload_receipt',
-        errorMessage: errorMessage ?? '上传作业尚未取得实际业务回执 receipt_id，维持待核状态',
       }
     }
     if (opts.source === 'machine' && CAPTURE_PROOF_REQUIRED_PATTERN.test(opts.tool) && !resultRef && !receiptId && raw.result === undefined) {
@@ -453,6 +662,7 @@ export function normalizeOperationStatus(
     inProgress: true,
     retryAfterMs: retryAfterMs ?? 500,
     reason: reasonStr ?? 'unconfirmed_response',
+    ...(isUploadTool ? { displayMessage: UPLOAD_PROMPT_VERIFYING } : {}),
     ...base,
   }
 }
@@ -692,13 +902,22 @@ export class WorkerMcpSessionManager {
       } else if (
         rec.status === 'succeeded'
         && rec.source === 'machine'
-        && UPLOAD_RECEIPT_REQUIRED_PATTERN.test(rec.tool)
-        && !rec.receiptId
+        && isMachineUploadTool(rec.tool)
+        && (
+          !rec.receiptId
+          || (Boolean(rec.batchId) && rec.receiptId === rec.batchId)
+          || (Boolean(rec.jobId) && rec.receiptId === rec.jobId)
+          || (Boolean(rec.receiptState) && rec.receiptState !== 'attached')
+        )
       ) {
         updated = {
           ...rec,
           status: 'unknown',
+          stopPolling: false,
+          inProgress: true,
+          reason: 'missing_upload_receipt',
           errorCode: 'missing_upload_receipt',
+          displayMessage: UPLOAD_PROMPT_VERIFYING,
           updatedAt: new Date().toISOString(),
         }
         changed = true
@@ -1444,6 +1663,37 @@ export class WorkerMcpSessionManager {
     const argsDigest = stableArgsDigest(cleanArgs)
     const requestSummary = buildSanitizedRequestSummary(opts.toolName, cleanArgs)
     const isSideEffect = Boolean(opId || description.effect === 'write' || description.effect === 'job')
+    const opSource: 'order' | 'machine' | 'market' = release.source === 'machine' ? 'machine' : release.source === 'market' ? 'market' : 'order'
+    const isUploadTool = opSource === 'machine' && isMachineUploadTool(opts.toolName)
+
+    // A06: Prevent duplicate machine upload submission while an earlier identical upload is still `in_flight`/`queued`/`running`/`unknown`!
+    // (Prior explicit rejections such as `403 material_confirmation_required` have `status === 'failed'`, so re-attempt after confirmation is allowed.)
+    if (isUploadTool) {
+      const activeSameUpload = Object.values(this.getOperations(instanceKey)).find(
+        rec => rec.source === 'machine'
+          && rec.tool === opts.toolName
+          && rec.argsDigest === argsDigest
+          && rec.operationId !== opId
+          && (rec.status === 'in_flight' || rec.status === 'queued' || rec.status === 'running' || rec.status === 'unknown'),
+      )
+      if (activeSameUpload) {
+        const effStatus = activeSameUpload.status === 'in_flight' ? 'unknown' : activeSameUpload.status
+        return {
+          status: effStatus,
+          operation_id: activeSameUpload.operationId,
+          ...(activeSameUpload.jobId ? { job_id: activeSameUpload.jobId } : {}),
+          ...(activeSameUpload.batchId ? { batch_id: activeSameUpload.batchId } : {}),
+          stop_polling: false,
+          in_progress: true,
+          uploaded: false,
+          duplicate_suppressed: true,
+          retry_after_ms: activeSameUpload.retryAfterMs ?? 500,
+          reason: activeSameUpload.reason ?? 'pending_original_upload',
+          display_message: UPLOAD_PROMPT_VERIFYING,
+          next_action: `${UPLOAD_PROMPT_VERIFYING}（原操作号 operation_id="${activeSameUpload.operationId}" 仍为 ${effStatus}，请调用 ops_lookup_operation(operation_id="${activeSameUpload.operationId}") 核对原操作，严禁重复上传）。`,
+        }
+      }
+    }
 
     if (opId) {
       const existingSameOp = this.getOperationRecord(instanceKey, opId)
@@ -1461,7 +1711,7 @@ export class WorkerMcpSessionManager {
         taskRevision: taskRev,
         releaseId: opts.releaseId,
         tool: opts.toolName,
-        source: release.source === 'machine' ? 'machine' : release.source === 'market' ? 'market' : 'order',
+        source: opSource,
         catalogRevision: catalogRev,
         argsDigest,
         requestSummary,
@@ -1469,11 +1719,11 @@ export class WorkerMcpSessionManager {
         holdId: lease.activeHold?.holdId ?? null,
         holdRevision: lease.holdRevision,
         status: 'in_flight',
+        ...(isUploadTool ? { displayMessage: UPLOAD_PROMPT_VERIFYING } : {}),
         updatedAt: new Date().toISOString(),
       })
     }
 
-    const opSource: 'order' | 'machine' | 'market' = release.source === 'machine' ? 'machine' : release.source === 'market' ? 'market' : 'order'
     const client = this.leases.clientForInstance(instanceKey)
     try {
       const res = await client.mcpHubExecute(
@@ -1526,7 +1776,11 @@ export class WorkerMcpSessionManager {
           ...(normalized.reason ? { reason: normalized.reason } : {}),
           ...(normalized.terminalReason ? { terminalReason: normalized.terminalReason } : {}),
           ...(normalized.receiptId ? { receiptId: normalized.receiptId } : {}),
+          ...(normalized.batchId ? { batchId: normalized.batchId } : {}),
+          ...(normalized.receiptState ? { receiptState: normalized.receiptState } : {}),
           ...(normalized.resultRef ? { resultRef: normalized.resultRef } : {}),
+          ...(normalized.attachedItems ? { attachedItems: normalized.attachedItems } : {}),
+          ...(normalized.displayMessage ? { displayMessage: normalized.displayMessage } : {}),
           ...(normalized.requestId ? { requestId: normalized.requestId } : {}),
           ...(normalized.errorCode ? { errorCode: normalized.errorCode } : {}),
           ...(normalized.errorMessage ? { errorMessage: normalized.errorMessage } : {}),
@@ -1560,11 +1814,15 @@ export class WorkerMcpSessionManager {
           status: normalized.status,
           stop_polling: false,
           in_progress: true,
+          ...(isUploadTool ? { uploaded: false, display_message: UPLOAD_PROMPT_VERIFYING } : {}),
           retry_after_ms: normalized.retryAfterMs ?? 500,
           ...(resOpId ? { operation_id: resOpId } : {}),
           ...(normalized.jobId ? { job_id: normalized.jobId } : {}),
+          ...(normalized.batchId ? { batch_id: normalized.batchId } : {}),
           pending_terminal: true,
-          next_action: `作业当前为 ${normalized.status}（尚未完成），请通过 ops_lookup_operation(operation_id="${resOpId ?? ''}") 跟踪真实终态，严禁提前报成功或重复提交。`,
+          next_action: isUploadTool
+            ? `${UPLOAD_PROMPT_VERIFYING}。作业当前为 ${normalized.status}，请通过 ops_lookup_operation(operation_id="${resOpId ?? ''}") 跟踪真实落单回执，严禁提前报成功或重复上传。`
+            : `作业当前为 ${normalized.status}（尚未完成），请通过 ops_lookup_operation(operation_id="${resOpId ?? ''}") 跟踪真实终态，严禁提前报成功或重复提交。`,
         }
       }
       if (normalized.status === 'failed') {
@@ -1573,6 +1831,9 @@ export class WorkerMcpSessionManager {
           status: 'failed',
           stop_polling: true,
           in_progress: false,
+          ...(isUploadTool ? { uploaded: false } : {}),
+          ...(normalized.needsMaterialConfirmation ? { needs_material_confirmation: true } : {}),
+          ...(normalized.displayMessage ? { display_message: normalized.displayMessage, next_action: normalized.displayMessage } : {}),
           ...(normalized.terminalReason ? { terminal_reason: normalized.terminalReason } : {}),
           ...(resOpId ? { operation_id: resOpId } : {}),
           ...(normalized.jobId ? { job_id: normalized.jobId } : {}),
@@ -1585,11 +1846,15 @@ export class WorkerMcpSessionManager {
           retryable: false,
           stop_polling: false,
           in_progress: true,
+          ...(isUploadTool ? { uploaded: false, display_message: UPLOAD_PROMPT_VERIFYING } : {}),
           retry_after_ms: normalized.retryAfterMs ?? 500,
           reason: normalized.reason ?? 'unconfirmed_response',
           ...(resOpId ? { operation_id: resOpId } : {}),
           ...(normalized.jobId ? { job_id: normalized.jobId } : {}),
-          next_action: `操作 ${resOpId ?? ''} 尚未取得可靠终态/回执，请通过 ops_lookup_operation(operation_id="${resOpId ?? ''}") 核对实际结果，严禁重跑。`,
+          ...(normalized.batchId ? { batch_id: normalized.batchId } : {}),
+          next_action: isUploadTool
+            ? `${UPLOAD_PROMPT_VERIFYING}。操作 ${resOpId ?? ''} 尚未取得最终落单回执与独立 receipt_id，请仅通过 ops_lookup_operation(operation_id="${resOpId ?? ''}") 核对原操作，严禁报成功或重复上传。`
+            : `操作 ${resOpId ?? ''} 尚未取得可靠终态/回执，请通过 ops_lookup_operation(operation_id="${resOpId ?? ''}") 核对实际结果，严禁重跑。`,
         }
       }
 
@@ -1597,6 +1862,11 @@ export class WorkerMcpSessionManager {
         ...res,
         stop_polling: normalized.stopPolling,
         in_progress: normalized.inProgress,
+        ...(isUploadTool && normalized.status === 'succeeded' ? { uploaded: true } : {}),
+        ...(normalized.receiptId && !res.receipt_id ? { receipt_id: normalized.receiptId } : {}),
+        ...(normalized.batchId && !res.batch_id ? { batch_id: normalized.batchId } : {}),
+        ...(normalized.attachedItems && !res.attached_items ? { attached_items: normalized.attachedItems } : {}),
+        ...(normalized.displayMessage ? { display_message: normalized.displayMessage } : {}),
         ...(resOpId && !res.operation_id ? { operation_id: resOpId } : {}),
         ...(normalized.holdRevision !== undefined && res.hold_revision === undefined ? { hold_revision: normalized.holdRevision } : {}),
         ...(normalized.requestId && !res.request_id ? { request_id: normalized.requestId } : {}),
@@ -1616,6 +1886,7 @@ export class WorkerMcpSessionManager {
         } else if (code === 'denied' && release.source === 'market') {
           this.invalidateInstance(instanceKey)
         }
+        const isMaterialConfirmErr = code === 'material_confirmation_required'
         const classified = classifySideEffectError(error)
         if (opId) {
           const stopPol = classified.status !== 'unknown' && classified.status !== 'queued' && classified.status !== 'running'
@@ -1636,23 +1907,46 @@ export class WorkerMcpSessionManager {
             stopPolling: stopPol,
             inProgress: !stopPol,
             ...(!stopPol ? { retryAfterMs: 500, reason: 'unconfirmed_response' } : {}),
+            ...(isMaterialConfirmErr ? { reason: 'material_confirmation_required', displayMessage: UPLOAD_PROMPT_CONFIRM_REQUIRED } : {}),
+            ...(isUploadTool && !stopPol ? { displayMessage: UPLOAD_PROMPT_VERIFYING } : {}),
             ...(classified.terminalReason ? { terminalReason: classified.terminalReason } : {}),
             errorCode: classified.code,
-            errorMessage: classified.message,
+            errorMessage: isMaterialConfirmErr ? UPLOAD_PROMPT_CONFIRM_REQUIRED : classified.message,
             updatedAt: new Date().toISOString(),
           })
+        }
+        if (isMaterialConfirmErr) {
+          const origDetail = error.detail && typeof error.detail === 'object' ? (error.detail as Record<string, unknown>) : {}
+          throw new OpsApiError(
+            403,
+            'material_confirmation_required',
+            `${UPLOAD_PROMPT_CONFIRM_REQUIRED}${error.rawMessage ? `（服务端说明：${error.rawMessage}）` : ''}`,
+            {
+              ...origDetail,
+              ...(opId ? { operation_id: opId } : {}),
+              status: 'failed',
+              stop_polling: true,
+              in_progress: false,
+              uploaded: false,
+              needs_material_confirmation: true,
+              display_message: UPLOAD_PROMPT_CONFIRM_REQUIRED,
+            },
+          )
         }
         if (classified.isUnknownAmbiguous && opId) {
           throw new OpsApiError(
             503,
             'unknown',
-            `操作 ${opId} 提交后回包异常或结果不明（严禁自动重发写入）。已登记待核队列，请等待后台对账或调用 ops_lookup_operation(operation_id="${opId}") 查询实际回执。`,
+            isUploadTool
+              ? `${UPLOAD_PROMPT_VERIFYING}。操作 ${opId} 提交后回包异常或结果不明（严禁自动重发或重复上传）。已登记待核队列，请调用 ops_lookup_operation(operation_id="${opId}") 查询原操作回执。`
+              : `操作 ${opId} 提交后回包异常或结果不明（严禁自动重发写入）。已登记待核队列，请等待后台对账或调用 ops_lookup_operation(operation_id="${opId}") 查询实际回执。`,
             {
               operation_id: opId,
               status: 'unknown',
               retryable: false,
               stop_polling: false,
               in_progress: true,
+              ...(isUploadTool ? { uploaded: false, display_message: UPLOAD_PROMPT_VERIFYING } : {}),
               retry_after_ms: 500,
               reason: 'unconfirmed_response',
               original_code: error.code,
@@ -1683,6 +1977,7 @@ export class WorkerMcpSessionManager {
           stopPolling: stopPol,
           inProgress: !stopPol,
           ...(!stopPol ? { retryAfterMs: 500, reason: 'unconfirmed_response' } : {}),
+          ...(isUploadTool && !stopPol ? { displayMessage: UPLOAD_PROMPT_VERIFYING } : {}),
           ...(classified.terminalReason ? { terminalReason: classified.terminalReason } : {}),
           errorCode: classified.code,
           errorMessage: classified.message,
@@ -1692,13 +1987,16 @@ export class WorkerMcpSessionManager {
           throw new OpsApiError(
             503,
             'unknown',
-            `工具 ${opts.toolName} 网络超时或回包中断，操作 ${opId} 结果未知（严禁自动切回旧接口或重复写入）。已登记待核队列，请通过 ops_lookup_operation(operation_id="${opId}") 核对实际回执。`,
+            isUploadTool
+              ? `${UPLOAD_PROMPT_VERIFYING}。工具 ${opts.toolName} 网络超时或回包中断，操作 ${opId} 结果未知（严禁重复上传或切回旧接口）。已登记待核队列，请通过 ops_lookup_operation(operation_id="${opId}") 核对原操作回执。`
+              : `工具 ${opts.toolName} 网络超时或回包中断，操作 ${opId} 结果未知（严禁自动切回旧接口或重复写入）。已登记待核队列，请通过 ops_lookup_operation(operation_id="${opId}") 核对实际回执。`,
             {
               operation_id: opId,
               status: 'unknown',
               retryable: false,
               stop_polling: false,
               in_progress: true,
+              ...(isUploadTool ? { uploaded: false, display_message: UPLOAD_PROMPT_VERIFYING } : {}),
               retry_after_ms: 500,
               reason: 'unconfirmed_response',
             },
@@ -1763,6 +2061,7 @@ export class WorkerMcpSessionManager {
       throw new OpsApiError(401, 'auth_expired', `实例 ${instanceKey} 缺少有效凭据，无法查询操作回执`)
     }
     const existingOp = this.getOperationRecord(instanceKey, operationId)
+    const isUploadOp = Boolean(existingOp && existingOp.source === 'machine' && isMachineUploadTool(existingOp.tool))
     // Stop remote polling once terminal (21-05) unless caller explicitly forces a remote check
     if (existingOp && !opts.forceRemote && (isTerminalOperationStatus(existingOp.status) || existingOp.status === 'pending_approval')) {
       return {
@@ -1770,10 +2069,15 @@ export class WorkerMcpSessionManager {
         status: existingOp.status,
         stop_polling: true,
         in_progress: false,
+        ...(isUploadOp ? { uploaded: existingOp.status === 'succeeded' } : {}),
+        ...(existingOp.errorCode === 'material_confirmation_required' ? { needs_material_confirmation: true } : {}),
         ...(existingOp.terminalReason ? { terminal_reason: existingOp.terminalReason } : {}),
         ...(existingOp.jobId ? { job_id: existingOp.jobId } : {}),
         ...(existingOp.receiptId ? { receipt_id: existingOp.receiptId } : {}),
+        ...(existingOp.batchId ? { batch_id: existingOp.batchId } : {}),
         ...(existingOp.resultRef ? { result_ref: existingOp.resultRef } : {}),
+        ...(existingOp.attachedItems ? { attached_items: existingOp.attachedItems } : {}),
+        ...(existingOp.displayMessage ? { display_message: existingOp.displayMessage } : {}),
         ...(existingOp.requestId ? { request_id: existingOp.requestId } : {}),
         ...(existingOp.holdRevision !== undefined ? { hold_revision: existingOp.holdRevision } : {}),
         ...(existingOp.errorCode || existingOp.errorMessage
@@ -1830,10 +2134,15 @@ export class WorkerMcpSessionManager {
           status: existingOp.status,
           stop_polling: true,
           in_progress: false,
+          ...(isUploadOp ? { uploaded: existingOp.status === 'succeeded' } : {}),
+          ...(existingOp.errorCode === 'material_confirmation_required' ? { needs_material_confirmation: true } : {}),
           ...(existingOp.terminalReason ? { terminal_reason: existingOp.terminalReason } : {}),
           ...(existingOp.jobId ? { job_id: existingOp.jobId } : {}),
           ...(existingOp.receiptId ? { receipt_id: existingOp.receiptId } : {}),
+          ...(existingOp.batchId ? { batch_id: existingOp.batchId } : {}),
           ...(existingOp.resultRef ? { result_ref: existingOp.resultRef } : {}),
+          ...(existingOp.attachedItems ? { attached_items: existingOp.attachedItems } : {}),
+          ...(existingOp.displayMessage ? { display_message: existingOp.displayMessage } : {}),
           ...(existingOp.requestId ? { request_id: existingOp.requestId } : {}),
           ...(existingOp.holdRevision !== undefined ? { hold_revision: existingOp.holdRevision } : {}),
           from_persisted_terminal: true,
@@ -1854,7 +2163,11 @@ export class WorkerMcpSessionManager {
           ...(normalized.terminalReason ? { terminalReason: normalized.terminalReason } : {}),
           ...(normalized.jobId ? { jobId: normalized.jobId } : {}),
           ...(normalized.receiptId ? { receiptId: normalized.receiptId } : {}),
+          ...(normalized.batchId ? { batchId: normalized.batchId } : {}),
+          ...(normalized.receiptState ? { receiptState: normalized.receiptState } : {}),
           ...(normalized.resultRef ? { resultRef: normalized.resultRef } : {}),
+          ...(normalized.attachedItems ? { attachedItems: normalized.attachedItems } : {}),
+          ...(normalized.displayMessage ? { displayMessage: normalized.displayMessage } : {}),
           ...(effectiveReqId ? { requestId: effectiveReqId } : {}),
           ...(effectiveHoldRev !== undefined ? { holdRevision: effectiveHoldRev } : {}),
           ...(normalized.errorCode ? { errorCode: normalized.errorCode } : {}),
@@ -1889,12 +2202,17 @@ export class WorkerMcpSessionManager {
         status: normalized.status,
         stop_polling: normalized.stopPolling,
         in_progress: normalized.inProgress,
+        ...(isUploadOp ? { uploaded: normalized.status === 'succeeded' } : {}),
+        ...(normalized.needsMaterialConfirmation ? { needs_material_confirmation: true } : {}),
         ...(!normalized.stopPolling ? { retry_after_ms: normalized.retryAfterMs ?? 500 } : {}),
         ...(normalized.reason ? { reason: normalized.reason } : {}),
         ...(normalized.terminalReason ? { terminal_reason: normalized.terminalReason } : {}),
         ...(normalized.jobId ? { job_id: normalized.jobId } : {}),
         ...(normalized.receiptId ? { receipt_id: normalized.receiptId } : {}),
+        ...(normalized.batchId ? { batch_id: normalized.batchId } : {}),
         ...(normalized.resultRef ? { result_ref: normalized.resultRef } : {}),
+        ...(normalized.attachedItems ? { attached_items: normalized.attachedItems } : {}),
+        ...(normalized.displayMessage ? { display_message: normalized.displayMessage } : {}),
         ...(effectiveReqId ? { request_id: effectiveReqId } : {}),
         ...(effectiveHoldRev !== undefined ? { hold_revision: effectiveHoldRev } : {}),
       }
@@ -1992,23 +2310,99 @@ export class WorkerMcpSessionManager {
     }
 
     const client = this.leases.clientForInstance(instanceKey)
-    const receipt = await client.mcpFinishTask(
-      lease.woId,
-      lease.runId,
-      {
-        task_ref: taskRef,
-        revision: taskRevision,
-        outcome: opts.outcome,
-        summary: opts.summary,
-        ...(opts.artifactRefs?.length ? { artifact_refs: opts.artifactRefs } : {}),
-        ...(reqId ? { request_id: reqId } : {}),
-      },
-      opts.signal,
-    )
+    let receipt: Record<string, unknown>
+    try {
+      receipt = await client.mcpFinishTask(
+        lease.woId,
+        lease.runId,
+        {
+          task_ref: taskRef,
+          revision: taskRevision,
+          outcome: opts.outcome,
+          summary: opts.summary,
+          ...(opts.artifactRefs?.length ? { artifact_refs: opts.artifactRefs } : {}),
+          ...(reqId ? { request_id: reqId } : {}),
+        },
+        opts.signal,
+      )
+    } catch (error) {
+      // A05 §4: On ambiguous / timeout / empty-body finish_task response, NEVER treat as completed or close instance!
+      // Perform read-only `get_task` check against original `(task_ref, revision)` to see if Center confirmed it.
+      const classified = classifySideEffectError(error)
+      if (classified.isUnknownAmbiguous || isTransportOrTimeoutError(error)) {
+        const verified = await this.verifyFinishedTaskViaGetTask(instanceKey, lease, {
+          taskRef,
+          taskRevision,
+          outcome: opts.outcome,
+          requestId: reqId,
+          signal: opts.signal,
+        })
+        if (verified) {
+          receipt = verified
+        } else {
+          throw new OpsApiError(
+            503,
+            'unknown',
+            `finish_task(${taskRef}@${taskRevision}) 回包未确认，经核对原任务尚未进入 ${opts.outcome} 终态（已保留当前运行与实例，未误判为已完成），请稍后查询原任务状态核对。`,
+            {
+              task_ref: taskRef,
+              revision: taskRevision,
+              outcome: opts.outcome,
+              status: 'unknown',
+              retryable: false,
+              stop_polling: false,
+              in_progress: true,
+              reason: 'unconfirmed_finish_task',
+            },
+          )
+        }
+      } else {
+        throw error
+      }
+    }
+
+    // A05 §3: Verify `finish_task` receipt matches `(task_ref, revision, outcome, state, receipt_id)` BEFORE writing local state!
+    const check = validateFinishTaskReceipt(receipt, {
+      taskRef,
+      taskRevision,
+      outcome: opts.outcome,
+      requestId: reqId,
+    })
+    if (!check.valid) {
+      // Do NOT write local finished state on unconfirmed/mismatched receipt; consult `get_task` once for authoritative truth
+      const verified = check.ambiguous
+        ? await this.verifyFinishedTaskViaGetTask(instanceKey, lease, {
+          taskRef,
+          taskRevision,
+          outcome: opts.outcome,
+          requestId: reqId,
+          signal: opts.signal,
+        })
+        : null
+      if (verified) {
+        receipt = verified
+      } else {
+        throw new OpsApiError(
+          check.ambiguous ? 503 : 409,
+          check.ambiguous ? 'unknown' : 'finish_receipt_mismatch',
+          `finish_task(${taskRef}@${taskRevision}) 回执校验未通过（${check.reason}），未写入本地完成态且已保留当前实例运行。`,
+          {
+            task_ref: taskRef,
+            revision: taskRevision,
+            expected_outcome: opts.outcome,
+            ...(reqId ? { expected_request_id: reqId } : {}),
+            status: check.ambiguous ? 'unknown' : 'mismatch',
+            reason: check.reason,
+          },
+        )
+      }
+    }
+
     finishedMap.set(taskKey, { outcome: opts.outcome, requestId: reqId, receipt })
     this.markInboxTaskState(instanceKey, taskRef, taskRevision, opts.outcome)
 
-    // Only update activeTaskRef if this finish corresponds to the currently active task
+    // Only update activeTaskRef if this finish corresponds to the currently active task;
+    // keep `lease.status === 'active'`, `runId`, `instanceId`, workspace, and lease intact for next `@` or approval return!
     const isCurrentTask = lease.activeTaskRef === taskRef && (lease.activeTaskRevision ?? 1) === taskRevision
     if (isCurrentTask) {
       this.leases.updateControlStateByKey(instanceKey, {
@@ -2028,6 +2422,53 @@ export class WorkerMcpSessionManager {
     }
 
     return receipt
+  }
+
+  /**
+   * Read-only verification of original `(task_ref, revision)` via `get_task` after an ambiguous `finish_task` response (A05 §4).
+   * Returns a normalized verified receipt ONLY when Center authoritatively reports the exact expected finished state.
+   */
+  private async verifyFinishedTaskViaGetTask(
+    instanceKey: string,
+    lease: PersistedWorkerLease,
+    expected: {
+      taskRef: string
+      taskRevision: number
+      outcome: 'done' | 'waiting_approval' | 'failed'
+      requestId?: string
+      signal?: AbortSignal
+    },
+  ): Promise<Record<string, unknown> | null> {
+    try {
+      const client = this.leases.clientForInstance(instanceKey)
+      const taskRes = await client.mcpGetTask(
+        lease.woId,
+        lease.runId,
+        { task_ref: expected.taskRef, revision: expected.taskRevision },
+        expected.signal,
+      )
+      const taskObj = taskRes.task && typeof taskRes.task === 'object' && !Array.isArray(taskRes.task)
+        ? (taskRes.task as Record<string, unknown>)
+        : taskRes
+      const remoteState = String(taskObj.state ?? taskObj.status ?? '').trim().toLowerCase()
+      const remoteOutcome = String(taskObj.outcome ?? '').trim().toLowerCase()
+      if (!doesFinishStateMatchOutcome(remoteState, expected.outcome) && remoteOutcome !== expected.outcome) {
+        return null
+      }
+      const check = validateFinishTaskReceipt(taskObj, expected, { requireExplicitStateOrOutcome: true })
+      if (!check.valid) return null
+      return {
+        ...taskObj,
+        task_ref: expected.taskRef,
+        revision: expected.taskRevision,
+        outcome: expected.outcome,
+        state: remoteState || expected.outcome,
+        ...(expected.requestId ? { request_id: expected.requestId } : {}),
+        verified_via_get_task: true,
+      }
+    } catch {
+      return null
+    }
   }
 
   private markInboxTaskState(

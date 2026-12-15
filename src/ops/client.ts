@@ -304,7 +304,14 @@ export interface AgentMcpExecuteResult {
   operation_id?: string
   job_id?: string
   receipt_id?: string
+  batch_id?: string | null
   result_ref?: string
+  receipt?: Record<string, unknown> | null
+  attached_items?: Array<Record<string, unknown>>
+  display_message?: string
+  needs_material_confirmation?: boolean
+  uploaded?: boolean
+  duplicate_suppressed?: boolean
   request_id?: string
   request_revision?: number
   hold_id?: string | null
@@ -324,7 +331,13 @@ export interface AgentMcpLookupOperationResult {
   status: string
   job_id?: string
   receipt_id?: string
+  batch_id?: string | null
   result_ref?: string
+  receipt?: Record<string, unknown> | null
+  attached_items?: Array<Record<string, unknown>>
+  display_message?: string
+  needs_material_confirmation?: boolean
+  uploaded?: boolean
   terminal_reason?: string
   reason?: string
   error?: unknown
@@ -341,6 +354,7 @@ export function mapMcpErrorCodeToStatus(code: string): number {
       return 401
     case 'denied':
     case 'machine_access_not_held':
+    case 'material_confirmation_required':
     case 'forbidden':
     case 'agent_membership_revoked':
     case 'agent_must_reinvite':

@@ -222,9 +222,11 @@ function sanitizeFilename(raw: string): string {
 
 /**
  * Single-path dispatcher for order write tools:
- * - If instance is v1.1 AND the tool is present in its v1.1 `order` catalog -> routes strictly via `WorkerMcpSessionManager`
- *   (NEVER executes legacy REST and NEVER falls back on v1.1 timeout/503!).
- * - Otherwise (explicit `legacy` instance or non-MCP tool) -> executes legacy REST via `legacyFn`.
+ * - For strict unified `order` write tools (`ops_report_progress`, `ops_post_message`) on `protocolMode === 'v1.1'`:
+ *   routes strictly via `WorkerMcpSessionManager` (auto-refreshing catalog once if uncached). If binding, active task,
+ *   or catalog entry is missing, throws an explicit prompt to wait/refresh and NEVER falls back to legacy REST!
+ * - For non-strict auxiliary order tools on `v1.1`: uses `WorkerMcpSessionManager` when present in `order` catalog.
+ * - For explicit `legacy` instances (`protocolMode !== 'v1.1'`): executes legacy REST via `legacyFn` independently.
  */
 async function executeOrderActionSinglePath<T>(
   host: OpsWorkerToolsHost,
@@ -233,10 +235,38 @@ async function executeOrderActionSinglePath<T>(
   mcpArgs: Record<string, unknown>,
   legacyFn: () => Promise<T>,
   signal?: AbortSignal,
+  opts: { strictUnified?: boolean } = {},
 ): Promise<T> {
   const instKey = leaseKeyOf(lease)
-  if (lease.protocolMode === 'v1.1' && host.workerMcp && lease.activeTaskRef && host.workerMcp.hasOrderCatalogTool(instKey, toolName)) {
-    return (await host.workerMcp.executeOrderAlias(instKey, toolName, mcpArgs, signal)) as unknown as T
+  if (lease.protocolMode === 'v1.1') {
+    if (opts.strictUnified) {
+      if (!host.workerMcp) {
+        throw new OpsApiError(503, 'worker_mcp_unavailable', `当前统一模式宿主未启用 Worker MCP 会话，无法调用 ${toolName}（请检查宿主状态，禁止回退旧接口）`)
+      }
+      assertBindingReady(lease, `调用 ${toolName}`)
+      if (!lease.activeTaskRef) {
+        throw new OpsApiError(
+          409,
+          'no_active_task',
+          `当前统一模式实例尚未领取有效任务，请等待中心派发或刷新任务状态后再调用 ${toolName}（禁止回退旧接口）`,
+        )
+      }
+      let catalog = host.workerMcp.getCachedCatalog(instKey)
+      if (!catalog) {
+        catalog = await host.workerMcp.refreshCatalog(instKey, { force: true, signal })
+      }
+      if (!host.workerMcp.hasOrderCatalogTool(instKey, toolName)) {
+        throw new OpsApiError(
+          409,
+          'catalog_tool_unavailable',
+          `当前统一目录（${catalog.revision || 'unknown'}）尚未开放 ${toolName}，请调用 ops_hub_catalog(refresh=true) 刷新目录或等待中心就绪（禁止回退旧接口）`,
+        )
+      }
+      return (await host.workerMcp.executeOrderAlias(instKey, toolName, mcpArgs, signal)) as unknown as T
+    }
+    if (host.workerMcp && lease.activeTaskRef && host.workerMcp.hasOrderCatalogTool(instKey, toolName)) {
+      return (await host.workerMcp.executeOrderAlias(instKey, toolName, mcpArgs, signal)) as unknown as T
+    }
   }
   return legacyFn()
 }
@@ -661,6 +691,7 @@ export function opsWorkerTools(host: OpsWorkerToolsHost, ticket: Ticket): Tool[]
             { text: args.text, ...(args.request_id ? { request_id: args.request_id } : {}) },
             () => clientForLease(host, lease).postMessage(woId, args.text, args.request_id, signal),
             signal,
+            { strictUnified: true },
           )
         } catch (error) {
           return await handleToolControlError(host, lease, error, signal)
@@ -670,31 +701,30 @@ export function opsWorkerTools(host: OpsWorkerToolsHost, ticket: Ticket): Tool[]
 
     tool({
       name: 'ops_report_progress',
-      description: '向工单实时进度条上报当前排查阶段、工具名与步数（自动绑定本实例 run_id）。',
+      description: '向工单实时进度条上报当前阶段进度（统一模式仅发送 action_text 与可选 step/total 0~100 整数，严禁借此结束任务或关闭 run；结束当前任务请显式调用 ops_finish_task）。',
       schema: z.object({
-        action_text: z.string().trim().min(1).max(500).describe('当前正在执行的动作说明'),
-        tool_name: z.string().max(80).default('DSH-Worker').describe('使用的工具或模块名'),
-        target_name: z.string().max(200).default('').describe('分析对象（如机台名、图号、日志名）'),
-        step: z.number().int().min(1).optional().describe('当前已完成/进行到的步数'),
-        total: z.number().int().min(1).optional().describe('总步数（未知时请省略，勿填 0）'),
-        completed: z.boolean().default(false).describe('本轮任务是否已全部完成'),
+        action_text: z.string().trim().min(1).max(500).describe('当前正在执行的动作说明（1~500 字符）'),
+        tool_name: z.string().max(80).default('DSH-Worker').describe('使用的工具或模块名（仅旧协议兼容字段；统一模式不发送）'),
+        target_name: z.string().max(200).default('').describe('分析对象（仅旧协议兼容字段；统一模式不发送）'),
+        step: z.number().int().min(0).max(100).optional().describe('当前已完成/进行到的步数（0~100 整数）'),
+        total: z.number().int().min(0).max(100).optional().describe('总步数（0~100 整数；未知时可省略）'),
+        completed: z.boolean().default(false).describe('仅旧协议兼容字段；统一模式下不会发送且不会结束任务，请调用 ops_finish_task'),
       }).strict(),
       execute: async (args, signal) => {
         const lease = requireLease(host, ticketId, woId)
         assertActiveWorkRun(lease, '上报执行进度')
+        const isUnified = lease.protocolMode === 'v1.1'
+        const unifiedPayload: Record<string, unknown> = {
+          action_text: args.action_text,
+          ...(args.step !== undefined ? { step: args.step } : {}),
+          ...(args.total !== undefined ? { total: args.total } : {}),
+        }
         try {
           const res = await executeOrderActionSinglePath(
             host,
             lease,
             'ops_report_progress',
-            {
-              tool_name: args.tool_name,
-              target_name: args.target_name,
-              ...(args.step !== undefined ? { step: args.step } : {}),
-              ...(args.total !== undefined ? { total: args.total } : {}),
-              action_text: args.action_text,
-              completed: args.completed,
-            },
+            unifiedPayload,
             () => clientForLease(host, lease).reportProgress(
               lease.runId,
               {
@@ -709,9 +739,18 @@ export function opsWorkerTools(host: OpsWorkerToolsHost, ticket: Ticket): Tool[]
               signal,
             ),
             signal,
+            { strictUnified: true },
           )
-          if (args.completed) {
+          // A05: Unified v1.1 progress reporting NEVER marks local lease/instance `completed`
+          // (not on final step, not at 100%, not on legacy `completed=true`, and never on ambiguous responses).
+          if (!isUnified && args.completed) {
             host.leases.markCompletedByKey(leaseKeyOf(lease))
+          }
+          if (isUnified && args.completed) {
+            return {
+              ...(res && typeof res === 'object' ? (res as Record<string, unknown>) : { ok: true }),
+              task_finish_notice: '统一模式 ops_report_progress 仅上报阶段进度（已忽略 completed/tool_name/target_name），不会结束任务或关闭 run；请显式调用 ops_finish_task(outcome="done", summary=...) 返回待命。',
+            }
           }
           return res
         } catch (error) {
@@ -1204,7 +1243,7 @@ export function opsWorkerTools(host: OpsWorkerToolsHost, ticket: Ticket): Tool[]
 
     tool({
       name: 'ops_hub_execute',
-      description: '通过统一二级 MCP 通道执行当前实例已授权的现场机台工具或市场扩展工具（宿主自动注入任务上下文、catalog_revision 与 operation_id；不会向市场提供者发送工作区、图片或整段对话；若超时或结果未知请调用 ops_lookup_operation 查询回执，严禁重复写入）。',
+      description: '通过统一二级 MCP 通道执行当前实例已授权的现场机台工具或市场扩展工具（宿主自动注入任务上下文、catalog_revision 与 operation_id；不会向市场提供者发送工作区、图片或整段对话；对 upload.files/upload.flow/result.upload 若返回 403 material_confirmation_required 请提示「请工程师确认本次上传材料」并说明确认不代表已上传、切勿轮询；若超时、缺独立 receipt_id 或结果不明请提示「正在核对原操作，请勿重复上传」并仅调用 ops_lookup_operation 查原号，严禁重复上传或提前报成功）。',
       schema: z.object({
         release_id: z.string().trim().min(1).max(160).describe('目录项中的 release_id'),
         tool: z.string().trim().min(1).max(160).describe('目录项中的工具名'),
@@ -1233,7 +1272,7 @@ export function opsWorkerTools(host: OpsWorkerToolsHost, ticket: Ticket): Tool[]
 
     tool({
       name: 'ops_lookup_operation',
-      description: '按原 operation_id 只读查询已排队（queued）、运行中（running）或结果未知（unknown）操作的真实状态与回执（切机、断线或重启后仍可查原作业，终态自动收敛且绝不触发重做、换机重做或二次写入）。',
+      description: '按原 operation_id 只读查询已排队（queued）、运行中（running）或结果未知（unknown）操作的真实状态与回执（切机、断线或重启后仍可查原作业，终态自动收敛且绝不触发重做、换机重做或二次写入；机台上传作业仅在收到真实落单回执及独立 receipt_id 时转 succeeded 并展示实际工单附件）。',
       schema: z.object({
         operation_id: z.string().trim().min(1).max(160).describe('原提交时记录的 operation_id'),
       }).strict(),

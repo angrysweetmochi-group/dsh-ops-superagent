@@ -160,7 +160,11 @@ export interface PersistedOperationRecord {
   reason?: string
   terminalReason?: OperationTerminalReason
   receiptId?: string
+  batchId?: string
+  receiptState?: string
   resultRef?: string
+  attachedItems?: Array<Record<string, unknown>>
+  displayMessage?: string
   requestId?: string
   errorCode?: string
   errorMessage?: string
