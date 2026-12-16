@@ -16,7 +16,7 @@ import { basename, extname, join } from 'node:path'
 import { z } from 'zod'
 import type { Ticket } from '../../core/index.ts'
 import { workerSessionId } from '../../executor/dsh.ts'
-import type { PersistedWorkerLease } from '../../kv.ts'
+import type { PersistedMachineHold, PersistedWorkerLease } from '../../kv.ts'
 import {
   AGENT_LARGE_FILE_APPROVAL_THRESHOLD_BYTES,
   OpsApiError,
@@ -227,6 +227,34 @@ async function handleToolControlError(
 function sanitizeFilename(raw: string): string {
   const clean = basename(raw || 'file.bin').replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').trim()
   return clean || 'file.bin'
+}
+
+/** Projects an optional finite integer for lossless JSON output (preserves 0; represents absent/unknown as null). */
+function normalizeOptionalInt(value: unknown): number | null {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return null
+  const n = Math.trunc(value)
+  return Object.is(n, -0) ? 0 : n
+}
+
+/** Projects `PersistedMachineHold` explicitly into lossless JSON without `undefined` or unprojected fields. */
+function projectCurrentHold(hold: PersistedMachineHold | null | undefined): Record<string, unknown> | null {
+  if (!hold || typeof hold !== 'object') return null
+  return {
+    holdId: typeof hold.holdId === 'string' ? hold.holdId : '',
+    holdRevision: normalizeOptionalInt(hold.holdRevision),
+    requestId: typeof hold.requestId === 'string' ? hold.requestId : null,
+    machineKey: typeof hold.machineKey === 'string' ? hold.machineKey : null,
+    machine: typeof hold.machine === 'string' ? hold.machine : '',
+    machineLabel: typeof hold.machineLabel === 'string' ? hold.machineLabel : null,
+    appId: typeof hold.appId === 'string' ? hold.appId : null,
+    permissions: Array.isArray(hold.permissions)
+      ? hold.permissions.filter((p): p is string => typeof p === 'string')
+      : [],
+    status: typeof hold.status === 'string' ? hold.status : null,
+    activationState: typeof hold.activationState === 'string' ? hold.activationState : null,
+    machineInstanceRevision: typeof hold.machineInstanceRevision === 'string' ? hold.machineInstanceRevision : null,
+    machineCatalogRevision: typeof hold.machineCatalogRevision === 'string' ? hold.machineCatalogRevision : null,
+  }
 }
 
 /**
@@ -621,10 +649,10 @@ export function opsWorkerTools(host: OpsWorkerToolsHost, ticket: Ticket): Tool[]
           local_lease: {
             instance_key: leaseKeyOf(lease),
             env_scope: lease.envScope ?? 'prod',
-            wo_id: lease.woId,
-            worker_actor_id: lease.workerActorId,
-            worker_suffix: lease.workerSuffix,
-            worker_role: lease.workerRole,
+            wo_id: lease.woId ?? '',
+            worker_actor_id: lease.workerActorId ?? '',
+            worker_suffix: lease.workerSuffix ?? '',
+            worker_role: lease.workerRole ?? '',
             protocol_mode: lease.protocolMode ?? (lease.instanceId ? 'v1.1' : 'legacy'),
             instance_id: lease.instanceId ?? '',
             center_bind_status: lease.centerBindStatus
@@ -635,18 +663,18 @@ export function opsWorkerTools(host: OpsWorkerToolsHost, ticket: Ticket): Tool[]
                   : ''),
             binding_status: lease.bindingStatus ?? 'legacy',
             template_id: lease.templateId ?? '',
-            template_revision: lease.templateRevision,
-            binding_revision: lease.bindingRevision,
-            run_id: lease.runId,
-            run_revision: lease.runRevision,
-            lease_id: lease.leaseId,
-            lease_revision: lease.leaseRevision,
-            division_version: lease.divisionVersion,
-            current_hold: lease.activeHold ?? null,
-            hold_revision: lease.holdRevision,
+            template_revision: normalizeOptionalInt(lease.templateRevision),
+            binding_revision: normalizeOptionalInt(lease.bindingRevision),
+            run_id: lease.runId ?? '',
+            run_revision: normalizeOptionalInt(lease.runRevision),
+            lease_id: lease.leaseId ?? '',
+            lease_revision: normalizeOptionalInt(lease.leaseRevision),
+            division_version: normalizeOptionalInt(lease.divisionVersion),
+            current_hold: projectCurrentHold(lease.activeHold),
+            hold_revision: normalizeOptionalInt(lease.holdRevision),
             active_task_ref: lease.activeTaskRef ?? '',
             pending_approval_request_id: lease.pendingApprovalRequestId ?? '',
-            status: lease.status,
+            status: lease.status ?? '',
           },
           remote,
         }
@@ -1392,7 +1420,7 @@ export function opsWorkerTools(host: OpsWorkerToolsHost, ticket: Ticket): Tool[]
           return {
             ok: true,
             catalog_revision: catalog.revision,
-            current_hold: lease.activeHold ?? null,
+            current_hold: projectCurrentHold(lease.activeHold),
             items: catalog.items.map(r => ({
               release_id: r.release_id,
               name: r.name,
