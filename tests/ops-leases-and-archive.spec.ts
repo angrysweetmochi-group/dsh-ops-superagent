@@ -25,12 +25,12 @@ describe('WorkerLeaseManager & ContextArchiver', () => {
     return { dir, store }
   }
 
-  it('persists single-order opsworker lease, reuses active lease, and exposes scoped clientFor(woId)', async () => {
+  it('persists single-order T worker lease, reuses active lease, and exposes scoped Bearer clientFor(woId)', async () => {
     const { store } = makeStore()
     let dispatchCalls = 0
     const master = new OpsApiClient({
-      baseUrl: 'https://127.0.0.1:8443/machine-hub/v2',
-      token: 'opsbot_master_secret_999',
+      baseUrl: 'https://127.0.0.1:8443/personal-assistant/center/v1',
+      token: 't_ctrl_master_secret_999',
       envScope: 'prod',
       analysisHost: 'AG-07',
       fetchImpl: async (url, init) => {
@@ -39,6 +39,8 @@ describe('WorkerLeaseManager & ContextArchiver', () => {
           return new Response(JSON.stringify({
             ok: true,
             lease_id: 'wl-001',
+            instance_id: 'ins-001',
+            agent_id: 'agw-001',
             work_order_id: 'WO-20261214-001',
             run_id: 'run-wo1-w1',
             worker_actor_id: 'worker:WO-20261214-001:W1',
@@ -47,12 +49,12 @@ describe('WorkerLeaseManager & ContextArchiver', () => {
             worker_role: 'worker',
             status: 'active',
             expires_at: new Date(Date.now() + 3600_000).toISOString(),
-            worker_token_once: 'opsworker_wo1_scoped_token_abc123',
+            worker_token: 't_wrk_wo1_scoped_token_abc123',
             division_version: 1,
             run: { run_id: 'run-wo1-w1', division_version: 1 },
           }), { status: 200 })
         }
-        expect((init?.headers as Record<string, string>)['X-Bot-Token']).toBe('opsworker_wo1_scoped_token_abc123')
+        expect((init?.headers as Record<string, string>)['Authorization']).toBe('Bearer t_wrk_wo1_scoped_token_abc123')
         return new Response(JSON.stringify({ ok: true, work_order_id: 'WO-20261214-001' }), { status: 200 })
       },
     })
@@ -65,7 +67,7 @@ describe('WorkerLeaseManager & ContextArchiver', () => {
     expect(second.leaseId).toBe('wl-001')
 
     const woClient = leases.clientFor('WO-20261214-001')
-    expect(woClient.token).toBe('opsworker_wo1_scoped_token_abc123')
+    expect(woClient.token).toBe('t_wrk_wo1_scoped_token_abc123')
     await woClient.getWorkOrder('WO-20261214-001')
   })
 
@@ -73,8 +75,8 @@ describe('WorkerLeaseManager & ContextArchiver', () => {
     const { store } = makeStore()
     const calls: Array<Record<string, unknown>> = []
     const master = new OpsApiClient({
-      baseUrl: 'https://127.0.0.1:8443/machine-hub/v2',
-      token: 'opsbot_master_secret_999',
+      baseUrl: 'https://127.0.0.1:8443/personal-assistant/center/v1',
+      token: 't_ctrl_master_secret_999',
       envScope: 'prod',
       analysisHost: 'AG-07',
       fetchImpl: async (_url, init) => {
@@ -97,7 +99,7 @@ describe('WorkerLeaseManager & ContextArchiver', () => {
     const { dir, store } = makeStore()
     let uploadedPayload: Record<string, unknown> | undefined
     const master = new OpsApiClient({
-      baseUrl: 'https://127.0.0.1:8443/machine-hub/v2',
+      baseUrl: 'https://127.0.0.1:8443/personal-assistant/center/v1',
       token: 'opsbot_SUPERSECRET_MASTER_TOKEN_111',
       envScope: 'prod',
       analysisHost: 'AG-07',
@@ -193,15 +195,29 @@ describe('WorkerLeaseManager & ContextArchiver', () => {
     let failMode: 'none' | 'admin_override_stop' | 'agent_must_reinvite' | 'platform_bug_bot_forbidden' = 'none'
     let renewedInPlace = 0
     const master = new OpsApiClient({
-      baseUrl: 'https://127.0.0.1:8443/machine-hub/v2',
-      token: 'opsbot_master_secret_999',
+      baseUrl: 'https://127.0.0.1:8443/personal-assistant/center/v1',
+      token: 't_ctrl_master_secret_999',
       envScope: 'prod',
       analysisHost: 'AG-07',
-      fetchImpl: async (url) => {
+      fetchImpl: async (url, init) => {
         calls++
-        if (String(url).includes('/workers/wl-exp/renew')) {
+        const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : {}
+        if (String(url).includes('/dispatch-worker') && body.reuse_existing === true && (body.target_instance_id || body.legacy_lease_id || body.target_run_id)) {
           renewedInPlace++
-          return new Response(JSON.stringify({ ok: true, expires_at: new Date(Date.now() + 7200_000).toISOString() }), { status: 200 })
+          return new Response(JSON.stringify({
+            ok: true,
+            reused: true,
+            lease_id: 'wl-exp',
+            instance_id: 'ins-exp',
+            agent_id: 'agw-exp',
+            work_order_id: 'WO-20261214-010',
+            run_id: 'run-wo10-r1',
+            worker_actor_id: 'worker:WO-20261214-010:W1',
+            worker_suffix: 'W1',
+            worker_role: 'worker',
+            worker_token: 't_wrk_renewed_w1',
+            expires_at: new Date(Date.now() + 7200_000).toISOString(),
+          }), { status: 200 })
         }
         if (failMode === 'admin_override_stop') {
           return new Response(JSON.stringify({ detail: { code: 'admin_override_stop', message: 'admin locked' } }), { status: 409 })
@@ -215,6 +231,8 @@ describe('WorkerLeaseManager & ContextArchiver', () => {
         return new Response(JSON.stringify({
           ok: true,
           lease_id: 'wl-exp',
+          instance_id: 'ins-exp',
+          agent_id: 'agw-exp',
           work_order_id: 'WO-20261214-010',
           run_id: 'run-wo10-r1',
           round_no: 1,
@@ -224,7 +242,7 @@ describe('WorkerLeaseManager & ContextArchiver', () => {
           worker_role: 'worker',
           status: 'active',
           expires_at: new Date(Date.now() + 60_000).toISOString(), // expiring within 10 min!
-          worker_token_once: 'opsworker_expiring_w1',
+          worker_token: 't_wrk_expiring_w1',
           division_version: 1,
           run: { run_id: 'run-wo10-r1', round_no: 1, division_version: 1 },
         }), { status: 200 })
@@ -234,11 +252,19 @@ describe('WorkerLeaseManager & ContextArchiver', () => {
     const leases = new WorkerLeaseManager(store, () => master)
     const first = await leases.ensureWorkLease('WO-20261214-010', 't-10')
     expect(first.roundNo).toBe(1)
+    expect(first.tAdopted).toBe(true)
 
-    // Expiring active #W1 renews in-place via /workers/{lease_id}/renew (never spawns #W2)
+    // Active T-adopted #W1 is reused directly without calling legacy M renew or spawning #W2
+    const reused = await leases.ensureWorkLease('WO-20261214-010', 't-10')
+    expect(reused.workerSuffix).toBe('W1')
+    expect(reused.instanceId).toBe('ins-exp')
+
+    // Pre-migration legacy #W1 (tAdopted=false) is adopted in-place on T via dispatch-worker(reuse_existing=true), never spawning #W2
+    leases.save({ ...first, tAdopted: false, workerToken: 'opsworker_legacy_w1' })
     const refreshed = await leases.ensureWorkLease('WO-20261214-010', 't-10')
     expect(renewedInPlace).toBe(1)
     expect(refreshed.workerSuffix).toBe('W1')
+    expect(refreshed.tAdopted).toBe(true)
 
     // 409 admin_override_stop -> 1 call only (no #W2 fallback), records adminOverrideStopped
     calls = 0

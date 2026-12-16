@@ -6,6 +6,7 @@ import { z } from 'zod'
 import { defaultSkillsDir } from './infra/environment.ts'
 import { isAbsolutePath } from './infra/paths.ts'
 import { LIMITS } from './limits.ts'
+import { DEFAULT_T_CENTER_URL, normalizeTBaseUrl, OpsApiError } from './ops/client.ts'
 import { SetupError } from './setup.ts'
 
 const reason = (error: unknown): string => error instanceof Error ? error.message : String(error)
@@ -61,7 +62,7 @@ export function machineOf(config: DeploymentConfig): Machine {
 }
 
 export const OpsAccountSchema = z.object({
-  baseUrl: z.string().trim().default('https://110.42.211.132:8080/machine-hub/v2'),
+  baseUrl: z.string().trim().default(DEFAULT_T_CENTER_URL),
   botToken: z.string().trim().default(''),
   envScope: z.enum(['prod', 'demo']).default('prod'),
   analysisHost: z.string().trim().default(''),
@@ -89,11 +90,16 @@ export interface Deployment extends Machine {
   ops: OpsDeploymentInfo
 }
 
-/** Narrow probe client interface matching live ops-api v3.1.0 responses. */
+/** Narrow probe client interface matching Agent Center T `/personal-assistant/center/v1/org/*` responses. */
 export interface OpsSetupProbeClient {
   whoami(): Promise<{
     ok?: boolean
     authenticated?: boolean
+    env_scope?: string
+    kind?: string
+    agent_id?: string
+    controller_id?: string
+    enabled?: boolean
     actor?: {
       actor_id?: string
       actor_type?: string
@@ -121,6 +127,7 @@ export interface OpsSetupProbeClient {
     ok?: boolean
     env_scope?: string
     hub_instance_id?: string
+    controller_id?: string
     agent_actor_id?: string
   }>
 }
@@ -133,10 +140,10 @@ export type OpsProbeFactory = (config: {
 }) => OpsSetupProbeClient
 
 /**
- * Verify ops-platform-v3 master bot connectivity & authorization using real ops-api v3.1.0 fields:
- * 1) GET /me -> authenticated === true, actor.actor_type === 'bot', !actor.scoped_work_order_id, actor.bot_role !== 'triage'
- * 2) GET /actors -> enabled === true and (for prod) publish_status === 'published'
- * 3) GET /v3/agent/control-state?env_scope=... -> verifies env_scope alignment
+ * Verify Agent Center T organization controller connectivity & authorization (ZERO direct M requests):
+ * 1) GET /org/whoami -> authenticated === true, kind === 'controller' (or bot_role !== 'worker'/'triage'), enabled !== false
+ * 2) GET /org/actors -> verifies enabled === true and (for prod) publish_status === 'published'
+ * 3) GET /org/control-state -> verifies env_scope alignment and resolves hub_instance_id
  */
 export async function resolveOpsDeployment(
   machine: Machine,
@@ -144,8 +151,17 @@ export async function resolveOpsDeployment(
   createClient: OpsProbeFactory,
 ): Promise<Deployment> {
   const cfg = OpsAccountSchema.parse(rawOpsConfig ?? {})
-  const baseUrl = cfg.baseUrl.replace(/\/+$/, '')
-  if (!baseUrl) throw new SetupError('opsUrlUnset')
+  const rawBaseUrl = cfg.baseUrl.replace(/\/+$/, '')
+  if (!rawBaseUrl) throw new SetupError('opsUrlUnset')
+  let baseUrl: string
+  try {
+    baseUrl = normalizeTBaseUrl(rawBaseUrl)
+  } catch (error) {
+    if (error instanceof OpsApiError && error.code === 'direct_m_forbidden') {
+      throw new SetupError('opsDirectMForbidden', { baseUrl: rawBaseUrl })
+    }
+    throw new SetupError('opsUnreachable', { baseUrl: rawBaseUrl, output: reason(error) })
+  }
   if (!cfg.botToken) throw new SetupError('opsTokenUnset')
   if (cfg.envScope === 'prod' && !baseUrl.startsWith('https://')) {
     throw new SetupError('opsHttpsRequired', { baseUrl })
@@ -158,7 +174,7 @@ export async function resolveOpsDeployment(
     analysisHost,
   })
 
-  // Step 1: GET /me (real ops-api v3.1.0 returns HTTP 200 { ok, authenticated, actor })
+  // Step 1: GET /org/whoami on T
   let me: Awaited<ReturnType<OpsSetupProbeClient['whoami']>>
   try {
     me = await client.whoami()
@@ -170,8 +186,12 @@ export async function resolveOpsDeployment(
     throw new SetupError('opsUnreachable', { baseUrl, output: reason(error) })
   }
 
-  if (me.authenticated === false || me.ok === false || (me.actor === null && !me.actor_id)) {
-    throw new SetupError('opsAuthFailed', { baseUrl, output: 'GET /me returned authenticated=false' })
+  if (me.authenticated === false || me.ok === false || (me.actor === null && !me.actor_id && !me.controller_id)) {
+    throw new SetupError('opsAuthFailed', { baseUrl, output: 'GET /org/whoami returned authenticated=false' })
+  }
+  const meEnv = String(me.env_scope ?? '').trim().toLowerCase()
+  if (meEnv && meEnv !== cfg.envScope) {
+    throw new SetupError('opsEnvMismatch', { actual: meEnv, expected: cfg.envScope })
   }
   const actor = (me.actor && typeof me.actor === 'object' ? me.actor : me) as {
     actor_id?: string
@@ -181,22 +201,26 @@ export async function resolveOpsDeployment(
     bot_role?: string
     scoped_work_order_id?: string
   }
-  const actorType = String(actor.actor_type ?? '').trim().toLowerCase()
-  const actorId = String(actor.actor_id ?? '').trim()
-  const botRole = String(actor.bot_role ?? '').trim().toLowerCase()
+  const kind = String(me.kind ?? '').trim().toLowerCase()
+  const actorType = String(actor.actor_type ?? (kind === 'controller' || kind === 'worker' ? 'bot' : '')).trim().toLowerCase()
+  const actorId = String(actor.actor_id ?? me.controller_id ?? me.actor_id ?? '').trim()
+  const botRole = String(actor.bot_role ?? (kind || '')).trim().toLowerCase()
   const scopedWo = String(actor.scoped_work_order_id ?? '').trim()
 
-  if (actorType !== 'bot' || !actorId) {
-    throw new SetupError('opsNotBot', { actorType: actorType || 'unknown' })
+  if ((actorType !== 'bot' && kind !== 'controller') || !actorId) {
+    throw new SetupError('opsNotBot', { actorType: actorType || kind || 'unknown' })
   }
-  if (scopedWo || botRole === 'worker') {
+  if (scopedWo || kind === 'worker' || botRole === 'worker' || botRole === 'kb_summary') {
     throw new SetupError('opsScopedWorkerToken', { actorId })
   }
   if (actorId === 'bot:triage' || botRole === 'triage') {
     throw new SetupError('opsTriageForbidden', { actorId })
   }
+  if (me.enabled === false) {
+    throw new SetupError('opsDisabled', { actorId })
+  }
 
-  // Step 2: GET /actors (check enabled & publish_status)
+  // Step 2: GET /org/actors on T
   let actorsResp: Awaited<ReturnType<OpsSetupProbeClient['listActors']>>
   try {
     actorsResp = await client.listActors()
@@ -208,13 +232,13 @@ export async function resolveOpsDeployment(
     if (actorRecord.enabled === false || actorRecord.enabled === 0) {
       throw new SetupError('opsDisabled', { actorId })
     }
-    const pubStatus = String(actorRecord.publish_status ?? 'sandbox').trim().toLowerCase()
+    const pubStatus = String(actorRecord.publish_status ?? 'published').trim().toLowerCase()
     if (cfg.envScope === 'prod' && pubStatus !== 'published') {
       throw new SetupError('opsNotPublished', { actorId, status: pubStatus })
     }
   }
 
-  // Step 3: GET /v3/agent/control-state?env_scope=...
+  // Step 3: GET /org/control-state on T
   let control: Awaited<ReturnType<OpsSetupProbeClient['getControlState']>>
   try {
     control = await client.getControlState()
@@ -235,9 +259,9 @@ export async function resolveOpsDeployment(
       analysisHost,
       actorId,
       username: String(actor.username ?? actorId),
-      displayName: String(actor.display_name ?? actor.username ?? actorId),
-      botRole: botRole || 'resolver',
-      hubInstanceId: String(control.hub_instance_id ?? ''),
+      displayName: String(actor.display_name ?? me.display_name ?? actor.username ?? actorId),
+      botRole: botRole || 'controller',
+      hubInstanceId: String(control.hub_instance_id ?? `agent-center:${cfg.envScope}`),
     },
   }
 }

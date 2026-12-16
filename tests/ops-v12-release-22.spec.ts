@@ -172,13 +172,13 @@ async function createRelease22Harness(
       try { body = JSON.parse(rawBody) as Record<string, unknown> } catch { body = {} }
     }
     const url = new URL(req.url ?? '/', 'http://127.0.0.1')
-    const token = String(req.headers['x-bot-token'] ?? '')
+    const token = String(req.headers['authorization'] ?? '').replace(/^Bearer\s+/i, '').trim() || String(req.headers['x-bot-token'] ?? '')
     await routeHandler({ req, res, url, method: req.method ?? 'GET', body, rawBody, token })
   })
   servers.push(srv)
   await new Promise<void>(resolveReady => srv.listen(0, '127.0.0.1', resolveReady))
   const port = (srv.address() as { port: number }).port
-  const baseUrl = `http://127.0.0.1:${port}/machine-hub/v2`
+  const baseUrl = `http://127.0.0.1:${port}/personal-assistant/center/v1`
 
   const masterClient = new OpsApiClient({
     baseUrl,
@@ -290,11 +290,11 @@ describe('Release #22 — A05 (Progress / Finish Receipt / 2nd @) & R2', () => {
     ])
 
     const h = await createRelease22Harness(({ url, body, res }) => {
-      if (url.pathname.includes('/v3/agent/runs/') && url.pathname.endsWith('/progress')) {
+      if (url.pathname.endsWith('/progress')) {
         legacyProgressCalls.push(body)
         return sendJson(res, 200, { ok: true, legacy: true })
       }
-      if (url.pathname.endsWith('/agent-mcp')) {
+      if (url.pathname.endsWith('/mcp')) {
         const params = body.params as { name: string; arguments: Record<string, unknown> }
         const toolName = params.name
         const args = params.arguments ?? {}
@@ -516,11 +516,11 @@ describe('Release #22 — A05 (Progress / Finish Receipt / 2nd @) & R2', () => {
     const getTaskCalls: Array<Record<string, unknown>> = []
 
     const h = await createRelease22Harness(({ url, body, res }) => {
-      if (url.pathname.includes('/v3/agent/runs/') && url.pathname.endsWith('/progress')) {
+      if (url.pathname.endsWith('/progress')) {
         legacyProgressCalls.push(body)
         return sendJson(res, 200, { ok: true, legacy: true })
       }
-      if (url.pathname.endsWith('/agent-mcp')) {
+      if (url.pathname.endsWith('/mcp')) {
         const params = body.params as { name: string; arguments: Record<string, unknown> }
         const toolName = params.name
         const args = params.arguments ?? {}
@@ -753,7 +753,7 @@ describe('Release #22 — A06 (Machine Upload Receipt Verification, Unified Prom
         artifactUploads.push(url.pathname)
         return sendJson(res, 200, { ok: true, artifact_id: 'art_local_1', batch_id: 'batch_local_1' })
       }
-      if (url.pathname.endsWith('/agent-mcp')) {
+      if (url.pathname.endsWith('/mcp')) {
         const params = body.params as { name: string; arguments: Record<string, unknown> }
         const toolName = params.name
         const args = params.arguments ?? {}

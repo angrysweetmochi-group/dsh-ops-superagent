@@ -90,13 +90,13 @@ describe('U2-to-D #21 Unified Agent v1.2 Contract Acceptance (21-01..21-05, 21-0
         try { body = JSON.parse(rawBody) as Record<string, unknown> } catch { body = {} }
       }
       const url = new URL(req.url ?? '/', 'http://127.0.0.1')
-      const token = String(req.headers['x-bot-token'] ?? '')
+      const token = String(req.headers['authorization'] ?? '').replace(/^Bearer\s+/i, '').trim() || String(req.headers['x-bot-token'] ?? '')
       await routeHandler({ method: req.method ?? 'GET', url, token, body, rawBody, req, res })
     })
     servers.push(srv)
     await new Promise<void>(resolveReady => srv.listen(0, '127.0.0.1', resolveReady))
     const port = (srv.address() as { port: number }).port
-    const baseUrl = `http://127.0.0.1:${port}/machine-hub/v2`
+    const baseUrl = `http://127.0.0.1:${port}/personal-assistant/center/v1`
 
     const masterClient = new OpsApiClient({
       baseUrl,
@@ -226,7 +226,7 @@ describe('U2-to-D #21 Unified Agent v1.2 Contract Acceptance (21-01..21-05, 21-0
     let mode: 'pages' | 'stalled' | 'http503' | 'stale_hold_page' = 'pages'
 
     const h = await createContractHarness(({ url, body, res }) => {
-      if (url.pathname.endsWith('/v3/agent/control-state')) {
+      if (url.pathname.endsWith('/org/control-state')) {
         const queryObj: Record<string, string> = {}
         for (const [k, v] of url.searchParams.entries()) queryObj[k] = v
         recordedQueries.push(queryObj)
@@ -275,7 +275,7 @@ describe('U2-to-D #21 Unified Agent v1.2 Contract Acceptance (21-01..21-05, 21-0
         return sendJson(res, 200, page.response)
       }
 
-      if (url.pathname.includes('/agent-mcp')) {
+      if (url.pathname.endsWith('/mcp')) {
         const params = (body.params ?? {}) as Record<string, unknown>
         const toolName = String(params.name ?? '')
         const args = (params.arguments ?? {}) as Record<string, unknown>
@@ -384,23 +384,22 @@ describe('U2-to-D #21 Unified Agent v1.2 Contract Acceptance (21-01..21-05, 21-0
     let failNextAck = true
 
     const h = await createContractHarness(({ url, body, res }) => {
-      if (url.pathname.endsWith('/v3/agent/control-state')) {
+      if (url.pathname.endsWith('/org/control-state')) {
         return sendJson(res, 200, {
           ok: true, env_scope: 'demo', hub_instance_id: 'hub_demo', controller_id: 'bot:resolver',
           runs: [], pending_commands: [], worker_holds: [],
           pending_worker_tasks: [], pending_worker_tasks_next_cursor: 0, pending_worker_tasks_has_more: false, pending_worker_tasks_total: 0,
         })
       }
-      const ackMatch = url.pathname.match(/\/v3\/agent\/runs\/([^/]+)\/ack$/)
-      if (ackMatch) {
-        ackRequests.push({ runId: decodeURIComponent(ackMatch[1]!), body })
+      if (url.pathname.endsWith('/org/ack-control')) {
+        ackRequests.push({ runId: String(body.run_id ?? 'run_7'), body })
         if (failNextAck) {
           failNextAck = false
           return sendJson(res, 503, { ok: false, code: 'upstream_timeout', message: 'ack failed transiently' })
         }
         return sendJson(res, 200, { ok: true, confirmed: true, command_id: body.command_id })
       }
-      if (url.pathname.includes('/agent-mcp')) {
+      if (url.pathname.endsWith('/mcp')) {
         const params = (body.params ?? {}) as Record<string, unknown>
         const toolName = String(params.name ?? '')
         const args = (params.arguments ?? {}) as Record<string, unknown>
@@ -518,14 +517,14 @@ describe('U2-to-D #21 Unified Agent v1.2 Contract Acceptance (21-01..21-05, 21-0
     let serverHold: Record<string, unknown> | null = null
 
     const h = await createContractHarness(({ url, body, res }) => {
-      if (url.pathname.endsWith('/v3/agent/control-state')) {
+      if (url.pathname.endsWith('/org/control-state')) {
         return sendJson(res, 200, {
           ok: true, env_scope: 'demo', hub_instance_id: 'hub_demo', controller_id: 'bot:resolver',
           runs: [], pending_commands: [], worker_holds: [],
           pending_worker_tasks: [], pending_worker_tasks_next_cursor: 0, pending_worker_tasks_has_more: false, pending_worker_tasks_total: 0,
         })
       }
-      if (url.pathname.includes('/agent-mcp')) {
+      if (url.pathname.endsWith('/mcp')) {
         const params = (body.params ?? {}) as Record<string, unknown>
         const toolName = String(params.name ?? '')
         const args = (params.arguments ?? {}) as Record<string, unknown>
@@ -788,7 +787,7 @@ describe('U2-to-D #21 Unified Agent v1.2 Contract Acceptance (21-01..21-05, 21-0
     let dispatchMode: 'fresh' | 'duplicate_no_token' | 'conflict_409' = 'fresh'
 
     const h = await createContractHarness(({ url, body, res }) => {
-      if (url.pathname.includes('/workers/') && url.pathname.endsWith('/renew')) {
+      if (url.pathname.endsWith('/dispatch-worker') && body.reuse_existing === true) {
         renewCalls.push(body)
         return sendJson(res, 200, renewMode === 'bound' ? f2104.renew_response : f2104.pending_renew_subset)
       }
@@ -821,7 +820,13 @@ describe('U2-to-D #21 Unified Agent v1.2 Contract Acceptance (21-01..21-05, 21-0
       ttlMinutes: f2104.renew_request.extend_minutes,
       operationId: f2104.renew_request.operation_id,
     })
-    expect(renewCalls[0]).toEqual({ operation_id: 'op_ren_7', extend_minutes: 120 })
+    expect(renewCalls[0]).toMatchObject({
+      operation_id: 'op_ren_7',
+      reuse_existing: true,
+      target_instance_id: 'ins_1',
+      target_run_id: 'run_7',
+      legacy_lease_id: 'lease_7',
+    })
     expect([renewedSame.runId, renewedSame.leaseId, renewedSame.instanceId]).toEqual(['run_7', 'lease_7', 'ins_1'])
     expect(renewedSame.leaseRevision).toBe(2)
     expect(renewedSame.expiresAt).toBe('2026-12-15T17:00:00Z')
@@ -932,7 +937,7 @@ describe('U2-to-D #21 Unified Agent v1.2 Contract Acceptance (21-01..21-05, 21-0
     let lookupBehavior: 'succeeded' | 'late_running' | 'pending_approval' = 'succeeded'
 
     const h = await createContractHarness(({ url, body, res }) => {
-      if (url.pathname.includes('/agent-mcp')) {
+      if (url.pathname.endsWith('/mcp')) {
         const params = (body.params ?? {}) as Record<string, unknown>
         const toolName = String(params.name ?? '')
         const args = (params.arguments ?? {}) as Record<string, unknown>
@@ -1174,7 +1179,7 @@ describe('U2-to-D #21 Unified Agent v1.2 Contract Acceptance (21-01..21-05, 21-0
     const progressReports: Array<Record<string, unknown>> = []
 
     const h = await createContractHarness(({ url, body, res }) => {
-      if (url.pathname.includes('/agent-mcp')) {
+      if (url.pathname.endsWith('/mcp')) {
         const params = (body.params ?? {}) as Record<string, unknown>
         const toolName = String(params.name ?? '')
         const args = (params.arguments ?? {}) as Record<string, unknown>
@@ -1329,7 +1334,7 @@ describe('U2-to-D #21 Unified Agent v1.2 Contract Acceptance (21-01..21-05, 21-0
     let claimErrorCode: 'auth_expired' | 'denied' | 'stale_run' | 'busy' | 'task_expired' | null = 'auth_expired'
 
     const h = await createContractHarness(({ url, body, res }) => {
-      if (url.pathname.includes('/agent-mcp')) {
+      if (url.pathname.endsWith('/mcp')) {
         const params = (body.params ?? {}) as Record<string, unknown>
         const toolName = String(params.name ?? '')
         const args = (params.arguments ?? {}) as Record<string, unknown>

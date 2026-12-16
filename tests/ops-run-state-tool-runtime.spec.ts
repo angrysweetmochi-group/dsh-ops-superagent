@@ -91,7 +91,7 @@ async function createRealToolRuntimeHarness(
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', () => resolve()))
   const addr = server.address()
   if (!addr || typeof addr === 'string') throw new Error('failed to bind loopback server')
-  const baseUrl = `http://127.0.0.1:${addr.port}/machine-hub/v2`
+  const baseUrl = `http://127.0.0.1:${addr.port}/personal-assistant/center/v1`
 
   const store = new Store(join(dir, 'state.sqlite'))
   const masterClient = () => new OpsApiClient({
@@ -281,7 +281,7 @@ describe('Real Sessions + ToolRuntime output contract for ops_get_run_state and 
     for (const c of cases) {
       const h = await createRealToolRuntimeHarness(
         (_req, url, res) => {
-          if (url.pathname.includes('/v3/agent/runs/')) {
+          if (url.pathname.includes('/org/runs/')) {
             return sendJson(res, 200, { ok: true, env_scope: 'demo', run: { run_id: 'run-syn-rt-1', status: 'running', admin_override_stop: false } })
           }
           return sendJson(res, 404, { detail: 'not_found' })
@@ -316,7 +316,7 @@ describe('Real Sessions + ToolRuntime output contract for ops_get_run_state and 
   it('2. 持有中 (active hold): projects nested current_hold losslessly through ToolRuntime, preserving 0, empty permissions[], and stripping undefined/unprojected props', async () => {
     const h = await createRealToolRuntimeHarness(
       (_req, url, res) => {
-        if (url.pathname.includes('/v3/agent/runs/')) {
+        if (url.pathname.includes('/org/runs/')) {
           return sendJson(res, 200, { ok: true, env_scope: 'demo', run: { run_id: 'run-syn-rt-1', status: 'running' } })
         }
         return sendJson(res, 404, { detail: 'not_found' })
@@ -438,7 +438,7 @@ describe('Real Sessions + ToolRuntime output contract for ops_get_run_state and 
   it('3. 撤权后 (after machine hold revoked & after worker lease revoked): returns clean null hold or structured error without lossless JSON crash or token leak', async () => {
     const h = await createRealToolRuntimeHarness(
       (_req, url, res) => {
-        if (url.pathname.includes('/v3/agent/runs/')) {
+        if (url.pathname.includes('/org/runs/')) {
           return sendJson(res, 200, { ok: true, env_scope: 'demo', run: { run_id: 'run-syn-rt-1', status: 'running' } })
         }
         return sendJson(res, 404, { detail: 'not_found' })
@@ -489,7 +489,7 @@ describe('Real Sessions + ToolRuntime output contract for ops_get_run_state and 
     let remoteMode: 'json_false' | 'http_503' = 'json_false'
     const h = await createRealToolRuntimeHarness(
       (_req, url, res) => {
-        if (url.pathname.includes('/v3/agent/runs/')) {
+        if (url.pathname.includes('/org/runs/')) {
           if (remoteMode === 'json_false') {
             return sendJson(res, 200, {
               ok: false,
@@ -572,7 +572,7 @@ describe('Real Sessions + ToolRuntime output contract for ops_get_run_state and 
 
     const h = await createRealToolRuntimeHarness(
       (_req, url, res) => {
-        if (url.pathname.endsWith('/v3/work-orders/WO-SYN-RT-001')) {
+        if (url.pathname.endsWith('/org/work-orders/WO-SYN-RT-001')) {
           return sendJson(res, 200, serverPayload)
         }
         return sendJson(res, 404, { detail: 'not_found' })

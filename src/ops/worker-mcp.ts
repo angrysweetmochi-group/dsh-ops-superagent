@@ -413,24 +413,35 @@ function isTransportOrTimeoutError(error: unknown): boolean {
   return /TimeoutError|AbortError|fetch failed|ECONNRESET|ETIMEDOUT|EPIPE|ECONNABORTED|UND_ERR|socket hang up|premature|terminated|other side closed|unexpected end|network/i.test(msg)
 }
 
-export function parseHoldObject(raw: unknown): PersistedMachineHold | null {
+export function isOrderCatalogSource(source: string | undefined): boolean {
+  return source === 'order' || source === 'boundary_order'
+}
+
+export function permissionsFromAccessLevel(level: unknown): string[] {
+  const s = String(level ?? '').trim().toLowerCase()
+  if (s === 'read_and_upload') return ['READ', 'CAPTURE', 'UPLOAD']
+  if (s === 'read_only') return ['READ']
+  return ['READ']
+}
+
+export function parseHoldObject(raw: unknown, readiness?: string): PersistedMachineHold | null {
   if (!raw || typeof raw !== 'object') return null
   const h = raw as Record<string, unknown>
-  const holdId = String(h.hold_id ?? '').trim()
+  const holdId = String(h.hold_id ?? h.grant_id ?? '').trim()
   if (!holdId) return null
-  const statusStr = String(h.status ?? 'active').trim().toLowerCase()
-  if (statusStr && statusStr !== 'active') return null
+  const statusStr = String(h.status ?? h.state ?? 'active').trim().toLowerCase()
+  if (statusStr && statusStr !== 'active' && statusStr !== 'authorized') return null
   const rawRev = Number(h.hold_revision ?? 0)
   const holdRevision = Number.isFinite(rawRev) ? Math.trunc(rawRev) : 0
-  const permissions = Array.isArray(h.permissions)
+  const permissions = Array.isArray(h.permissions) && h.permissions.length > 0
     ? h.permissions.map(p => String(p).trim().toUpperCase()).filter(Boolean)
-    : []
+    : (h.grant_id || h.access_level ? permissionsFromAccessLevel(h.access_level) : [])
   const machineKey = String(h.machine_key ?? h.machine ?? h.machine_uuid ?? '').trim()
-  const requestId = String(h.request_id ?? '').trim() || undefined
+  const requestId = String(h.request_id ?? h.application_id ?? '').trim() || undefined
   const rawActivation = String(h.activation_state ?? h.activation ?? '').trim().toLowerCase()
-  const activationState = rawActivation === 'none' || rawActivation === 'provisioning' || rawActivation === 'active' || rawActivation === 'paused'
+  const inferredActivation = rawActivation === 'none' || rawActivation === 'provisioning' || rawActivation === 'active' || rawActivation === 'paused'
     ? rawActivation
-    : undefined
+    : (readiness === 'ready' ? 'active' : readiness === 'paused' ? 'paused' : readiness ? 'provisioning' : (statusStr === 'authorized' ? 'active' : undefined))
   return {
     holdId,
     holdRevision,
@@ -440,11 +451,36 @@ export function parseHoldObject(raw: unknown): PersistedMachineHold | null {
     ...(h.machine_label ? { machineLabel: String(h.machine_label).trim() } : {}),
     ...(h.app_id ? { appId: String(h.app_id).trim() } : {}),
     permissions,
-    status: statusStr || 'active',
-    ...(activationState ? { activationState } : {}),
+    status: statusStr === 'authorized' ? 'active' : (statusStr || 'active'),
+    ...(inferredActivation ? { activationState: inferredActivation } : {}),
     ...(h.machine_instance_revision ? { machineInstanceRevision: String(h.machine_instance_revision) } : {}),
     ...(h.machine_catalog_revision ? { machineCatalogRevision: String(h.machine_catalog_revision) } : {}),
   }
+}
+
+export function parseGrantSnapshot(
+  raw: unknown,
+  readiness?: string,
+): {
+  snapshot: Record<string, unknown> | null
+  activeHold: PersistedMachineHold | null
+  pendingApplicationId: string
+  paused: boolean
+} {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { snapshot: null, activeHold: null, pendingApplicationId: '', paused: false }
+  }
+  const snap = raw as Record<string, unknown>
+  const paused = snap.paused === true
+  const activeSource = snap.active !== undefined ? snap.active : (snap.grant_id || snap.hold_id ? snap : null)
+  const activeHold = parseHoldObject(activeSource, paused ? 'paused' : readiness)
+  const pendingObj = snap.pending && typeof snap.pending === 'object' && !Array.isArray(snap.pending)
+    ? (snap.pending as Record<string, unknown>)
+    : null
+  const pendingApplicationId = pendingObj
+    ? String(pendingObj.application_id ?? pendingObj.request_id ?? '').trim()
+    : ''
+  return { snapshot: snap, activeHold, pendingApplicationId, paused }
 }
 
 export interface NormalizedOperationResult {
@@ -531,12 +567,16 @@ export function normalizeOperationStatus(
       : undefined)
   const proposalId = String(raw.proposal_id ?? inner?.proposal_id ?? proposalObj?.proposal_id ?? '').trim() || undefined
   const f2ProposalId = String(raw.f2_proposal_id ?? inner?.f2_proposal_id ?? proposalObj?.f2_proposal_id ?? '').trim() || undefined
-  const requestId = String(raw.request_id ?? inner?.request_id ?? '').trim() || undefined
+  const decisionObj = raw.decision && typeof raw.decision === 'object' && !Array.isArray(raw.decision)
+    ? (raw.decision as Record<string, unknown>)
+    : undefined
+  const requestId = String(raw.request_id ?? raw.application_id ?? inner?.request_id ?? inner?.application_id ?? decisionObj?.application_id ?? '').trim() || undefined
   const holdObjCandidate = (inner?.hold && typeof inner.hold === 'object' ? (inner.hold as Record<string, unknown>) : undefined)
     ?? (raw.hold && typeof raw.hold === 'object' ? (raw.hold as Record<string, unknown>) : undefined)
+    ?? (decisionObj && String(decisionObj.state ?? '').toLowerCase() === 'authorized' ? decisionObj : undefined)
   const holdRevision = optionalNonNegInt(raw.hold_revision ?? inner?.hold_revision ?? holdObjCandidate?.hold_revision)
   const retryAfterMs = optionalPositiveInt(raw.retry_after_ms ?? inner?.retry_after_ms)
-  const reasonStr = String(raw.reason ?? inner?.reason ?? '').trim() || undefined
+  const reasonStr = String(raw.reason ?? inner?.reason ?? raw.reconcile_reason ?? '').trim() || undefined
   const { errorCode, errorMessage } = extractErrorDetails(raw)
   const isUploadTool = opts.source === 'machine' && isMachineUploadTool(opts.tool)
   const isMaterialConfirmRequired = (errorCode ?? '').toLowerCase() === 'material_confirmation_required'
@@ -547,9 +587,9 @@ export function normalizeOperationStatus(
 
   const outerRaw = String(raw.status ?? '').trim().toLowerCase()
   const innerRaw = String(inner?.status ?? '').trim().toLowerCase()
-  // Canonical v1.2 §6 (`21-03.already_granted_subset`): outer `status="succeeded"` + `result.status="already_granted"` + `result.hold`
-  const isAlreadyGranted = (outerRaw === 'already_granted' || innerRaw === 'already_granted')
-    && (outerRaw === '' || outerRaw === 'succeeded' || outerRaw === 'completed' || outerRaw === 'ok' || outerRaw === 'already_granted')
+  // Canonical v1.2 §6 (`21-03.already_granted_subset`) + T boundary `status="authorized"` with `decision`
+  const isAlreadyGranted = (outerRaw === 'already_granted' || innerRaw === 'already_granted' || outerRaw === 'authorized')
+    && (outerRaw === '' || outerRaw === 'succeeded' || outerRaw === 'completed' || outerRaw === 'ok' || outerRaw === 'already_granted' || outerRaw === 'authorized')
   const alreadyGrantedHold = isAlreadyGranted ? holdObjCandidate : undefined
 
   // If outer envelope says generic "ok" while carrying an explicit async job status inside `result.status`, honor the inner job status.
@@ -649,18 +689,18 @@ export function normalizeOperationStatus(
   if (effectiveRaw === 'unavailable') {
     return { status: 'unavailable', stopPolling: true, inProgress: false, ...(reasonStr ? { reason: reasonStr } : {}), ...base }
   }
-  if (effectiveRaw === 'unknown') {
+  if (effectiveRaw === 'unknown' || effectiveRaw === 'reconcile_required' || raw.reconcile_required === true) {
     return {
       status: 'unknown',
       stopPolling: false,
       inProgress: true,
       retryAfterMs: retryAfterMs ?? 500,
-      reason: reasonStr ?? 'unconfirmed_response',
+      reason: reasonStr ?? (effectiveRaw === 'reconcile_required' ? 'reconcile_required' : 'unconfirmed_response'),
       ...(isUploadTool ? { displayMessage: UPLOAD_PROMPT_VERIFYING } : {}),
       ...base,
     }
   }
-  if (effectiveRaw === 'completed' || effectiveRaw === 'succeeded' || effectiveRaw === 'done' || effectiveRaw === 'ok' || effectiveRaw === 'already_granted') {
+  if (effectiveRaw === 'completed' || effectiveRaw === 'succeeded' || effectiveRaw === 'done' || effectiveRaw === 'ok' || effectiveRaw === 'already_granted' || effectiveRaw === 'authorized') {
     // A06 / 21-05 §8: Machine upload jobs (`upload.files`, `upload.flow`, `result.upload`, etc.) MUST obtain a real
     // attached receipt with an independent `receipt_id` (NOT empty, NOT equal to `batch_id` or `job_id`, NOT `receipt: null`,
     // and NOT `receipt.state !== 'attached'`). Only `batch_id` / only `result_ref` / missing receipt -> `unknown`!
@@ -856,9 +896,15 @@ export class WorkerMcpSessionManager {
       if (item.source === 'forms') continue
       // kb_summary mode is strictly read-only closure summary: NO machine, market, or trial extensions
       if (lease.workerRole === 'kb_summary') {
-        if (item.source !== 'order') continue
+        if (!isOrderCatalogSource(item.source)) continue
         const safeTools = item.tools.filter(
-          t => t === 'ops_get_work_order' || t === 'ops_download_file' || t === 'ops_submit_knowledge_summary' || t === 'ops_archive_context',
+          t => t === 'ops_get_work_order'
+            || t === 'ops_download_file'
+            || t === 'ops_report_work'
+            || t === 'ops_submit_knowledge_summary'
+            || t === 'ops_archive_context'
+            || t === 'ops_archive_worker_context'
+            || t === 'ops_get_worker_context',
         )
         if (!safeTools.length) continue
         out.push({ ...item, tools: safeTools })
@@ -1896,10 +1942,19 @@ export class WorkerMcpSessionManager {
       if (!triggerMessageId && triggerSeq === undefined && pagesLoaded >= 5) break
     }
 
-    // 21-07 Step 6: If `direct_mention` has `trigger_message_id` and BOTH `anchor_message` and `messages[]` missed it,
+    const isBoundaryTask = opts.taskRef.startsWith('task_')
+    if (isBoundaryTask && !triggerMessage && typeof context.text === 'string' && context.text.trim()) {
+      triggerMessage = {
+        id: String(context.event_ref ?? triggerMessageId ?? opts.taskRef),
+        event_ref: String(context.event_ref ?? ''),
+        text: context.text,
+      }
+    }
+
+    // 21-07 Step 6: If legacy `direct_mention` has `trigger_message_id` and BOTH `anchor_message` and `messages[]` missed it,
     // re-fetch task context once without cursor; if STILL missing -> mark pending_verification (`trigger_message_unavailable`)
     // and NEVER advance cursor or guess latest message/title!
-    if (effectiveTriggerReason === 'direct_mention' && triggerMessageId && !triggerMessage) {
+    if (!isBoundaryTask && effectiveTriggerReason === 'direct_mention' && triggerMessageId && !triggerMessage) {
       const retryPage = await client.mcpGetContext(
         lease.woId,
         lease.runId,
@@ -1941,16 +1996,22 @@ export class WorkerMcpSessionManager {
     context.messages = deltaMessages
     if (cursor) context.next_cursor = cursor
 
-    // Sync authoritative current_hold & pending_request into lease
-    const currentHold = parseHoldObject(context.current_hold)
+    // Sync authoritative `grant_snapshot` + `machine_readiness` (T boundary) or legacy `current_hold` & `pending_request` into lease
+    const machineReadiness = typeof context.machine_readiness === 'string' ? context.machine_readiness.trim() : undefined
+    const parsedGrant = parseGrantSnapshot(context.grant_snapshot, machineReadiness)
+    const currentHold = parsedGrant.snapshot ? parsedGrant.activeHold : parseHoldObject(context.current_hold, machineReadiness)
     const holdRev = currentHold?.holdRevision
       ?? (typeof context.hold_revision === 'number' ? Math.trunc(context.hold_revision) : lease.holdRevision)
     const pendingReq = context.pending_request && typeof context.pending_request === 'object'
       ? (context.pending_request as Record<string, unknown>)
       : null
-    const rawPendingReqId = pendingReq ? String(pendingReq.request_id ?? '').trim() : ''
     const isApprovalCont = effectiveTriggerReason === 'machine_auth_approved' || effectiveTriggerReason === 'machine_auth_rejected'
-    const pendingReqId = isApprovalCont && sourceRequestId && rawPendingReqId === sourceRequestId ? '' : rawPendingReqId
+    const rawPendingReqId = pendingReq
+      ? String(pendingReq.request_id ?? pendingReq.application_id ?? '').trim()
+      : (parsedGrant.snapshot !== null
+        ? parsedGrant.pendingApplicationId
+        : (isApprovalCont ? '' : String(context.application_id ?? '').trim()))
+    const pendingReqId = isApprovalCont && (!sourceRequestId || rawPendingReqId === sourceRequestId) ? '' : rawPendingReqId
 
     const holdChanged = (lease.activeHold?.holdId ?? null) !== (currentHold?.holdId ?? null)
       || (lease.holdRevision !== undefined && holdRev !== undefined && holdRev !== lease.holdRevision)
@@ -1960,6 +2021,8 @@ export class WorkerMcpSessionManager {
       activeTaskRevision: opts.taskRevision,
       activeTaskState: 'claimed',
       activeHold: currentHold,
+      ...(parsedGrant.snapshot !== null ? { grantSnapshot: parsedGrant.snapshot } : {}),
+      ...(machineReadiness !== undefined ? { machineReadiness } : {}),
       ...(holdRev !== undefined ? { holdRevision: holdRev } : {}),
       pendingApprovalRequestId: pendingReqId || undefined,
       pendingApprovalTaskRef: pendingReqId ? (lease.pendingApprovalTaskRef ?? opts.taskRef) : undefined,
@@ -2050,12 +2113,40 @@ export class WorkerMcpSessionManager {
         opts.signal,
       )
     }
-    const filtered = this.filterCatalogItems(lease, Array.isArray(res.items) ? res.items : [])
+    let effectiveLease = lease
+    const rawItems = Array.isArray(res.items) ? res.items : []
+    const rawMachineItems = rawItems.filter(i => i && i.source === 'machine')
+    // On T-adopted Workers, sync authoritative `grant_snapshot` + `machine_readiness` whenever machine grants appear, switch (A -> B), or disappear
+    const needsGrantSync = Boolean(lease.tAdopted) && (
+      (rawMachineItems.length > 0 && (!lease.activeHold || Boolean(opts.force)))
+      || (rawMachineItems.length === 0 && Boolean(lease.activeHold))
+    )
+    if (needsGrantSync) {
+      try {
+        const ctxSnap = await client.mcpGetContext(
+          lease.woId,
+          lease.runId,
+          { task_ref: taskRef, revision: taskRev },
+          opts.signal,
+        )
+        const mr = typeof ctxSnap.machine_readiness === 'string' ? ctxSnap.machine_readiness.trim() : undefined
+        const pg = parseGrantSnapshot(ctxSnap.grant_snapshot, mr)
+        const hold = pg.snapshot ? pg.activeHold : parseHoldObject(ctxSnap.current_hold, mr)
+        effectiveLease = this.leases.updateControlStateByKey(instanceKey, {
+          activeHold: hold,
+          ...(pg.snapshot !== null ? { grantSnapshot: pg.snapshot } : {}),
+          ...(mr !== undefined ? { machineReadiness: mr } : {}),
+        }) ?? lease
+      } catch {
+        // Non-fatal: keep existing lease state if context snapshot temporarily unavailable
+      }
+    }
+    const filtered = this.filterCatalogItems(effectiveLease, rawItems)
     const next: CachedInstanceCatalog = {
       revision: String(res.revision ?? '').trim(),
       items: filtered,
-      holdId: lease.activeHold?.holdId ?? null,
-      holdRevision: lease.holdRevision,
+      holdId: effectiveLease.activeHold?.holdId ?? null,
+      holdRevision: effectiveLease.holdRevision,
       fetchedAt: new Date().toISOString(),
     }
     this.catalogByInstance.set(instanceKey, next)
@@ -2170,8 +2261,13 @@ export class WorkerMcpSessionManager {
       forceFreshOperation: true,
     })
 
-    if (opts.expectedSource && release.source !== opts.expectedSource) {
-      throw new OpsApiError(403, 'denied', `工具 ${opts.toolName} 来源为 ${release.source}，不符合预期 ${opts.expectedSource}`)
+    if (opts.expectedSource) {
+      const sourceMatches = opts.expectedSource === 'order'
+        ? isOrderCatalogSource(release.source)
+        : release.source === opts.expectedSource
+      if (!sourceMatches) {
+        throw new OpsApiError(403, 'denied', `工具 ${opts.toolName} 来源为 ${release.source}，不符合预期 ${opts.expectedSource}`)
+      }
     }
     if (release.source === 'market' && isReservedToolName(opts.toolName)) {
       throw new OpsApiError(403, 'denied', `市场扩展禁止占用保留工具名 ${opts.toolName}`)
@@ -2642,7 +2738,7 @@ export class WorkerMcpSessionManager {
     if (!catalog) {
       catalog = await this.refreshCatalog(instanceKey, { force: true, signal })
     }
-    const release = catalog.items.find(r => r.source === 'order' && r.tools.includes(toolName))
+    const release = catalog.items.find(r => isOrderCatalogSource(r.source) && r.tools.includes(toolName))
     if (!release) {
       throw new OpsApiError(403, 'denied', `当前工单固定能力目录未开放工具 ${toolName}`)
     }
@@ -2655,11 +2751,11 @@ export class WorkerMcpSessionManager {
     })
   }
 
-  /** Checks whether `toolName` is explicitly provided in this instance's current `order` catalog. */
+  /** Checks whether `toolName` is explicitly provided in this instance's current `order` / `boundary_order` catalog. */
   hasOrderCatalogTool(instanceKey: string, toolName: string): boolean {
     const catalog = this.catalogByInstance.get(instanceKey)
     if (!catalog) return false
-    return catalog.items.some(r => r.source === 'order' && r.tools.includes(toolName))
+    return catalog.items.some(r => isOrderCatalogSource(r.source) && r.tools.includes(toolName))
   }
 
   /**

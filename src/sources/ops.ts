@@ -1,11 +1,13 @@
 /**
- * First-class `ops` Source for ops-platform-v3 (`ops-api` v3.1.0+ & Unified Agent v1.1):
- * - Maintains 1 master `/bots/ws` WebSocket (green online presence + durable `bot_event_outbox` replay)
- * - Maintains 1 master `/v3/agent/stream` SSE stream (real-time invites, structured tasks, restarts, and closure summaries)
+ * First-class `ops` Source fully migrated to Agent Center T (`/personal-assistant/center/v1`):
+ * - Maintains 1 organization controller directed SSE stream (`GET /events/stream`) + heartbeat (`POST /org/heartbeat`)
+ * - Maintains 1 independent abortable SSE stream per active/paused organization Worker instance using its own `worker_token`
+ * - Zero direct D -> M work-order requests (`direct_d_to_m_calls === 0`), zero `/bots/ws` WebSockets, zero M renew/F2 direct calls
  * - Strict per-instance isolation keyed by `(envScope, woId, actorId, instanceId)`:
- *   concurrent `W1` & `W2` on the same work order hold separate Tickets, leases, locks, cursors, catalogs, holds, and queues
- * - Durable task inbox persistence BEFORE advancing channel cursors; deduplicates structured & legacy approval deliveries
- * - Offline reconnect reconciliation syncs authoritative stopped/revoked/paused state BEFORE cursor catch-up
+ *   concurrent `W1` & `W2` on the same work order hold separate Tickets, leases, locks, cursors, catalogs, grants, and queues
+ * - Durable task inbox persistence & event ACK (`POST /events`) ONLY AFTER durable local handling succeeds
+ * - Strict Criterion 03 pause/stop semantics (no 3rd-`@` unpause/fallback bypass; stopped instances never resurrect)
+ * - Explicit T-outage degraded reporting listing affected work orders/instances/tasks with zero M fallback
  * - Enforces mandatory `kb_summary` dual archiving with zero field-machine / market / personal-form tools
  */
 import type { Context } from '@deepseek-ai/cordis'
@@ -27,8 +29,8 @@ import { workerSessionId } from '../executor/dsh.ts'
 import { resolveWorkOrderFolderName } from '../infra/environment.ts'
 import { KV, type PersistedEarlyTaskEvent, type PersistedMachineHold, type PersistedPendingControlAck, type PersistedWorkerLease } from '../kv.ts'
 import {
+  DEFAULT_T_CENTER_URL,
   OpsApiError,
-  type BotWsEvent,
   type ControlEventEnvelope,
   type ControlStateWorkerHold,
   type EnvScope,
@@ -37,12 +39,12 @@ import {
 } from '../ops/client.ts'
 import type { ContextArchiver } from '../ops/context-archive.ts'
 import { isLeaseBindingReady, leaseKeyOf, type InternalBindingStatus, type WorkerLeaseManager } from '../ops/leases.ts'
-import { parseHoldObject, WorkerMcpSessionManager } from '../ops/worker-mcp.ts'
+import { parseGrantSnapshot, parseHoldObject, WorkerMcpSessionManager } from '../ops/worker-mcp.ts'
 import { health, sourceContext, type SourceContext } from './host.ts'
 import type { SourceKind } from './kind.ts'
 
 export const OpsSourceConfigSchema = z.object({
-  baseUrl: z.string().trim().default('https://110.42.211.132:8080/machine-hub/v2'),
+  baseUrl: z.string().trim().default(DEFAULT_T_CENTER_URL),
   botToken: z.string().trim().default(''),
   envScope: z.enum(['prod', 'demo']).default('prod'),
   analysisHost: z.string().trim().default(''),
@@ -76,34 +78,8 @@ function buildMentionTriggerPrompt(senderName: string, senderType: string, seq: 
   ].join('\n')
 }
 
-const MENTION_FALLBACK_THRESHOLD = 3
-
-function buildMentionFallbackPrompt(senderName: string, senderType: string, seq: number, text: string): string {
-  return [
-    `[连续 3 次 @ 无果触发最小兜底拉起 | 发送人：${senderName}(${senderType || 'human'}) | seq=${seq}]`,
-    text,
-    '（系统已自动清理原本地 @ 策略的去重、卡滞任务队列与挂起状态，并重新进入健康 @ 策略。请先调用 ops_get_work_order(after_seq=0)（必要时调用 ops_get_run_state）核对最新上下文，然后用 ops_post_message 简洁回复工程师并回到待命状态；未获机台授权前切勿操作现场机台工具。）',
-  ].join('\n')
-}
-
 function escapeRegExp(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-}
-
-/**
- * Hard safety gate for minimal 3rd-`@` fallback (ONLY 4 checks; human-paused Workers ARE allowed to resume on 3rd `@`):
- * 1. Online with valid scoped worker token and Ticket
- * 2. Not permanently stopped / revoked / completed
- * 3. Not admin-override-stopped and not removed from the work order
- * 4. Interactive work-order Worker (never read-only `kb_summary`)
- */
-function isFallbackEligibleLease(lease: PersistedWorkerLease | undefined): lease is PersistedWorkerLease {
-  if (!lease) return false
-  if (!lease.workerToken || !lease.ticketId) return false
-  if (lease.status === 'stopped' || lease.status === 'revoked' || lease.status === 'completed') return false
-  if (lease.adminOverrideStopped || lease.removedFromOrder) return false
-  if (lease.workerRole !== 'worker') return false
-  return true
 }
 
 /** Lightweight text fallback when structured `mentions[]` is missing, preserving `#W1` vs `#W2` isolation. */
@@ -363,9 +339,26 @@ export interface MasterCatchupResult {
   error?: string
 }
 
+export interface OpsAffectedTaskSummary {
+  workOrderId: string
+  instanceId: string
+  actorId: string
+  status: string
+  activeTaskRef?: string
+  pendingInboxTasks: number
+  pendingUploadProposals: number
+}
+
+export interface OpsOutageReport {
+  degraded: boolean
+  since?: string
+  error?: string
+  affectedTasks: OpsAffectedTaskSummary[]
+}
+
 /**
- * Pure, unit-testable orchestrator controller for the `ops` work-order Source.
- * Strictly isolates locks, queues, cursors, holds, and catalogs per Worker instance (`instanceKey`).
+ * Pure, unit-testable orchestrator controller for the `ops` work-order Source (100% routed via Agent Center T).
+ * Strictly isolates locks, queues, cursors, holds, grants, and catalogs per Worker instance (`instanceKey`).
  */
 export class OpsWorkOrderController {
   readonly workerMcp: WorkerMcpSessionManager
@@ -380,12 +373,194 @@ export class OpsWorkOrderController {
   private masterCatchupNeedsRescan = false
   private masterCatchupStalledUntil = 0
   private migratedLegacyOnce = false
+  private tOutage: { since: string; error: string } | null = null
 
   constructor(private readonly host: OpsControllerHost) {
     this.workerMcp = host.workerMcp ?? new WorkerMcpSessionManager(host.store, host.leases)
     if (typeof host.leases.onInstanceRekeyed === 'function') {
       host.leases.onInstanceRekeyed((oldKey, newKey) => this.rekeyControllerState(oldKey, newKey))
     }
+  }
+
+  /** Records an Agent Center T outage (fail-closed: zero direct M fallback, surfaces exact affected tasks). */
+  recordTOutage(error: unknown): OpsOutageReport {
+    const msg = error instanceof Error ? error.message : String(error ?? 'Agent Center T unreachable')
+    if (!this.tOutage) {
+      this.tOutage = { since: new Date().toISOString(), error: msg.slice(0, 300) }
+    } else {
+      this.tOutage = { ...this.tOutage, error: msg.slice(0, 300) }
+    }
+    return this.getOutageReport()
+  }
+
+  /** Clears Agent Center T outage state once connectivity is restored. */
+  clearTOutage(): void {
+    this.tOutage = null
+  }
+
+  /** Returns explicit Agent Center T degradation status and every affected local work order / Worker instance / task. */
+  getOutageReport(): OpsOutageReport {
+    const active = this.host.leases.listActive(this.envScope())
+    const affectedTasks: OpsAffectedTaskSummary[] = active.map(lease => {
+      const instKey = leaseKeyOf(lease)
+      const pendingInboxTasks = this.workerMcp.listPendingInboxTasks(instKey).length
+      const pendingUploadProposals = Object.values(
+        this.host.store.get(KV.ops.localUploadProposalsByInstance(instKey)) ?? {},
+      ).filter(p => p.status === 'pending_approval' || p.status === 'uploading' || p.status === 'unknown').length
+      return {
+        workOrderId: lease.woId,
+        instanceId: lease.instanceId || lease.runId || instKey,
+        actorId: lease.workerActorId,
+        status: lease.status,
+        ...(lease.activeTaskRef ? { activeTaskRef: lease.activeTaskRef } : {}),
+        pendingInboxTasks,
+        pendingUploadProposals,
+      }
+    })
+    if (!this.tOutage) {
+      return { degraded: false, affectedTasks }
+    }
+    return {
+      degraded: true,
+      since: this.tOutage.since,
+      error: this.tOutage.error,
+      affectedTasks,
+    }
+  }
+
+  /** Formats a compact health-board summary naming every affected work order/instance during a T outage. */
+  formatOutageDetail(prefix = 'Agent Center T 不可用（已阻断直连 M）'): string {
+    const report = this.getOutageReport()
+    const affected = report.affectedTasks
+      .map(t => `${t.workOrderId}/${t.instanceId}${t.activeTaskRef ? `(${t.activeTaskRef})` : ''}`)
+      .slice(0, 8)
+    const affectedNote = affected.length
+      ? `受影响工单/实例(${report.affectedTasks.length}): ${affected.join(', ')}`
+      : '当前无活跃工单实例受影响'
+    return `${prefix}: ${report.error ?? 'unreachable'} | ${affectedNote}`
+  }
+
+  /** Stops ONE exact Worker instance via Agent Center T (`POST /org/workers/{id}/stop`) without disturbing siblings. */
+  async stopWorkerInstance(
+    instanceKey: string,
+    reason = 'controller_stopped',
+    signal?: AbortSignal,
+  ): Promise<{ stopped: boolean; instanceId: string; alreadyStopped?: boolean }> {
+    return this.withInstanceLock(instanceKey, async () => {
+      const lease = this.host.leases.getByInstanceKey(instanceKey)
+      if (!lease) return { stopped: false, instanceId: '' }
+      if (lease.ticketId) {
+        await this.host.haltWorkerTurn(lease.ticketId, reason).catch(() => {})
+      }
+      this.purgeEarlyTasksForLease(lease)
+      this.workerMcp.terminateInstance(instanceKey)
+      const remote = await this.host.leases.stopWorkerOnT(instanceKey, reason, signal)
+      if (lease.ticketId) {
+        const ticket = this.host.store.tickets.get(lease.ticketId)
+        if (ticket && liveTicket(ticket)) {
+          this.host.engine.stopTicket(lease.ticketId, reason)
+        }
+      }
+      return {
+        stopped: remote.stopped !== false,
+        instanceId: String(remote.instance_id ?? lease.instanceId ?? ''),
+        ...(remote.already_stopped === true ? { alreadyStopped: true } : {}),
+      }
+    })
+  }
+
+  /**
+   * Handles ONE directed event from Agent Center T (`/events/stream` or `POST /events` poll) for either the
+   * Organization Controller (`instanceKey === null`) or an exact Organization Worker (`instanceKey` string):
+   * 1) Handles `event: closed` on a Worker stream by stopping ONLY that Worker locally (zero sibling impact).
+   * 2) Durably executes `handleControlEvent` FIRST.
+   * 3) Advances the exact per-instance or controller event cursor ONLY AFTER durable handling succeeds.
+   * 4) Calls T `POST /events { action: 'ack', event_id, task_ref? }` ONLY AFTER durable handling succeeds.
+   */
+  async handleDirectedOrgEvent(
+    instanceKey: string | null,
+    ev: ControlEventEnvelope,
+    signal?: AbortSignal,
+  ): Promise<{ handled: boolean; acked: boolean; closed?: boolean }> {
+    const envScope = this.envScope()
+    if (ev.event === 'connected') {
+      this.clearTOutage()
+      return { handled: true, acked: false }
+    }
+
+    if (ev.event === 'closed') {
+      if (instanceKey) {
+        await this.withInstanceLock(instanceKey, async () => {
+          const lease = this.host.leases.getByInstanceKey(instanceKey)
+          if (!lease) return
+          if (lease.ticketId) await this.host.haltWorkerTurn(lease.ticketId, 't_stream_closed').catch(() => {})
+          this.purgeEarlyTasksForLease(lease)
+          this.workerMcp.terminateInstance(instanceKey)
+          this.host.leases.updateControlStateByKey(instanceKey, { status: 'stopped', workerToken: '' })
+          if (lease.ticketId) {
+            const ticket = this.host.store.tickets.get(lease.ticketId)
+            if (ticket && liveTicket(ticket)) this.host.engine.stopTicket(lease.ticketId, 't_stream_closed')
+          }
+        })
+      }
+      return { handled: true, acked: false, closed: true }
+    }
+
+    // Bind Worker-stream events strictly to that Worker's authoritative identity so cross-worker spoofing is impossible
+    let normalizedEv = ev
+    if (instanceKey) {
+      const lease = this.host.leases.getByInstanceKey(instanceKey)
+      if (!lease) return { handled: false, acked: false }
+      if (ev.instanceId && lease.instanceId && ev.instanceId !== lease.instanceId) {
+        return { handled: false, acked: false }
+      }
+      normalizedEv = {
+        ...ev,
+        envScope: ev.envScope || lease.envScope || envScope,
+        workOrderId: ev.workOrderId || lease.woId,
+        instanceId: ev.instanceId || lease.instanceId,
+        runId: ev.runId || lease.runId,
+        actorId: ev.actorId || lease.workerActorId,
+      }
+    }
+
+    await this.handleControlEvent(normalizedEv, signal)
+
+    // Advance durable event cursor ONLY AFTER handling succeeded
+    if (ev.seqId > 0) {
+      if (instanceKey) {
+        const prev = this.host.store.get(KV.ops.workerEventCursorByInstance(instanceKey)) ?? 0
+        if (ev.seqId > prev) this.host.store.set(KV.ops.workerEventCursorByInstance(instanceKey), ev.seqId)
+      } else {
+        const prev = this.host.store.get(KV.ops.controllerEventCursorByEnv(envScope)) ?? 0
+        if (ev.seqId > prev) {
+          this.host.store.set(KV.ops.controllerEventCursorByEnv(envScope), ev.seqId)
+          this.host.store.set(KV.ops.lastEventId, ev.seqId)
+        }
+      }
+    }
+
+    // ACK directed event back to T (`POST /events { action: 'ack', event_id, task_ref? }`) ONLY AFTER durable handling!
+    let acked = false
+    const eventId = String(normalizedEv.eventId ?? '').trim()
+    if (eventId) {
+      const ackClient = instanceKey
+        ? (this.host.leases.getByInstanceKey(instanceKey)?.workerToken
+          ? this.host.leases.clientForInstance(instanceKey)
+          : undefined)
+        : this.host.masterClient()
+      if (ackClient) {
+        try {
+          await ackClient.ackEvent(eventId, normalizedEv.taskRef || undefined, signal)
+          acked = true
+        } catch (error) {
+          if (!(error instanceof OpsApiError && (error.status === 404 || error.status === 401))) {
+            this.host.logger?.warn('[ops-t-events] Failed to ACK event %s: %s', eventId, String(error))
+          }
+        }
+      }
+    }
+    return { handled: true, acked }
   }
 
   /** Keeps controller & MCP in-memory per-instance state synced when a placeholder/legacy key is re-indexed to a bound key. */
@@ -857,162 +1032,6 @@ export class OpsWorkOrderController {
     if (this.host.leases.listByWo(woId, this.envScope()).length <= 1) {
       this.host.store.set(KV.ops.lastSeqByWo(woId), seq)
     }
-  }
-
-  /**
-   * Resolves a target Worker lease WITHOUT rejecting stale revisions (used strictly to count
-   * unanswered `@` strikes for the minimal 3rd-`@` fallback when normal `resolveTargetLease` dropped an event).
-   */
-  private findLeaseIgnoringRevisions(ev: ControlEventEnvelope): PersistedWorkerLease | undefined {
-    const woId = ev.workOrderId || String(ev.data.work_order_id ?? '').trim()
-    if (!woId) return undefined
-    const cfgEnv = this.envScope()
-    const evEnv = ev.envScope ? (ev.envScope === 'demo' ? 'demo' : 'prod') : cfgEnv
-    if (ev.envScope && evEnv !== cfgEnv) return undefined
-    const actorCandidate = (
-      ev.actorId
-      || ev.targetWorkerId
-      || String(ev.data.target_worker_id ?? ev.data.actor_id ?? ev.data.agent_actor_id ?? ev.data.mentioned_id ?? '').trim()
-    ) || undefined
-    const explicitActor = actorCandidate && actorCandidate !== 'bot:resolver' ? actorCandidate : undefined
-    const workerSuffix = String(ev.data.worker_suffix ?? '').trim() || undefined
-    const matched = this.host.leases.findInstance({
-      envScope: evEnv,
-      woId,
-      instanceId: ev.instanceId || undefined,
-      actorId: explicitActor,
-      runId: ev.runId || undefined,
-      workerSuffix,
-    })
-    if (matched) return matched
-    if (!ev.instanceId && !explicitActor && !ev.runId && !workerSuffix) {
-      const allOnWo = this.host.leases.listByWo(woId, evEnv)
-      if (allOnWo.length === 1) return allOnWo[0]
-    }
-    return undefined
-  }
-
-  /**
-   * Minimal 3rd-`@` fallback wake:
-   * 1) Clears ALL old local `@` strategy state (dedup sets, processed events, stuck taskInbox/earlyTasks,
-   *    stale approval/task state, MCP cache, and local `paused` state) and anchors `lastFallbackSeq` / `lastSeq`.
-   * 2) Runs one best-effort authoritative `control-state` sync so healthy `v1.1` tasks can resume cleanly.
-   * 3) If still not woken, directly wakes the Worker Ticket with a one-shot plain-text reply grant (`fallbackReplyOnce`)
-   *    that clears automatically after replying or finishing the turn — returning to healthy normal `@` mode.
-   */
-  private async executeMentionFallbackWake(
-    params: {
-      instanceKey: string
-      woId: string
-      ticketId: string
-      seq: number
-      senderId: string
-      senderName: string
-      senderType: string
-      text: string
-      createdAt: string
-      msgId?: string
-    },
-    signal?: AbortSignal,
-  ): Promise<boolean> {
-    let activeKey = params.instanceKey
-    let cleared = false
-    await this.withInstanceLock(activeKey, async () => {
-      const fresh = this.host.leases.getByInstanceKey(activeKey) ?? this.host.leases.getByTicket(params.ticketId)
-      if (!isFallbackEligibleLease(fresh)) return
-      if (this.host.isTurnRunning(fresh.ticketId)) return
-      activeKey = leaseKeyOf(fresh)
-
-      // 1. Wipe old `@` strategy state so the Worker cleanly re-enters healthy `@` mode
-      const prefix = `${activeKey}:`
-      for (const k of [...this.deliveredMentionKeys]) {
-        if (k.startsWith(prefix)) this.deliveredMentionKeys.delete(k)
-      }
-      this.host.store.delete(KV.ops.processedEventsByInstance(activeKey))
-      this.host.store.delete(KV.ops.taskInboxByInstance(activeKey))
-      this.purgeEarlyTasksForLease(fresh)
-      this.workerMcp.invalidateInstance(activeKey)
-
-      this.host.leases.updateControlStateByKey(activeKey, {
-        ...(fresh.status === 'paused' ? { status: 'active' } : {}),
-        activeTaskState: 'idle',
-        pendingApprovalRequestId: undefined,
-        pendingApprovalTaskRef: undefined,
-      })
-
-      this.host.leases.resetMentionFallbackState(activeKey, {
-        lastFallbackSeq: params.seq > 0 ? params.seq : undefined,
-        grantReplyOnce: true,
-      })
-      if (params.seq > 0 && params.seq > this.lastSeqOf(activeKey, params.woId)) {
-        this.setLastSeq(activeKey, params.woId, params.seq)
-      }
-      cleared = true
-    })
-    if (!cleared) return false
-
-    // 2. One best-effort authoritative sync (outside instance lock to avoid deadlock)
-    await this.reconcileMasterPendingTasks(signal, { fromZero: true }).catch(() => ({ pages: 0, fetched: 0, merged: 0, dispatched: 0 }))
-
-    // 3. Re-resolve latest key (in case sync rekeyed it) and wake directly if not already started by sync
-    const latestLease = this.host.leases.getByTicket(params.ticketId) ?? this.host.leases.getByInstanceKey(activeKey)
-    if (!isFallbackEligibleLease(latestLease)) return false
-    const finalKey = leaseKeyOf(latestLease)
-    let woken = false
-    await this.withInstanceLock(finalKey, async () => {
-      const current = this.host.leases.getByInstanceKey(finalKey)
-      if (!isFallbackEligibleLease(current)) return
-      // If authoritative sync ALREADY woke a healthy v1.1 task, keep that wake and mark done!
-      if (this.host.isTurnRunning(current.ticketId) || !this.host.leases.hasFallbackReplyGrant(finalKey)) {
-        woken = true
-        return
-      }
-      const ticket = this.host.store.tickets.get(current.ticketId)
-      if (!ticket) return
-      const trigKey = key(
-        'ops',
-        'mention-fallback',
-        finalKey,
-        params.seq > 0 ? String(params.seq) : (params.msgId || String(Date.now())),
-      )
-      const trig = this.buildTrigger(
-        trigKey,
-        params.woId,
-        params.senderId || params.senderName,
-        true,
-        buildMentionFallbackPrompt(params.senderName, params.senderType, params.seq > 0 ? params.seq : 0, params.text),
-        params.createdAt || new Date().toISOString(),
-        {
-          seq: params.seq > 0 ? params.seq : 0,
-          ...(params.msgId ? { msgId: params.msgId } : {}),
-          senderType: params.senderType,
-          senderName: params.senderName,
-          mentioned: true,
-          mentionFallback: true,
-          instanceKey: finalKey,
-        },
-      )
-      if (liveTicket(ticket) || ticket.ended?.by !== 'human') {
-        this.host.engine.deliverDirect(current.ticketId, trig, 'mention_fallback_3rd')
-      } else {
-        this.host.engine.wakeForSummary(current.ticketId, trig, 'mention_fallback_3rd')
-      }
-      if (params.seq > 0 && params.seq > this.lastSeqOf(finalKey, params.woId)) {
-        this.setLastSeq(finalKey, params.woId, params.seq)
-      }
-      woken = true
-      this.host.logger?.info(
-        '[ops-mention-fallback] Triggered 3rd-mention fallback wake for %s (%s) on seq=%d; cleared old @ strategy and re-entered healthy mode',
-        params.woId,
-        current.workerActorId || finalKey,
-        params.seq,
-      )
-      await this.sendHeartbeatByKey(finalKey, '收到连续第 3 次 @ 兜底指令，已清理旧 @ 策略并恢复响应', 'DSH-Worker', params.woId, signal, {
-        activityState: 'working',
-        waitingFor: '',
-      })
-    })
-    return woken
   }
 
   /**
@@ -1594,8 +1613,10 @@ export class OpsWorkOrderController {
             hold_revision: snapHoldRev ?? 0,
             request_id: wh.request_id,
             machine_key: wh.machine_key,
+            machine_label: (wh as Record<string, unknown>).machine_label,
             app_id: wh.app_id,
             permissions: wh.permissions,
+            access_level: (wh as Record<string, unknown>).access_level,
             status: wh.status ?? 'active',
             activation_state: wh.activation_state,
           })
@@ -1654,8 +1675,9 @@ export class OpsWorkOrderController {
       })
       const rawState = state as Record<string, unknown>
       if (rawState._empty_body === true || rawState._non_json === true || state.ok === false) {
-        throw new OpsApiError(502, 'control_state_invalid_response', 'GET /v3/agent/control-state 返回空包、非 JSON 或 ok=false', state)
+        throw new OpsApiError(502, 'control_state_invalid_response', 'GET /org/control-state 返回空包、非 JSON 或 ok=false', state)
       }
+      this.clearTOutage()
       pages++
 
       if (state.hub_instance_id) {
@@ -1670,7 +1692,7 @@ export class OpsWorkOrderController {
         for (const cmd of state.pending_commands) {
           if (!cmd || typeof cmd !== 'object') continue
           const cmdId = String(cmd.command_id ?? '').trim()
-          const cmdType = String(cmd.command_type ?? cmd.action ?? '').trim().toLowerCase()
+          const cmdType = String(cmd.command ?? cmd.command_type ?? cmd.action ?? '').trim().toLowerCase()
           if (!cmdId || this.inFlightCommands.has(cmdId)) continue
           const evName = cmdType === 'stop' ? 'agent.stop' : cmdType === 'pause' ? 'agent.pause' : `agent.${cmdType}`
           await this.handleControlEvent({
@@ -1861,9 +1883,9 @@ export class OpsWorkOrderController {
   }
 
   /**
-   * Reconciles authoritative machine hold state on reconnect against M's `/machine-auth/status` (R2-11).
-   * Monotonically applies `hold_revision`: clears stale tools/catalog if an engineer revoked the hold while offline,
-   * while NEVER letting an older hold revision overwrite a newer hold. Zero model wakes!
+   * Reconciles authoritative machine grant / hold state on reconnect against Agent Center T (`GET /org/runs/{id}`).
+   * Zero direct M requests! Monotonically applies `hold_revision` & `grant_snapshot`: clears stale tools/catalog if
+   * revoked while offline, and immediately converges local lease if T reports `stopped: true`. Zero model wakes!
    */
   async reconcileInstanceMachineHold(
     instanceKey: string,
@@ -1875,70 +1897,74 @@ export class OpsWorkOrderController {
 
     let remoteActiveHold: PersistedMachineHold | null | undefined
     let remoteHoldRev: number | undefined
+    let remoteGrantSnapshot: Record<string, unknown> | null | undefined
 
-    // 1. Check inline hold snapshot from control-state run if present
-    if (runSnapshot && ('hold_revision' in runSnapshot || 'current_hold' in runSnapshot)) {
+    // 1. Check inline hold/machine snapshot from control-state run if present
+    if (runSnapshot && ('hold_revision' in runSnapshot || 'current_hold' in runSnapshot || 'current_machine' in runSnapshot)) {
       const snapRev = Number(runSnapshot.hold_revision)
       if (Number.isFinite(snapRev) && snapRev >= 0) remoteHoldRev = Math.trunc(snapRev)
       if (runSnapshot.current_hold === null) {
         remoteActiveHold = null
       } else if (runSnapshot.current_hold && typeof runSnapshot.current_hold === 'object') {
-        const h = runSnapshot.current_hold as Record<string, unknown>
-        const st = String(h.status ?? 'active').trim().toLowerCase()
-        const hid = String(h.hold_id ?? '').trim()
-        remoteActiveHold = st === 'active' && hid
-          ? {
-            holdId: hid,
-            holdRevision: remoteHoldRev ?? (Number(h.hold_revision ?? 0) || 0),
-            machine: String(h.machine ?? h.machine_key ?? h.machine_uuid ?? h.machine_label ?? '').trim(),
-            ...(h.machine_label ? { machineLabel: String(h.machine_label).trim() } : {}),
-            ...(h.app_id ? { appId: String(h.app_id).trim() } : {}),
-            permissions: Array.isArray(h.permissions) ? h.permissions.map(p => String(p).toUpperCase()) : [],
-          }
-          : null
+        remoteActiveHold = parseHoldObject({
+          ...(runSnapshot.current_hold as Record<string, unknown>),
+          ...(remoteHoldRev !== undefined ? { hold_revision: remoteHoldRev } : {}),
+        })
+      } else if (runSnapshot.current_machine && typeof runSnapshot.current_machine === 'object') {
+        const cm = runSnapshot.current_machine as Record<string, unknown>
+        if (Object.keys(cm).length === 0) {
+          remoteActiveHold = null
+          remoteGrantSnapshot = null
+        } else {
+          remoteActiveHold = parseHoldObject(cm)
+          remoteGrantSnapshot = parseGrantSnapshot(cm) as unknown as Record<string, unknown> | null
+        }
       }
     }
 
-    // 2. Authoritative read from `GET /v3/work-orders/{wo_id}/machine-auth/status`
+    // 2. Authoritative read from Agent Center T `GET /org/runs/{instance_id | run_id}` (ZERO direct M calls!)
     if (remoteActiveHold === undefined) {
+      const targetId = current.instanceId || current.runId
+      if (!targetId) return false
       try {
-        const resp = await this.host.leases.clientForInstance(instanceKey).getMachineAuthStatus(current.woId, undefined, signal)
-        const data = (resp.data && typeof resp.data === 'object' ? resp.data : resp) as Record<string, unknown>
-        const holds = Array.isArray(data.holds) ? (data.holds as Array<Record<string, unknown>>) : null
-        if (holds) {
-          const myHolds = holds.filter(h => {
-            const hRun = String(h.run_id ?? '').trim()
-            const hActor = String(h.actor_id ?? '').trim()
-            if (hRun && current.runId && hRun !== current.runId) return false
-            if (hActor && current.workerActorId && hActor !== current.workerActorId) return false
-            return true
+        const runState = await this.host.leases.clientForInstance(instanceKey).getRunState(targetId, signal)
+        const remoteStatus = String(runState.status ?? '').trim().toLowerCase()
+        if (runState.stopped === true || remoteStatus === 'stopped' || remoteStatus === 'revoked') {
+          this.workerMcp.terminateInstance(instanceKey)
+          this.host.leases.updateControlStateByKey(instanceKey, {
+            status: remoteStatus === 'revoked' ? 'revoked' : 'stopped',
+            workerToken: '',
           })
-          let maxRev = Number.isFinite(Number(data.hold_revision)) ? Math.trunc(Number(data.hold_revision)) : undefined
-          for (const h of myHolds) {
-            const hr = Number(h.hold_revision)
-            if (Number.isFinite(hr) && hr >= 0) maxRev = Math.max(maxRev ?? 0, Math.trunc(hr))
-          }
-          const reqs = Array.isArray(data.requests) ? (data.requests as Array<Record<string, unknown>>) : []
-          for (const rq of reqs) {
-            const rqRun = String(rq.run_id ?? '').trim()
-            if (rqRun && current.runId && rqRun !== current.runId) continue
-            const curHr = Number(rq.current_hold_revision)
-            if (Number.isFinite(curHr) && curHr >= 0) maxRev = Math.max(maxRev ?? 0, Math.trunc(curHr))
-          }
-          const activeRow = myHolds.find(h => String(h.status ?? '').trim().toLowerCase() === 'active' && String(h.hold_id ?? '').trim())
-          remoteHoldRev = maxRev
-          remoteActiveHold = activeRow
-            ? {
-              holdId: String(activeRow.hold_id).trim(),
-              holdRevision: Number.isFinite(Number(activeRow.hold_revision)) ? Math.trunc(Number(activeRow.hold_revision)) : (maxRev ?? 0),
-              machine: String(activeRow.machine ?? activeRow.machine_key ?? activeRow.machine_uuid ?? activeRow.machine_label ?? '').trim(),
-              ...(activeRow.machine_label ? { machineLabel: String(activeRow.machine_label).trim() } : {}),
-              ...(activeRow.app_id ? { appId: String(activeRow.app_id).trim() } : {}),
-              permissions: Array.isArray(activeRow.permissions) ? activeRow.permissions.map(p => String(p).toUpperCase()) : [],
-            }
-            : null
+          return true
         }
-      } catch {
+        const topHoldRev = Number(runState.hold_revision)
+        if (Number.isFinite(topHoldRev) && topHoldRev >= 0) {
+          remoteHoldRev = Math.trunc(topHoldRev)
+        }
+        const curMach = runState.current_machine && typeof runState.current_machine === 'object'
+          ? (runState.current_machine as Record<string, unknown>)
+          : null
+        const curHold = runState.current_hold && typeof runState.current_hold === 'object'
+          ? (runState.current_hold as Record<string, unknown>)
+          : null
+        if (curHold) {
+          remoteActiveHold = parseHoldObject(curHold)
+          remoteGrantSnapshot = parseGrantSnapshot(curHold).snapshot
+          if (Number.isFinite(Number(curHold.hold_revision))) {
+            remoteHoldRev = Math.trunc(Number(curHold.hold_revision))
+          }
+        } else if (curMach && Object.keys(curMach).length > 0) {
+          remoteActiveHold = parseHoldObject(curMach)
+          remoteGrantSnapshot = parseGrantSnapshot(curMach).snapshot
+        } else if (curMach || 'current_machine' in runState) {
+          remoteActiveHold = null
+          remoteGrantSnapshot = null
+        }
+      } catch (error) {
+        if (error instanceof OpsApiError && error.status === 401) {
+          this.workerMcp.terminateInstance(instanceKey)
+          this.host.leases.updateControlStateByKey(instanceKey, { status: 'revoked', workerToken: '' })
+        }
         return false
       }
     }
@@ -1953,30 +1979,38 @@ export class OpsWorkOrderController {
       }
       const sameHold = (fresh.activeHold?.holdId ?? null) === (remoteActiveHold?.holdId ?? null)
       const sameRev = remoteHoldRev === undefined || fresh.holdRevision === remoteHoldRev
-      if (sameHold && sameRev) return false
+      if (sameHold && sameRev && remoteGrantSnapshot === undefined) return false
 
       this.workerMcp.invalidateInstance(instanceKey)
       this.host.leases.updateMachineHoldByKey(instanceKey, remoteActiveHold, remoteHoldRev)
+      if (remoteGrantSnapshot !== undefined) {
+        this.host.leases.updateGrantSnapshotByKey(instanceKey, remoteGrantSnapshot)
+      }
       return true
     })
   }
 
   /**
-   * Offline reconnect recovery (U2-to-D §4, D05, R2-05, R2-11):
+   * Offline reconnect recovery (Criterion 07 & 08, U2-to-D §4, D05, R2-05, R2-11):
    * MUST run BEFORE replaying/advancing event cursors after network recovery!
-   * 1) Runs safe legacy cache migration once.
-   * 2) Re-syncs authoritative lease, binding, control state, and machine hold revision for every local active/paused instance,
+   * 1) Runs safe legacy cache migration & Criterion 07 legacy-to-T lease adoption once.
+   * 2) Re-syncs authoritative lease, binding, control state, and T machine grant/hold for every local active/paused instance,
    *    immediately freezing & closing any instance stopped/revoked/removed while offline.
    * 3) Runs pure host-side `reconcilePendingOperations` (ZERO model wake).
-   * 4) Fetches paginated master `pending_worker_tasks` catch-up and drains early/inbox tasks once workspace & eligibility are ready.
+   * 4) Fetches paginated master `pending_worker_tasks` catch-up from T `/org/control-state` and drains early/inbox tasks.
    */
-  async reconcileAfterReconnect(signal?: AbortSignal): Promise<{ checked: number; terminated: number; caughtUp: number }> {
+  async reconcileAfterReconnect(signal?: AbortSignal): Promise<{ checked: number; terminated: number; caughtUp: number; adopted: number }> {
     const cfg = this.host.config()
-    if (!cfg) return { checked: 0, terminated: 0, caughtUp: 0 }
+    if (!cfg) return { checked: 0, terminated: 0, caughtUp: 0, adopted: 0 }
     if (!this.migratedLegacyOnce) {
       this.migratedLegacyOnce = true
       this.host.leases.migrateLegacyCache(cfg.envScope)
     }
+    const adoption = await this.host.leases.adoptLegacyLeasesOnT(signal).catch(() => ({
+      adopted: [] as string[],
+      stopped: [] as string[],
+      failed: [] as Array<{ instanceKey: string; woId: string; error: string }>,
+    }))
     let checked = 0
     let terminated = 0
     for (const lease of this.host.leases.listActive(cfg.envScope)) {
@@ -1988,27 +2022,23 @@ export class OpsWorkOrderController {
       if (!after || after.status === 'stopped' || after.status === 'revoked' || after.status === 'completed') {
         terminated++
       } else if (after.protocolMode === 'v1.1' && isLeaseBindingReady(after)) {
-        // Retry any unconfirmed pause/stop command ACKs first (21-02)
         await this.retryPendingControlAcks(instKey, signal).catch(() => {})
-        // R2-11: Reconcile authoritative machine hold version so offline manual revokes immediately clear stale tools
         await this.reconcileInstanceMachineHold(instKey, signal).catch(() => {})
-        // P0-04 / 21-05 / 1.4.6 P1: Pure host-side recovery of MCP operations & local >4 GiB upload proposals (ZERO model wake!)
         await this.workerMcp.reconcilePendingOperations(instKey, signal).catch(() => {})
         await this.drainEarlyTasksForInstance(instKey, signal).catch(() => {})
       } else if (after.status === 'active') {
         await this.workerMcp.reconcilePendingLocalUploadProposals(instKey, signal).catch(() => {})
       }
     }
-    // 21-01 Step 2: Coalesced master catch-up starting from tasks_after_id=0 on every new connection/reconnect
     const catchup = await this.reconcileMasterPendingTasks(signal, { fromZero: true }).catch(() => ({ pages: 0, fetched: 0, merged: 0, dispatched: 0 }))
-    return { checked, terminated, caughtUp: catchup.merged }
+    return { checked, terminated, caughtUp: catchup.merged, adopted: adoption.adopted.length }
   }
 
   /**
-   * Periodic sync pass:
-   * 1) Runs safe legacy cache migration once.
-   * 2) If `autoClaimPool` is enabled, discovers open work orders in `/v3/work-orders/pool` matching `envScope`.
-   * 3) For EVERY active Worker instance independently, pulls incremental messages (`after_seq`) and `active_hold`.
+   * Periodic sync pass (100% routed via Agent Center T):
+   * 1) Runs safe legacy cache migration & legacy-to-T lease adoption once.
+   * 2) If `autoClaimPool` is enabled, discovers open work orders in T `GET /org/work-orders/pool` matching `envScope`.
+   * 3) For EVERY active Worker instance independently, pulls incremental messages (`after_seq`) and reconciles pending ops/proposals.
    * 4) Reconciles restart-eligible stopped/revoked instances against remote runs.
    */
   async syncOnce(signal?: AbortSignal): Promise<{ dispatched: number; messages: number }> {
@@ -2019,6 +2049,7 @@ export class OpsWorkOrderController {
     if (!this.migratedLegacyOnce) {
       this.migratedLegacyOnce = true
       this.host.leases.migrateLegacyCache(cfg.envScope)
+      await this.host.leases.adoptLegacyLeasesOnT(signal).catch(() => {})
     }
 
     let dispatched = 0
@@ -2026,6 +2057,7 @@ export class OpsWorkOrderController {
 
     if (cfg.autoClaimPool) {
       const pool = await client.listPool({ stage: 'all' }, signal)
+      this.clearTOutage()
       const wantDemo = cfg.envScope === 'demo'
       const poolRows = Array.isArray(pool.work_orders) ? pool.work_orders : (pool.items ?? [])
       for (const item of poolRows) {
@@ -2068,11 +2100,8 @@ export class OpsWorkOrderController {
       } else if (lease.protocolMode !== 'v1.1') {
         await this.workerMcp.reconcilePendingLocalUploadProposals(instKey, signal).catch(() => {})
       }
-      if (lease.protocolMode === 'v1.1' && !bindingReady) {
-        // Still poll messages read-only so 3 consecutive unanswered `@`s can trigger minimal fallback wake
+      if (lease.status === 'active') {
         messages += await this.syncWorkOrderMessagesAndHold(lease, signal).catch(() => 0)
-      } else {
-        messages += await this.syncWorkOrderMessagesAndHold(lease, signal)
       }
     }
 
@@ -2152,11 +2181,25 @@ export class OpsWorkOrderController {
   }
 
   /**
-   * Sends periodic liveness heartbeats (45s cadence < 120s server threshold).
+   * Sends periodic liveness heartbeats (45s cadence < 120s server threshold):
+   * - 1 organization controller heartbeat (`POST /org/heartbeat`)
+   * - 1 independent heartbeat per active Worker instance (`POST /org/heartbeat` with its own `worker_token`)
    * Preserves control heartbeats while standby or `waiting_approval` WITHOUT spinning up model inference or F2 renewals.
    */
   async sendActiveHeartbeats(signal?: AbortSignal): Promise<number> {
     let sent = 0
+    const master = this.host.masterClient()
+    if (master) {
+      await master.reportHeartbeat(
+        '',
+        {
+          activity_state: 'idle',
+          action_text: 'DSH 组织主控在线待命',
+          tool_name: 'DSH-Controller',
+        },
+        signal,
+      ).catch(() => {})
+    }
     for (const lease of this.host.leases.listActive(this.envScope())) {
       if (lease.workerRole !== 'worker' || lease.status !== 'active' || !lease.runId || !lease.workerToken) continue
       const instKey = leaseKeyOf(lease)
@@ -2211,7 +2254,7 @@ export class OpsWorkOrderController {
       const runId = String(r.run_id ?? '').trim()
       const runStatus = String(r.status ?? '').trim().toLowerCase()
       const actor = String(r.agent_actor_id ?? r.actor_id ?? '').trim()
-      if (!runId || runId === stoppedRunId || runStatus !== 'running') return false
+      if (!runId || runId === stoppedRunId || (runStatus !== 'running' && runStatus !== 'active')) return false
       if (Number(r.admin_override_stop ?? 0) === 1) return false
       const matchesActor = !actor
         || actor === workerActorId
@@ -2296,7 +2339,6 @@ export class OpsWorkOrderController {
         : []
     const hasSiblings = this.host.leases.listByWo(woId, this.envScope()).filter(r => r.status === 'active' || r.status === 'paused').length > 1
 
-    let pendingFallback: Parameters<OpsWorkOrderController['executeMentionFallbackWake']>[0] | undefined
     const deliveredFromPoll = await this.withInstanceLock(instKey, async () => {
       const freshLease = this.host.leases.getByInstanceKey(instKey)
       const effectiveWorkerId = freshLease?.workerActorId || workerActorId
@@ -2309,7 +2351,8 @@ export class OpsWorkOrderController {
         && !freshLease.adminOverrideStopped
         && !freshLease.removedFromOrder,
       )
-      const fallbackEligible = isFallbackEligibleLease(freshLease)
+      // Strict Criterion 03: paused / stopped / revoked Workers MUST NOT be woken by polled messages!
+      if (!canTrigger || !freshLease) return 0
       let maxSeq = this.lastSeqOf(instKey, woId)
       let deliveredCount = 0
       for (const msg of rawMessages) {
@@ -2321,7 +2364,6 @@ export class OpsWorkOrderController {
         const hasAttachments = Array.isArray(msg.attachments) && msg.attachments.length > 0
         const text = rawText || (hasAttachments ? '[附图消息，请查看共享区最新附件]' : '')
 
-        // Worker replied in the work order -> clear unanswered `@` strikes & advance fallback anchor
         const isFromThisWorker = Boolean(
           senderId
           && (
@@ -2331,7 +2373,6 @@ export class OpsWorkOrderController {
           ),
         )
         if (isFromThisWorker) {
-          this.host.leases.resetMentionFallbackState(instKey, { lastFallbackSeq: seq, grantReplyOnce: false })
           maxSeq = seq
           continue
         }
@@ -2345,60 +2386,28 @@ export class OpsWorkOrderController {
           maxSeq = seq
           continue
         }
-        // In v1.1 mode, if a message references an approval request already handled or while waiting_approval on non-structured chat, skip duplicate
         const msgReqId = String(msg.request_id ?? '').trim()
         if (msgReqId && this.workerMcp.hasProcessedApproval(instKey, msgReqId)) {
           maxSeq = seq
           continue
         }
         const mentions = parseMessageMentions(msg)
-        const isMentionedMe = freshLease
-          ? (
-            isMentionTargetingLease(mentions, woId, freshLease, hasSiblings)
-            || (mentions.length === 0 && isFallbackTextMention(text, freshLease, hasSiblings))
-          )
-          : false
+        const isMentionedMe = isMentionTargetingLease(mentions, woId, freshLease, hasSiblings)
+          || (mentions.length === 0 && isFallbackTextMention(text, freshLease, hasSiblings))
         if (!isMentionedMe) {
           maxSeq = seq
           continue
         }
 
         const senderName = String(msg.sender_name ?? senderId ?? '用户').trim()
-        const recordStrikeAndCheckFallback = (): boolean => {
-          if (!fallbackEligible || !freshLease) return false
-          const strike = this.host.leases.recordUnansweredMention(instKey, `seq:${seq}`, seq)
-          if (strike.count >= MENTION_FALLBACK_THRESHOLD && !this.host.isTurnRunning(freshLease.ticketId)) {
-            pendingFallback = {
-              instanceKey: instKey,
-              woId,
-              ticketId: freshLease.ticketId,
-              seq,
-              senderId,
-              senderName,
-              senderType,
-              text,
-              createdAt: String(msg.created_at ?? new Date().toISOString()),
-              msgId: String(msg.msg_id ?? ''),
-            }
-            return true
-          }
-          return false
-        }
-
-        if (!canTrigger) {
-          maxSeq = seq
-          if (recordStrikeAndCheckFallback()) break
-          continue
-        }
         const dedupKey = `${instKey}:${seq}`
         if (this.deliveredMentionKeys.has(dedupKey)) {
           maxSeq = seq
-          if (recordStrikeAndCheckFallback()) break
           continue
         }
         // P0-02: v1.1 instances MUST NEVER start/wake the model from polled chat text lacking a valid Center task_ref!
         const msgTaskRef = String(msg.task_ref ?? '').trim()
-        if (freshLease?.protocolMode === 'v1.1') {
+        if (freshLease.protocolMode === 'v1.1') {
           if (msgTaskRef) {
             const msgTaskRev = Number(msg.task_revision ?? msg.revision ?? 1) || 1
             await this.receiveStructuredTaskEvent(freshLease, {
@@ -2419,12 +2428,7 @@ export class OpsWorkOrderController {
               data: msg,
             }, { signal })
             this.deliveredMentionKeys.add(dedupKey)
-            this.host.leases.resetMentionFallbackState(instKey, { lastFallbackSeq: seq, grantReplyOnce: false })
             deliveredCount++
-          } else {
-            maxSeq = seq
-            if (recordStrikeAndCheckFallback()) break
-            continue
           }
           maxSeq = seq
           continue
@@ -2442,7 +2446,6 @@ export class OpsWorkOrderController {
         const ticket = this.host.store.tickets.get(ticketId)
         if (ticket && (liveTicket(ticket) || ticket.ended?.by !== 'human')) {
           this.deliveredMentionKeys.add(dedupKey)
-          this.host.leases.resetMentionFallbackState(instKey, { lastFallbackSeq: seq, grantReplyOnce: false })
           this.host.engine.deliverDirect(ticketId, trig, 'mention_only')
           deliveredCount++
           maxSeq = seq
@@ -2450,7 +2453,6 @@ export class OpsWorkOrderController {
         } else {
           this.host.logger?.warn('[ops-poll] Could not wake %s on @mention seq=%d (ticket=%s endedBy=%s)', woId, seq, ticket ? ticket.id : 'missing', ticket?.ended?.by ?? 'none')
           maxSeq = seq
-          if (recordStrikeAndCheckFallback()) break
         }
       }
       if (maxSeq > this.lastSeqOf(instKey, woId)) {
@@ -2464,10 +2466,6 @@ export class OpsWorkOrderController {
       }
       return deliveredCount
     })
-    if (pendingFallback) {
-      const woke = await this.executeMentionFallbackWake(pendingFallback, signal)
-      return deliveredFromPoll + (woke ? 1 : 0)
-    }
     return deliveredFromPoll
   }
 
@@ -2594,7 +2592,7 @@ export class OpsWorkOrderController {
     let handledStopCmd = false
     for (const cmd of state.pending_commands ?? []) {
       const cmdId = String(cmd.command_id ?? '').trim()
-      const cmdType = String(cmd.command_type ?? cmd.action ?? '').trim().toLowerCase()
+      const cmdType = String(cmd.command ?? cmd.command_type ?? cmd.action ?? '').trim().toLowerCase()
       if (!cmdId || this.isCommandAcked(instKey, cmdId) || this.inFlightCommands.has(cmdId)) continue
       const evName = cmdType === 'stop' ? 'agent.stop' : cmdType === 'pause' ? 'agent.pause' : `agent.${cmdType}`
       if (evName === 'agent.pause') handledPauseCmd = true
@@ -2618,16 +2616,20 @@ export class OpsWorkOrderController {
     if (handledPauseCmd || handledStopCmd) return
 
     const freshLease = this.host.leases.getByInstanceKey(instKey) ?? lease
-    const matchingRun = (state.runs ?? []).find(r => String(r.run_id ?? '') === freshLease.runId)
+    const matchingRun = (state.runs ?? []).find(
+      r => (freshLease.instanceId && String(r.instance_id ?? '') === freshLease.instanceId)
+        || (freshLease.runId && String(r.run_id ?? '') === freshLease.runId),
+    )
     if (!matchingRun) return
 
     const remoteDiv = Number(matchingRun.division_version ?? freshLease.divisionVersion)
     const remoteStatus = String(matchingRun.status ?? '').toLowerCase()
+    const isRemoteActive = remoteStatus === 'running' || remoteStatus === 'active'
     const adminOverride = Number(matchingRun.admin_override_stop ?? 0) === 1
     const remoteRunRev = typeof matchingRun.run_revision === 'number' ? Math.trunc(matchingRun.run_revision) : undefined
     const remoteBindingRev = typeof matchingRun.binding_revision === 'number' ? Math.trunc(matchingRun.binding_revision) : undefined
 
-    if (adminOverride && freshLease.status !== 'stopped') {
+    if ((adminOverride || matchingRun.stopped === true) && freshLease.status !== 'stopped') {
       await this.handleControlEvent({
         seqId: 0,
         event: 'agent.stop',
@@ -2683,7 +2685,7 @@ export class OpsWorkOrderController {
       }, signal)
       return
     }
-    if (!handledPauseCmd && (remoteStatus === 'pause_requested' || remoteStatus === 'pause_unconfirmed' || remoteStatus === 'paused') && freshLease.status !== 'paused') {
+    if (!handledPauseCmd && (matchingRun.paused === true || remoteStatus === 'pause_requested' || remoteStatus === 'pause_unconfirmed' || remoteStatus === 'paused') && freshLease.status !== 'paused') {
       await this.handleControlEvent({
         seqId: 0,
         event: 'agent.pause',
@@ -2701,8 +2703,8 @@ export class OpsWorkOrderController {
       return
     }
 
-    const resumedFromPause = remoteStatus === 'running' && freshLease.status === 'paused' && remoteDiv >= freshLease.divisionVersion
-    const liveDivisionBump = remoteStatus === 'running' && remoteDiv > freshLease.divisionVersion
+    const resumedFromPause = isRemoteActive && matchingRun.paused !== true && matchingRun.stopped !== true && freshLease.status === 'paused' && remoteDiv >= freshLease.divisionVersion
+    const liveDivisionBump = isRemoteActive && matchingRun.paused !== true && matchingRun.stopped !== true && remoteDiv > freshLease.divisionVersion
     if (resumedFromPause || liveDivisionBump) {
       await this.handleControlEvent({
         seqId: 0,
@@ -3213,9 +3215,7 @@ export class OpsWorkOrderController {
     }
 
     if (eventName === 'agent.mentioned') {
-      const resolvedTarget = this.resolveTargetLease(ev)
-      const fallbackOnlyTarget = !resolvedTarget ? this.findLeaseIgnoringRevisions(ev) : undefined
-      const targetLease = resolvedTarget ?? fallbackOnlyTarget
+      const targetLease = this.resolveTargetLease(ev)
       if (!targetLease || !targetLease.ticketId) {
         // P0-02 / 21-01: If a structured Center task arrives BEFORE workspace/Ticket creation finishes, buffer it durably
         // BEFORE advancing the SSE cursor so both orderings (workspace-first vs SSE-first) recover cleanly!
@@ -3226,7 +3226,6 @@ export class OpsWorkOrderController {
         return
       }
       const instKey = leaseKeyOf(targetLease)
-      let pendingFallback: Parameters<OpsWorkOrderController['executeMentionFallbackWake']>[0] | undefined
       await this.withInstanceLock(instKey, async () => {
         const lease = this.host.leases.getByInstanceKey(instKey)
         if (!lease || !lease.ticketId) {
@@ -3261,56 +3260,16 @@ export class OpsWorkOrderController {
             || targetWorkerId.toLowerCase() === `sim:${canonicalWorkerId}`.toLowerCase()
           ),
         )
-        const mentionStrikeKey = Number.isFinite(seq) && seq > 0
-          ? `seq:${seq}`
-          : `ev:${String(ev.eventId ?? ev.data.msg_id ?? ev.seqId ?? Date.now())}`
-
-        const recordSseStrike = (): void => {
-          if (!isHumanTargetMention || !isFallbackEligibleLease(lease)) return
-          const strike = this.host.leases.recordUnansweredMention(instKey, mentionStrikeKey, Number.isFinite(seq) ? seq : 0)
-          if (strike.count >= MENTION_FALLBACK_THRESHOLD && !this.host.isTurnRunning(lease.ticketId)) {
-            pendingFallback = {
-              instanceKey: instKey,
-              woId,
-              ticketId: lease.ticketId,
-              seq: Number.isFinite(seq) ? seq : 0,
-              senderId,
-              senderName,
-              senderType,
-              text,
-              createdAt: String(ev.data.created_at ?? new Date().toISOString()),
-              msgId: String(ev.data.msg_id ?? ''),
-            }
-          }
-        }
-
-        // Normal revision check rejected this `@` event -> do NOT wake on 1st/2nd, only count strike for 3rd fallback
-        if (!resolvedTarget) {
-          recordSseStrike()
-          return
-        }
 
         // v1.1/v1.2 structured task delivery (`task_ref` present):
-        // Step 5: ALWAYS durably persist into inbox BEFORE returning (even when paused, busy, or workspace not ready yet!)
+        // Step 5: ALWAYS durably persist into inbox BEFORE returning (when paused, waits in inbox without waking model!)
         if (ev.taskRef) {
-          const taskRef = ev.taskRef
-          const taskRev = ev.taskRevision ?? (Number(ev.data.revision ?? ev.data.task_revision ?? 1) || 1)
           await this.receiveStructuredTaskEvent(lease, ev, { signal })
-          const inboxItem = (this.host.store.get(KV.ops.taskInboxByInstance(instKey)) ?? [])
-            .find(t => t.taskRef === taskRef && t.taskRevision === taskRev)
-          if (inboxItem?.state === 'dispatched') {
-            this.host.leases.resetMentionFallbackState(instKey, {
-              lastFallbackSeq: Number.isFinite(seq) && seq > 0 ? seq : undefined,
-              grantReplyOnce: false,
-            })
-          } else {
-            recordSseStrike()
-          }
           return
         }
 
+        // Criterion 03: Paused Workers MUST NEVER be woken by `@` mentions without explicit resume!
         if (lease.status !== 'active') {
-          recordSseStrike()
           return
         }
 
@@ -3321,7 +3280,6 @@ export class OpsWorkOrderController {
               this.setLastSeq(instKey, woId, seq)
             }
           }
-          recordSseStrike()
           return
         }
 
@@ -3335,20 +3293,11 @@ export class OpsWorkOrderController {
         const dedupKey = seq > 0
           ? `${instKey}:${seq}`
           : `${instKey}:msg:${String(ev.eventId ?? ev.data.msg_id ?? ev.seqId ?? Date.now())}`
-        if (this.deliveredMentionKeys.has(dedupKey)) {
-          recordSseStrike()
-          return
-        }
-        if (Number.isFinite(seq) && seq > 0 && seq <= prevSeq) {
-          recordSseStrike()
-          return
-        }
+        if (this.deliveredMentionKeys.has(dedupKey)) return
+        if (Number.isFinite(seq) && seq > 0 && seq <= prevSeq) return
 
         const ticket = this.host.store.tickets.get(lease.ticketId)
-        if (!ticket || (!liveTicket(ticket) && ticket.ended?.by === 'human')) {
-          recordSseStrike()
-          return
-        }
+        if (!ticket || (!liveTicket(ticket) && ticket.ended?.by === 'human')) return
 
         const trig = this.buildTrigger(
           key('ops', 'mention', instKey, seq > 0 ? String(seq) : String(ev.eventId ?? ev.data.msg_id ?? ev.seqId ?? Date.now())),
@@ -3370,10 +3319,6 @@ export class OpsWorkOrderController {
         if (Number.isFinite(seq) && seq > prevSeq) {
           this.setLastSeq(instKey, woId, seq)
         }
-        this.host.leases.resetMentionFallbackState(instKey, {
-          lastFallbackSeq: Number.isFinite(seq) && seq > 0 ? seq : undefined,
-          grantReplyOnce: false,
-        })
         this.host.engine.deliverDirect(lease.ticketId, trig, 'mention_only')
         this.host.logger?.info('[ops-sse] Woke %s (%s) on agent.mentioned seq=%d from %s', woId, lease.workerActorId || canonicalWorkerId, seq, senderName)
         await this.sendHeartbeatByKey(instKey, '收到 @ 指令，正在读取最新上下文并响应', 'DSH-Worker', woId, signal, {
@@ -3381,19 +3326,17 @@ export class OpsWorkOrderController {
           waitingFor: '',
         })
       })
-      if (pendingFallback) {
-        await this.executeMentionFallbackWake(pendingFallback, signal)
-      }
       return
     }
 
-    if (eventName === 'agent.pause' || eventName === 'work.paused' || eventName === 'agent.stop' || eventName === 'work.ended') {
+    if (eventName === 'agent.pause' || eventName === 'work.paused' || eventName === 'agent.stop' || eventName === 'work.ended' || eventName === 'worker.stopped') {
       const targetLease = this.resolveTargetLease(ev)
       if (!targetLease) return
       const instKey = leaseKeyOf(targetLease)
-      // Step 4 (21-02): ONLY commands (`agent.pause` / `agent.stop` with `command_id`) send ACK!
-      // Control facts (`work.paused`, `work.ended`, or state sync without `command_id`) MUST NOT fabricate ACK!
-      const isControlFact = eventName === 'work.paused' || eventName === 'work.ended' || ev.controlOnly === true
+      // Step 4 (21-02): ONLY commands (`agent.pause` / `agent.stop` with `command_id`, or T `work.paused` carrying explicit `pause_id`) send ACK!
+      // Control facts without command_id MUST NOT fabricate ACK!
+      const hasExplicitPauseId = eventName === 'work.paused' && Boolean(String(ev.data.pause_id ?? '').trim())
+      const isControlFact = (!hasExplicitPauseId && eventName === 'work.paused') || eventName === 'work.ended' || eventName === 'worker.stopped' || ev.controlOnly === true
       const isCommand = !isControlFact && Boolean(ev.commandId)
       if (isCommand && (this.isCommandAcked(instKey, ev.commandId) || this.inFlightCommands.has(ev.commandId))) return
       if (isCommand) this.inFlightCommands.add(ev.commandId)
@@ -3403,7 +3346,7 @@ export class OpsWorkOrderController {
           if (!lease) return
           const ticketId = lease.ticketId
           const targetRunId = ev.runId || lease.runId
-          const isStop = eventName === 'agent.stop' || eventName === 'work.ended'
+          const isStop = eventName === 'agent.stop' || eventName === 'work.ended' || eventName === 'worker.stopped'
           const offlineConverged = Boolean(ev.data.offline_converged)
           const stopReason = String(ev.reason ?? ev.data.reason ?? '').trim()
           const removedFromOrder = isStop && (stopReason === 'member_removed_from_order' || stopReason === 'removed')
@@ -4000,6 +3943,26 @@ export class OpsWorkOrderController {
       return
     }
 
+    if (ev.event === 'work_order.created' && this.host.config()?.autoClaimPool) {
+      const cfg = this.host.config()!
+      if (woId && !(Boolean(ev.data.is_demo) && cfg.envScope === 'prod') && !isPlatformBugOrder(ev.data)) {
+        const title = String(ev.data.issue_title ?? woId).trim()
+        try {
+          await this.ensureDispatchedWorkOrder(
+            woId,
+            title,
+            buildInitialIntakePrompt(woId, title),
+            { folderKey: String(ev.data.folder_key ?? '').trim() || undefined, signal },
+          )
+        } catch (error) {
+          if (!(error instanceof OpsApiError && (error.status === 403 || error.code === 'platform_bug_bot_forbidden'))) {
+            throw error
+          }
+        }
+      }
+      return
+    }
+
     if (ev.event === 'archive.knowledge_summary_required' || ev.event === 'work_order.archive_knowledge_summary') {
       await this.handleArchiveSummaryEvent(ev.data, signal)
       return
@@ -4032,44 +3995,6 @@ export class OpsWorkOrderController {
         )
         this.host.engine.deliverDirect(lease.ticketId, trig)
       }
-    }
-  }
-
-  /** Handles a Bot WS event from `/bots/ws` (advances cursor ONLY AFTER durable handling succeeds). */
-  async handleBotWsEvent(ev: BotWsEvent, signal?: AbortSignal): Promise<void> {
-    if (ev.eventId > 0) {
-      const prev = this.host.store.get(KV.ops.wsLastEventId) ?? 0
-      if (ev.eventId <= prev) return
-    }
-    const cfg = this.host.config()
-    if (ev.sandbox && cfg?.envScope === 'prod') {
-      if (ev.eventId > 0) this.host.store.set(KV.ops.wsLastEventId, ev.eventId)
-      return
-    }
-
-    if (ev.event === 'work_order.archive_knowledge_summary') {
-      await this.handleArchiveSummaryEvent(ev.data, signal)
-    } else if (ev.event === 'work_order.created' && cfg?.autoClaimPool) {
-      const woId = String(ev.data.work_order_id ?? '').trim()
-      if (woId && !(Boolean(ev.data.is_demo) && cfg.envScope === 'prod') && !isPlatformBugOrder(ev.data)) {
-        const title = String(ev.data.issue_title ?? woId).trim()
-        try {
-          await this.ensureDispatchedWorkOrder(
-            woId,
-            title,
-            buildInitialIntakePrompt(woId, title),
-            { folderKey: String(ev.data.folder_key ?? '').trim() || undefined, signal },
-          )
-        } catch (error) {
-          if (!(error instanceof OpsApiError && (error.status === 403 || error.code === 'platform_bug_bot_forbidden'))) {
-            throw error
-          }
-        }
-      }
-    }
-
-    if (ev.eventId > 0) {
-      this.host.store.set(KV.ops.wsLastEventId, ev.eventId)
     }
   }
 
@@ -4198,15 +4123,15 @@ let activeLeaseProvider: (() => WorkerLeaseManager | undefined) | undefined
 
 export const opsKind: SourceKind<OpsSourceConfig> = {
   kind: 'ops',
-  title: { zh: '工单协作平台 (ops-platform-v3)', en: 'Work-Order Platform (ops-platform-v3)' },
+  title: { zh: 'Agent 中心 T（工单组织接入）', en: 'Agent Center T (Org Work Orders)' },
   description: {
-    zh: '直连工单协作平台 HTTPS/WSS/SSE，支持同单多实例派驻租约、统一二级 MCP 动态目录与动态机台授权。',
-    en: 'Connects directly to ops-platform-v3 over HTTPS/WSS/SSE with multi-instance Worker leases, unified L2 MCP catalog, and dynamic machine authorization.',
+    zh: '全量通过 Agent 中心 T 接入工单协作（零直连 M），支持独立组织 Worker 实例、定向事件流、MCP 二级目录与动态机台授权。',
+    en: 'Routes 100% of work-order operations through Agent Center T (zero direct M calls) with independent org Worker instances, directed SSE streams, and L2 MCP.',
   },
   schema: OpsSourceConfigSchema,
   fields: [
-    { key: 'baseUrl', type: 'text', label: { zh: '工单平台地址 (HTTPS)', en: 'Platform Base URL (HTTPS)' } },
-    { key: 'botToken', type: 'text', label: { zh: '主控机器人令牌 (bot:resolver)', en: 'Master Bot Token (bot:resolver)' } },
+    { key: 'baseUrl', type: 'text', label: { zh: 'Agent 中心 T 地址 (/personal-assistant/center/v1)', en: 'Agent Center T URL (/personal-assistant/center/v1)' } },
+    { key: 'botToken', type: 'text', label: { zh: '组织主控凭据 (T Bearer Token)', en: 'Org Controller Token (T Bearer Token)' } },
     {
       key: 'envScope',
       type: 'select',
@@ -4222,7 +4147,7 @@ export const opsKind: SourceKind<OpsSourceConfig> = {
     { key: 'pollSeconds', type: 'number', advanced: true, min: 5, max: 300, label: { zh: '工单增量对账间隔 / 秒', en: 'Sync interval / seconds' } },
     { key: 'controlPollSeconds', type: 'number', advanced: true, min: 2, max: 60, label: { zh: '活跃 Worker 控制面轮询 / 秒', en: 'Control poll interval / seconds' } },
   ],
-  health: ['ops', 'ops-ws', 'ops-sse'],
+  health: ['ops', 'ops-sse', 'ops-workers'],
   find: query => {
     const ids = [...new Set(query.match(/\bWO-[A-Z0-9-]+\b/g) ?? [])]
     return { threads: ids.map(id => `ops:${id}`), terms: ids }
@@ -4246,7 +4171,7 @@ export const opsKind: SourceKind<OpsSourceConfig> = {
   },
   environment: {
     variables: [
-      { key: 'DSH_OPS_BASE_URL', description: { zh: '当前接入的工单平台地址（不含凭据）', en: 'Configured work-order platform URL (no credentials)' } },
+      { key: 'DSH_OPS_BASE_URL', description: { zh: '当前接入的 Agent 中心 T 地址（不含凭据）', en: 'Configured Agent Center T URL (no credentials)' } },
       { key: 'DSH_OPS_ENV_SCOPE', description: { zh: '当前绑定运行环境（prod 或 demo）', en: 'Bound environment scope (prod or demo)' } },
       { key: 'DSH_OPS_WORK_ORDER_ID', description: { zh: '当前 Worker 绑定的工单号（WO-...）', en: 'Work-order ID bound to this Worker' } },
     ],
@@ -4269,8 +4194,8 @@ export function apply(ctx: Context): void {
     const source = sourceContext(ctx.orchestrator, opsKind)
     const controller = new AbortController()
     const running = Promise.allSettled([
-      watchBotWs(ctx, source, controller.signal),
-      watchMasterSse(ctx, source, controller.signal),
+      watchControllerEvents(ctx, source, controller.signal),
+      watchWorkerEventStreams(ctx, source, controller.signal),
       watchSyncAndControl(ctx, source, controller.signal),
     ])
     return async () => {
@@ -4280,39 +4205,7 @@ export function apply(ctx: Context): void {
   })
 }
 
-async function watchBotWs(ctx: Context, source: SourceContext, signal: AbortSignal): Promise<void> {
-  await source.ready
-  if (!source.configured()) { source.report('ops-ws', health('paused', 'setupPending')); return }
-  let backoffMs = 2_000
-  while (!signal.aborted) {
-    const cfg = source.config<OpsSourceConfig>('ops')
-    const opsController = ctx.orchestrator.opsController
-    const client = ctx.orchestrator.opsClient?.()
-    if (!cfg || !opsController || !client) {
-      source.report('ops-ws', health('paused', 'sourceOff'))
-      await delay(5_000, undefined, { signal }).catch(() => {})
-      continue
-    }
-    try {
-      const lastEventId = source.state.get(KV.ops.wsLastEventId) ?? 0
-      await client.connectBotWs(lastEventId, signal, {
-        onAuthOk: info => {
-          backoffMs = 2_000
-          source.report('ops-ws', { state: 'ready', detail: `WS online as ${info.botId}`, at: new Date().toISOString() })
-        },
-        onEvent: ev => opsController.handleBotWsEvent(ev, signal),
-      })
-    } catch (error) {
-      if (!signal.aborted) {
-        source.report('ops-ws', { state: 'error', detail: String(error), at: new Date().toISOString() })
-      }
-    }
-    await delay(backoffMs, undefined, { signal }).catch(() => {})
-    backoffMs = Math.min(backoffMs * 2, 60_000)
-  }
-}
-
-async function watchMasterSse(ctx: Context, source: SourceContext, signal: AbortSignal): Promise<void> {
+async function watchControllerEvents(ctx: Context, source: SourceContext, signal: AbortSignal): Promise<void> {
   await source.ready
   if (!source.configured()) { source.report('ops-sse', health('paused', 'setupPending')); return }
   let backoffMs = 2_000
@@ -4326,36 +4219,169 @@ async function watchMasterSse(ctx: Context, source: SourceContext, signal: Abort
       continue
     }
     try {
-      // Offline recovery rule (U2-to-D §4, D05): reconcile authoritative control state BEFORE replaying cursor events!
+      // Offline recovery rule (Criterion 07 & 08): adopt legacy leases + reconcile T control-state BEFORE replaying events!
       await opsController.reconcileAfterReconnect(signal).catch(() => {})
-      const lastEventId = source.state.get(KV.ops.lastEventId) ?? 0
+      const lastEventId = source.state.get(KV.ops.controllerEventCursorByEnv(cfg.envScope))
+        ?? source.state.get(KV.ops.lastEventId)
+        ?? 0
       await client.streamAgentEvents(lastEventId, signal, async ev => {
         if (ev.event === 'connected') {
           backoffMs = 2_000
+          opsController.clearTOutage()
           const prevHubId = source.state.get(KV.ops.lastHubInstanceId)
           if (ev.hubInstanceId && prevHubId && prevHubId !== ev.hubInstanceId) {
-            // R2-05: M hub restarted -> SSE in-memory cursor invalidated; reset cursor and catch up pending tasks!
+            source.state.set(KV.ops.controllerEventCursorByEnv(cfg.envScope), 0)
             source.state.set(KV.ops.lastEventId, 0)
             source.state.set(KV.ops.lastHubInstanceId, ev.hubInstanceId)
             await opsController.reconcileAfterReconnect(signal).catch(() => {})
           } else if (ev.hubInstanceId) {
             source.state.set(KV.ops.lastHubInstanceId, ev.hubInstanceId)
           }
-          source.report('ops-sse', { state: 'ready', detail: `SSE connected (${ev.envScope || cfg.envScope})`, at: new Date().toISOString() })
+          source.report('ops-sse', { state: 'ready', detail: `T Controller SSE connected (${ev.envScope || cfg.envScope})`, at: new Date().toISOString() })
           await opsController.reconcilePendingArchives(signal)
           return
         }
-        // Durable local task inbox persistence MUST complete BEFORE advancing SSE channel cursor!
-        await opsController.handleControlEvent(ev, signal)
-        if (ev.seqId > 0) source.state.set(KV.ops.lastEventId, ev.seqId)
+        await opsController.handleDirectedOrgEvent(null, ev, signal)
       })
     } catch (error) {
       if (!signal.aborted) {
-        source.report('ops-sse', { state: 'error', detail: String(error), at: new Date().toISOString() })
+        opsController.recordTOutage(error)
+        source.report('ops-sse', {
+          state: 'error',
+          detail: opsController.formatOutageDetail('T 主控事件流异常'),
+          at: new Date().toISOString(),
+        })
       }
     }
     await delay(backoffMs, undefined, { signal }).catch(() => {})
     backoffMs = Math.min(backoffMs * 2, 60_000)
+  }
+}
+
+async function watchWorkerEventStreams(ctx: Context, source: SourceContext, signal: AbortSignal): Promise<void> {
+  await source.ready
+  if (!source.configured()) { source.report('ops-workers', health('paused', 'setupPending')); return }
+
+  const activeWatchers = new Map<string, { abort: AbortController; token: string; done: Promise<void> }>()
+
+  const stopWatcher = (instKey: string) => {
+    const entry = activeWatchers.get(instKey)
+    if (!entry) return
+    entry.abort.abort()
+    activeWatchers.delete(instKey)
+  }
+
+  const spawnWorkerLoop = (instKey: string, token: string) => {
+    const workerAbort = new AbortController()
+    const onParentAbort = () => workerAbort.abort()
+    signal.addEventListener('abort', onParentAbort, { once: true })
+
+    const done = (async () => {
+      let backoffMs = 1_500
+      try {
+        while (!workerAbort.signal.aborted && !signal.aborted) {
+          const opsController = ctx.orchestrator.opsController
+          const leases = ctx.orchestrator.leases
+          const lease = leases?.getByInstanceKey(instKey)
+          if (!opsController || !leases || !lease || !lease.workerToken || lease.workerToken !== token) break
+          if (lease.status === 'stopped' || lease.status === 'revoked' || lease.status === 'completed') break
+          const workerClient = leases.clientForInstance(instKey)
+          const lastId = source.state.get(KV.ops.workerEventCursorByInstance(instKey)) ?? 0
+          try {
+            let streamClosed = false
+            await workerClient.streamAgentEvents(lastId, workerAbort.signal, async ev => {
+              if (ev.event === 'connected') {
+                backoffMs = 1_500
+                return
+              }
+              const res = await opsController.handleDirectedOrgEvent(instKey, ev, workerAbort.signal)
+              if (res.closed) {
+                streamClosed = true
+                workerAbort.abort()
+              }
+            })
+            if (streamClosed) break
+          } catch (error) {
+            if (workerAbort.signal.aborted || signal.aborted) break
+            if (error instanceof OpsApiError && error.status === 401) {
+              // Single Worker token revoked/stopped -> isolate and terminate ONLY this Worker!
+              await opsController.handleDirectedOrgEvent(instKey, {
+                seqId: 0,
+                event: 'closed',
+                hubInstanceId: '',
+                envScope: lease.envScope ?? 'prod',
+                runId: lease.runId,
+                workOrderId: lease.woId,
+                commandId: '',
+                action: 'closed',
+                instanceId: lease.instanceId,
+                data: { code: 'auth', message: error.rawMessage },
+              })
+              break
+            }
+            opsController.recordTOutage(error)
+          }
+          await delay(backoffMs, undefined, { signal: workerAbort.signal }).catch(() => {})
+          backoffMs = Math.min(backoffMs * 2, 30_000)
+        }
+      } finally {
+        signal.removeEventListener('abort', onParentAbort)
+        if (activeWatchers.get(instKey)?.abort === workerAbort) {
+          activeWatchers.delete(instKey)
+        }
+      }
+    })()
+
+    activeWatchers.set(instKey, { abort: workerAbort, token, done })
+  }
+
+  try {
+    while (!signal.aborted) {
+      const cfg = source.config<OpsSourceConfig>('ops')
+      const leases = ctx.orchestrator.leases
+      const opsController = ctx.orchestrator.opsController
+      if (!cfg || !leases || !opsController) {
+        for (const keyName of [...activeWatchers.keys()]) stopWatcher(keyName)
+        source.report('ops-workers', health('paused', 'sourceOff'))
+        await delay(5_000, undefined, { signal }).catch(() => {})
+        continue
+      }
+
+      const desired = new Map<string, string>()
+      for (const lease of leases.listActive(cfg.envScope)) {
+        if (lease.workerRole !== 'worker' || !lease.workerToken) continue
+        if (lease.status !== 'active' && lease.status !== 'paused') continue
+        desired.set(leaseKeyOf(lease), lease.workerToken)
+      }
+
+      for (const [k, w] of [...activeWatchers.entries()]) {
+        const wantTok = desired.get(k)
+        if (!wantTok || wantTok !== w.token) stopWatcher(k)
+      }
+      for (const [k, tok] of desired.entries()) {
+        if (!activeWatchers.has(k)) spawnWorkerLoop(k, tok)
+      }
+
+      const outage = opsController.getOutageReport()
+      if (outage.degraded) {
+        source.report('ops-workers', {
+          state: 'error',
+          detail: opsController.formatOutageDetail(`Worker 定向流受阻（活跃 ${activeWatchers.size}）`),
+          at: new Date().toISOString(),
+        })
+      } else {
+        source.report('ops-workers', {
+          state: 'ready',
+          detail: `Independent Worker T streams active: ${activeWatchers.size}`,
+          at: new Date().toISOString(),
+        })
+      }
+
+      await delay(2_000, undefined, { signal }).catch(() => {})
+    }
+  } finally {
+    for (const keyName of [...activeWatchers.keys()]) stopWatcher(keyName)
+    await Promise.allSettled([...activeWatchers.values()].map(w => w.done))
   }
 }
 
@@ -4387,20 +4413,26 @@ async function watchSyncAndControl(ctx: Context, source: SourceContext, signal: 
         const conflicts = ctx.orchestrator.leases?.getMigrationConflicts() ?? []
         lastFullSync = nowMs
         failures = 0
+        opsController.clearTOutage()
         const extra = [
           pendingBindings.length ? `等待中心绑定(${pendingBindings.length})` : '',
-          conflicts.length ? `旧缓存待重查M(${conflicts.length})` : '',
+          conflicts.length ? `旧缓存待重查T(${conflicts.length})` : '',
         ].filter(Boolean).join(', ')
         source.report('ops', {
           state: 'ready',
-          detail: `Synced: +${stats.dispatched} orders, +${stats.messages} msgs, +${kbCount} summaries${extra ? ` | ${extra}` : ''}`,
+          detail: `T Synced: +${stats.dispatched} orders, +${stats.messages} msgs, +${kbCount} summaries${extra ? ` | ${extra}` : ''}`,
           at: new Date().toISOString(),
         })
       }
     } catch (error) {
       failures++
-      if (!signal.aborted && failures >= 3) {
-        source.report('ops', { state: 'error', detail: `Sync failed (${failures}x): ${String(error)}`, at: new Date().toISOString() })
+      opsController.recordTOutage(error)
+      if (!signal.aborted) {
+        source.report('ops', {
+          state: 'error',
+          detail: opsController.formatOutageDetail(`T 同步失败 (${failures}x)`),
+          at: new Date().toISOString(),
+        })
       }
     }
     await delay(cfg.controlPollSeconds * 1000, undefined, { signal }).catch(() => {})

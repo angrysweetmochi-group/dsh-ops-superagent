@@ -4,17 +4,18 @@ import { fill } from './infra/text.ts'
 export type SetupPlace = 'deployment' | 'ops'
 export const SETUP_PROBLEMS = {
   environmentFailed: ['deployment', 'Preparing the local state and skills directories failed.'],
-  opsUrlUnset: ['ops', 'Work-order platform URL (baseUrl) is not configured.'],
-  opsTokenUnset: ['ops', 'Work-order platform master bot token (botToken) is not configured.'],
-  opsHttpsRequired: ['ops', 'Production mode (envScope=prod) requires an https:// platform URL; got {baseUrl}.'],
-  opsUnreachable: ['ops', 'Cannot connect to work-order platform {baseUrl}.'],
-  opsAuthFailed: ['ops', 'Bot token was rejected by work-order platform {baseUrl}.'],
-  opsNotBot: ['ops', 'Configured credential belongs to actor_type={actorType}, not a bot account.'],
-  opsTriageForbidden: ['ops', 'Triage bot ({actorId}) cannot be used as dsh-ops-superagent master; configure bot:resolver or a published worker-capable bot.'],
-  opsScopedWorkerToken: ['ops', 'Scoped single-order worker token ({actorId}) cannot be used as master token; configure the parent bot token (e.g. bot:resolver).'],
-  opsDisabled: ['ops', 'Bot account {actorId} is currently disabled on the platform.'],
-  opsNotPublished: ['ops', 'Bot account {actorId} has publish_status={status}; only published bots may operate in prod mode.'],
-  opsEnvMismatch: ['ops', 'Platform control-state returned env_scope={actual}, expected {expected}.'],
+  opsUrlUnset: ['ops', 'Agent Center T URL (baseUrl) is not configured.'],
+  opsDirectMForbidden: ['ops', 'Direct M work-order URL ({baseUrl}) is forbidden; configure Agent Center T (/personal-assistant/center/v1) instead.'],
+  opsTokenUnset: ['ops', 'Agent Center T organization controller token (botToken) is not configured.'],
+  opsHttpsRequired: ['ops', 'Production mode (envScope=prod) requires an https:// Agent Center T URL; got {baseUrl}.'],
+  opsUnreachable: ['ops', 'Cannot connect to Agent Center T {baseUrl}.'],
+  opsAuthFailed: ['ops', 'Controller token was rejected by Agent Center T {baseUrl}.'],
+  opsNotBot: ['ops', 'Configured credential belongs to actor_type={actorType}, not an organization controller account.'],
+  opsTriageForbidden: ['ops', 'Triage bot ({actorId}) cannot be used as dsh-ops-superagent controller; configure the organization controller token issued by T.'],
+  opsScopedWorkerToken: ['ops', 'Scoped single-order worker token ({actorId}) cannot be used as controller token; configure the organization controller token issued by T.'],
+  opsDisabled: ['ops', 'Controller account {actorId} is currently disabled on Agent Center T.'],
+  opsNotPublished: ['ops', 'Controller account {actorId} has publish_status={status}; only published accounts may operate in prod mode.'],
+  opsEnvMismatch: ['ops', 'Agent Center T control-state returned env_scope={actual}, expected {expected}.'],
 } as const satisfies Record<string, readonly [SetupPlace, string]>
 
 export type SetupCode = keyof typeof SETUP_PROBLEMS

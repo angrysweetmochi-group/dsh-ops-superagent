@@ -153,8 +153,8 @@ describe('Unified Agent & L2 MCP v1.1 Worker Protocol Acceptance (D01–D06)', (
         const raw = Buffer.concat(bufs).toString('utf8')
         const body = raw ? JSON.parse(raw) as Record<string, unknown> : {}
         const url = new URL(req.url ?? '/', 'http://127.0.0.1')
-        const path = url.pathname.replace(/^\/machine-hub\/v2/, '')
-        const token = String(req.headers['x-bot-token'] ?? '')
+        const path = url.pathname.replace(/^\/personal-assistant\/center\/v1/, '')
+        const token = String(req.headers['authorization'] ?? '').replace(/^Bearer\s+/i, '').trim() || String(req.headers['x-bot-token'] ?? '')
         const json = (status: number, data: unknown) => {
           res.writeHead(status, { 'content-type': 'application/json' })
           res.end(JSON.stringify(data))
@@ -165,34 +165,71 @@ describe('Unified Agent & L2 MCP v1.1 Worker Protocol Acceptance (D01–D06)', (
           return json(500, { detail: { code: 'legacy_f2_forbidden_in_v11', message: 'v1.1 must never fall back to /v3/f2' } })
         }
 
-        const dispMatch = /^\/v3\/work-orders\/([^/]+)\/dispatch-worker$/.exec(path)
-        if (dispMatch && dispatchHandler) {
+        const dispMatch = /^\/org\/work-orders\/([^/]+)\/dispatch-worker$/.exec(path)
+        if (dispMatch) {
           const woId = decodeURIComponent(dispMatch[1]!)
-          return json(200, dispatchHandler(woId, body))
+          if (body.reuse_existing === true && renewHandler && (body.legacy_lease_id || body.target_instance_id || body.target_run_id)) {
+            const leaseId = String(body.legacy_lease_id ?? body.target_instance_id ?? body.target_run_id ?? '')
+            return json(200, renewHandler(woId, leaseId, body))
+          }
+          if (dispatchHandler) {
+            return json(200, dispatchHandler(woId, body))
+          }
+          if (body.reuse_existing === true) {
+            const matched = [...instancesByToken.values()].find(
+              i => i.woId === woId && (
+                (body.target_instance_id && i.instanceId === body.target_instance_id)
+                || (body.target_run_id && i.runId === body.target_run_id)
+                || (body.legacy_lease_id && i.leaseId === body.legacy_lease_id)
+              ),
+            )
+            if (matched) {
+              return json(200, registerMockInstance(matched))
+            }
+          }
         }
 
-        const renewMatch = /^\/v3\/work-orders\/([^/]+)\/workers\/([^/]+)\/renew$/.exec(path)
-        if (renewMatch && req.method === 'POST' && renewHandler) {
-          const woId = decodeURIComponent(renewMatch[1]!)
-          const leaseId = decodeURIComponent(renewMatch[2]!)
-          return json(200, renewHandler(woId, leaseId, body))
-        }
-
-        const maStatusMatch = /^\/v3\/work-orders\/([^/]+)\/machine-auth\/status$/.exec(path)
-        if (maStatusMatch && req.method === 'GET' && machineAuthStatusHandler) {
-          const woId = decodeURIComponent(maStatusMatch[1]!)
-          const custom = machineAuthStatusHandler(woId, token)
-          if (custom) return json(200, custom)
-        }
-
-        const mcpMatch = /^\/v3\/work-orders\/([^/]+)\/runs\/([^/]+)\/agent-mcp$/.exec(path)
-        if (mcpMatch && req.method === 'POST') {
-          const woId = decodeURIComponent(mcpMatch[1]!)
-          const runId = decodeURIComponent(mcpMatch[2]!)
+        const runGetMatch = /^\/org\/runs\/([^/]+)$/.exec(path)
+        if (runGetMatch && req.method === 'GET') {
           const inst = instancesByToken.get(token)
-          if (!inst || inst.woId !== woId || inst.runId !== runId) {
+          if (!inst) return json(401, { error: 'auth', message: 'revoked' })
+          if (machineAuthStatusHandler) {
+            const custom = machineAuthStatusHandler(inst.woId, token)
+            if (custom) {
+              const dataObj = (custom.data && typeof custom.data === 'object' ? custom.data : custom) as Record<string, unknown>
+              const holds = Array.isArray(dataObj.holds) ? (dataObj.holds as Array<Record<string, unknown>>) : []
+              const activeRow = holds.find(h => String(h.status ?? '').toLowerCase() === 'active')
+              return json(200, {
+                ok: true,
+                env_scope: 'demo',
+                work_order_id: inst.woId,
+                run_id: inst.runId,
+                instance_id: inst.instanceId,
+                status: inst.status === 'stopped' ? 'stopped' : inst.status === 'paused' ? 'paused' : 'active',
+                hold_revision: Number(dataObj.revision ?? inst.holdRevision),
+                current_machine: activeRow ?? {},
+              })
+            }
+          }
+          return json(200, {
+            ok: true,
+            env_scope: 'demo',
+            work_order_id: inst.woId,
+            run_id: inst.runId,
+            instance_id: inst.instanceId,
+            status: inst.status === 'stopped' ? 'stopped' : inst.status === 'paused' ? 'paused' : 'active',
+            hold_revision: inst.holdRevision,
+            current_machine: inst.currentHold ?? {},
+          })
+        }
+
+        if (path === '/mcp' && req.method === 'POST') {
+          const inst = instancesByToken.get(token)
+          if (!inst) {
             return json(401, { detail: { code: 'auth_expired', message: 'lease token mismatch for work_order/run' } })
           }
+          const woId = inst.woId
+          const runId = inst.runId
           if (inst.status === 'stopped') {
             return json(401, { detail: { code: 'auth_expired', message: 'run stopped' } })
           }
@@ -397,12 +434,12 @@ describe('Unified Agent & L2 MCP v1.1 Worker Protocol Acceptance (D01–D06)', (
           return json(200, mcpErr(body.id, 'invalid_parameters', `unknown tool ${toolName}`))
         }
 
-        if (path === '/v3/agent/stream' && req.method === 'GET' && sseStreamHandler) {
+        if (path === '/events/stream' && req.method === 'GET' && sseStreamHandler) {
           sseStreamHandler(url, res)
           return
         }
 
-        if (path === '/v3/agent/control-state') {
+        if (path === '/org/control-state') {
           if (token === 'opsbot_demo_master_001') {
             if (masterControlStateHandler) return json(200, masterControlStateHandler(url))
             return json(200, {
@@ -434,30 +471,30 @@ describe('Unified Agent & L2 MCP v1.1 Worker Protocol Acceptance (D01–D06)', (
           })
         }
 
-        const hbMatch = /^\/v3\/agent\/runs\/([^/]+)\/heartbeat$/.exec(path)
-        if (hbMatch) {
-          log.heartbeats.push({ runId: decodeURIComponent(hbMatch[1]!), token, body })
+        if (path === '/org/heartbeat') {
+          const inst = instancesByToken.get(token)
+          if (inst) log.heartbeats.push({ runId: inst.runId, token, body })
           return json(200, { ok: true })
         }
 
-        const ackMatch = /^\/v3\/agent\/runs\/([^/]+)\/ack$/.exec(path)
-        if (ackMatch) {
-          log.acks.push({ runId: decodeURIComponent(ackMatch[1]!), token, body })
+        if (path === '/org/ack-control') {
           const inst = instancesByToken.get(token)
+          const runId = String(body.run_id ?? inst?.runId ?? '')
+          log.acks.push({ runId, token, body })
           if (inst) inst.status = body.status === 'stopped' ? 'stopped' : 'paused'
           return json(200, { ok: true })
         }
 
-        const ctxMatch = /^\/v3\/work-orders\/([^/]+)\/worker-context$/.exec(path)
+        const ctxMatch = /^\/org\/work-orders\/([^/]+)\/worker-context$/.exec(path)
         if (ctxMatch) return json(200, { ok: true })
 
-        const kbMatch = /^\/v3\/work-orders\/([^/]+)\/knowledge-summary$/.exec(path)
+        const kbMatch = /^\/org\/work-orders\/([^/]+)\/knowledge-summary$/.exec(path)
         if (kbMatch) {
           log.kbSubmits.push({ woId: decodeURIComponent(kbMatch[1]!), body })
           return json(200, { ok: true })
         }
 
-        const woMatch = /^\/v3\/work-orders\/([^/]+)$/.exec(path)
+        const woMatch = /^\/org\/work-orders\/([^/]+)$/.exec(path)
         if (woMatch && req.method === 'GET') {
           const woId = decodeURIComponent(woMatch[1]!)
           const order = orders.get(woId) ?? { folder_key: woId, issue_title: woId, messages: [] }
@@ -475,7 +512,7 @@ describe('Unified Agent & L2 MCP v1.1 Worker Protocol Acceptance (D01–D06)', (
           })
         }
 
-        if (path === '/v3/work-orders/pool') {
+        if (path === '/org/work-orders/pool') {
           return json(200, { ok: true, work_orders: [] })
         }
 
@@ -485,7 +522,7 @@ describe('Unified Agent & L2 MCP v1.1 Worker Protocol Acceptance (D01–D06)', (
     servers.push(srv)
     await new Promise<void>(resolve => srv.listen(0, '127.0.0.1', () => resolve()))
     const port = (srv.address() as { port: number }).port
-    const baseUrl = `http://127.0.0.1:${port}/machine-hub/v2`
+    const baseUrl = `http://127.0.0.1:${port}/personal-assistant/center/v1`
 
     const masterClient = new OpsApiClient({
       baseUrl,

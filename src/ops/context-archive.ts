@@ -1,7 +1,7 @@
 /**
  * Extracts real DSH Worker session transcripts (`snapshotEvents()` / `sessionController.inspect()`),
  * redacts all credential-like patterns, formats JSON + Markdown payloads, uploads them to
- * `POST /v3/work-orders/{wo_id}/worker-context`, and safely cleans up temporary work directories.
+ * Agent Center T (`POST /org/work-orders/{wo_id}/worker-context`), and safely cleans up temporary work directories.
  */
 import type { Context } from '@deepseek-ai/cordis'
 import type { SessionEvent, SessionId } from '@deepseek-ai/dsh-session'
@@ -13,8 +13,9 @@ import type { WorkerLeaseManager } from './leases.ts'
 const SECRET_PATTERNS: ReadonlyArray<RegExp> = [
   /\bopsbot_[A-Za-z0-9_.-]{4,}/g,
   /\bopsworker_[A-Za-z0-9_.-]{4,}/g,
+  /\b(?:ctl|owk)_[A-Za-z0-9_.-]{6,}/g,
   /\bBearer\s+[A-Za-z0-9._~+/=-]{6,}/gi,
-  /(X-Bot-Token\s*[:=]\s*)\S+/gi,
+  /((?:X-Bot-Token|X-Agent-Session|Authorization)\s*[:=]\s*)\S+/gi,
   /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
 ]
 
@@ -23,7 +24,7 @@ export function redactSecrets(input: string): string {
   let text = String(input ?? '')
   for (const pattern of SECRET_PATTERNS) {
     text = text.replace(pattern, (match, prefix?: string) => {
-      if (typeof prefix === 'string' && prefix.toLowerCase().startsWith('x-bot-token')) {
+      if (typeof prefix === 'string' && /^(?:x-bot-token|x-agent-session|authorization)/i.test(prefix)) {
         return `${prefix}[REDACTED]`
       }
       if (/^bearer\s+/i.test(match)) return 'Bearer [REDACTED]'

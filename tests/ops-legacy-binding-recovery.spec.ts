@@ -99,13 +99,13 @@ async function createIsolatedHarness(
       try { body = JSON.parse(rawBuf.toString('utf8')) as Record<string, unknown> } catch { body = {} }
     }
     const url = new URL(req.url ?? '/', 'http://127.0.0.1')
-    const token = String(req.headers['x-bot-token'] ?? '')
+    const token = String(req.headers['authorization'] ?? '').replace(/^Bearer\s+/i, '').trim() || String(req.headers['x-bot-token'] ?? '')
     await routeHandler({ req, res, url, method: req.method ?? 'GET', body, token })
   })
   servers.push(srv)
   await new Promise<void>(resolveReady => srv.listen(0, '127.0.0.1', resolveReady))
   const port = (srv.address() as { port: number }).port
-  const baseUrl = `http://127.0.0.1:${port}/machine-hub/v2`
+  const baseUrl = `http://127.0.0.1:${port}/personal-assistant/center/v1`
 
   const masterClient = new OpsApiClient({
     baseUrl,
@@ -357,8 +357,8 @@ describe('F2-1216-03-D — Legacy Migration, Async Binding Recovery & Renewal In
 
   it('2. renewLeaseInPlace upgrades legacy lease to v1.1 bound, atomically re-indexes all per-instance KV + MCP state, and enforces same-binding guards', async () => {
     let renewVariant: 'full_bound' | 'instance_only' | 'pending_residual' | 'wrong_run' = 'full_bound'
-    const h = await createIsolatedHarness(({ url, res }) => {
-      if (url.pathname.includes('/workers/wl-ren-1/renew')) {
+    const h = await createIsolatedHarness(({ url, body, res }) => {
+      if (url.pathname.endsWith('/dispatch-worker') && body.legacy_lease_id === 'wl-ren-1') {
         if (renewVariant === 'full_bound') {
           return sendJson(res, 200, {
             ok: true,
@@ -399,7 +399,7 @@ describe('F2-1216-03-D — Legacy Migration, Async Binding Recovery & Renewal In
           expires_at: '2026-12-31T03:00:00Z',
         })
       }
-      if (url.pathname.includes('/workers/wl-ren-2/renew')) {
+      if (url.pathname.endsWith('/dispatch-worker') && body.legacy_lease_id === 'wl-ren-2') {
         // Explicit server-issued instance_id without center_bind_status field
         return sendJson(res, 200, {
           ok: true,
@@ -572,7 +572,7 @@ describe('F2-1216-03-D — Legacy Migration, Async Binding Recovery & Renewal In
           division_version: 1,
         })
       }
-      if (url.pathname.includes('/agent/control-state')) {
+      if (url.pathname.includes('/org/control-state')) {
         // Worker token poll vs Master controller catch-up
         if (token.startsWith('opsworker_')) {
           const is202 = token === 'opsworker_async_202_tok'
@@ -684,7 +684,7 @@ describe('F2-1216-03-D — Legacy Migration, Async Binding Recovery & Renewal In
           pending_worker_tasks_next_cursor: 12,
         })
       }
-      if (url.pathname.endsWith('/agent-mcp') && method === 'POST') {
+      if (url.pathname.endsWith('/mcp') && method === 'POST') {
         const rpcId = (body.id as number | string) ?? 1
         const params = (body.params && typeof body.params === 'object' ? body.params : {}) as Record<string, unknown>
         const name = String(params.name ?? '')
@@ -836,7 +836,7 @@ describe('F2-1216-03-D — Legacy Migration, Async Binding Recovery & Renewal In
   it('4. recovers legacy lease via work.binding_changed SSE and strictly rejects forged/missing instance_id, identity mismatches, multi-candidate ambiguity, and already-bound hijack attempts', async () => {
     const claimedTasks: string[] = []
     const h = await createIsolatedHarness(({ url, method, body, res }) => {
-      if (url.pathname.includes('/agent/control-state')) {
+      if (url.pathname.includes('/org/control-state')) {
         return sendJson(res, 200, {
           ok: true,
           env_scope: 'demo',
@@ -899,7 +899,7 @@ describe('F2-1216-03-D — Legacy Migration, Async Binding Recovery & Renewal In
           pending_worker_tasks_next_cursor: 0,
         })
       }
-      if (url.pathname.endsWith('/agent-mcp') && method === 'POST') {
+      if (url.pathname.endsWith('/mcp') && method === 'POST') {
         const rpcId = (body.id as number | string) ?? 1
         const params = (body.params && typeof body.params === 'object' ? body.params : {}) as Record<string, unknown>
         const name = String(params.name ?? '')
@@ -1117,7 +1117,7 @@ describe('F2-1216-03-D — Legacy Migration, Async Binding Recovery & Renewal In
     const legacyRestHits: string[] = []
 
     const h = await createIsolatedHarness(({ url, method, body, token, res }) => {
-      if (url.pathname.includes('/agent/control-state')) {
+      if (url.pathname.includes('/org/control-state')) {
         if (token.startsWith('opsworker_')) {
           const runId = token === 'opsworker_snap_pend_tok'
             ? 'run-snap-pend'
@@ -1254,7 +1254,7 @@ describe('F2-1216-03-D — Legacy Migration, Async Binding Recovery & Renewal In
           pending_worker_tasks_next_cursor: 92,
         })
       }
-      if (url.pathname.includes('/workers/wl-ren-leg/renew')) {
+      if (url.pathname.endsWith('/dispatch-worker') && body.legacy_lease_id === 'wl-ren-leg') {
         return sendJson(res, 200, {
           ok: true,
           protocol_version: 'v1.1',
@@ -1270,7 +1270,7 @@ describe('F2-1216-03-D — Legacy Migration, Async Binding Recovery & Renewal In
           expires_at: '2026-12-31T00:00:00Z',
         })
       }
-      if (url.pathname.includes('/workers/wl-ren-pend/renew')) {
+      if (url.pathname.endsWith('/dispatch-worker') && body.legacy_lease_id === 'wl-ren-pend') {
         return sendJson(res, 200, {
           ok: true,
           protocol_version: 'v1.1',
@@ -1286,7 +1286,7 @@ describe('F2-1216-03-D — Legacy Migration, Async Binding Recovery & Renewal In
           expires_at: '2026-12-31T00:00:00Z',
         })
       }
-      if (url.pathname.endsWith('/agent-mcp') && method === 'POST') {
+      if (url.pathname.endsWith('/mcp') && method === 'POST') {
         const rpcId = (body.id as number | string) ?? 1
         const params = (body.params && typeof body.params === 'object' ? body.params : {}) as Record<string, unknown>
         const name = String(params.name ?? '')
@@ -1595,7 +1595,7 @@ describe('F2-1216-03-D — Legacy Migration, Async Binding Recovery & Renewal In
     let pollMessagesForHealed: Array<Record<string, unknown>> = []
 
     const h = await createIsolatedHarness(({ method, url, body, res }) => {
-      if (url.pathname.endsWith('/v3/agent/control-state')) {
+      if (url.pathname.endsWith('/org/control-state')) {
         return sendJson(res, 200, {
           ok: true,
           env_scope: 'demo',
@@ -1674,20 +1674,20 @@ describe('F2-1216-03-D — Legacy Migration, Async Binding Recovery & Renewal In
           ],
         })
       }
-      if (url.pathname.includes('/v3/agent/runs/') && url.pathname.endsWith('/heartbeat')) {
+      if (url.pathname.endsWith('/org/heartbeat')) {
         return sendJson(res, 200, { ok: true, env_scope: 'demo' })
       }
-      if (url.pathname.includes('/v3/agent/runs/')) {
+      if (url.pathname.includes('/org/runs/')) {
         return sendJson(res, 200, { ok: true, env_scope: 'demo', run: { status: 'running', admin_override_stop: 0 } })
       }
-      if (url.pathname.endsWith('/v3/work-orders/WO-LIVE-LEG-1')) {
+      if (url.pathname.endsWith('/org/work-orders/WO-LIVE-LEG-1')) {
         return sendJson(res, 200, {
           ok: true,
           work_order: { work_order_id: 'WO-LIVE-LEG-1', status: 'in_progress', messages: pollMessagesForLegacy },
           messages: pollMessagesForLegacy,
         })
       }
-      if (url.pathname.endsWith('/v3/work-orders/WO-LIVE-HEAL-1')) {
+      if (url.pathname.endsWith('/org/work-orders/WO-LIVE-HEAL-1')) {
         return sendJson(res, 200, {
           ok: true,
           work_order: { work_order_id: 'WO-LIVE-HEAL-1', status: 'in_progress', messages: pollMessagesForHealed },
@@ -1698,7 +1698,7 @@ describe('F2-1216-03-D — Legacy Migration, Async Binding Recovery & Renewal In
         legacyPosted.push(String(body.text ?? ''))
         return sendJson(res, 200, { ok: true, msg_id: `msg_${legacyPosted.length}` })
       }
-      if (url.pathname.includes('/workers/wl-live-leg-1/renew')) {
+      if (url.pathname.endsWith('/dispatch-worker') && body.legacy_lease_id === 'wl-live-leg-1') {
         return sendJson(res, 200, {
           ok: true,
           env_scope: 'demo',

@@ -82,14 +82,15 @@ describe('Task 6: OpsWorkOrderSource full lifecycle (pool, messages, hold vs pau
         const raw = Buffer.concat(chunks).toString('utf8')
         const body = raw ? JSON.parse(raw) as Record<string, unknown> : {}
         const url = new URL(req.url ?? '/', 'http://127.0.0.1')
-        const path = url.pathname.replace(/^\/machine-hub\/v2/, '')
-        const token = String(req.headers['x-bot-token'] ?? '')
+        const path = url.pathname.replace(/^\/personal-assistant\/center\/v1/, '')
+        const auth = String(req.headers['authorization'] ?? '')
+        const token = auth.replace(/^Bearer\s+/i, '').trim()
         const json = (status: number, data: unknown) => {
           res.writeHead(status, { 'content-type': 'application/json' })
           res.end(JSON.stringify(data))
         }
 
-        if (path === '/v3/work-orders/pool') {
+        if (path === '/org/work-orders/pool') {
           const workOrders = [...orders.values()].filter(o => o.status !== 'closed').map(o => ({
             work_order_id: o.work_order_id,
             ...(o.folder_key ? { folder_key: o.folder_key } : {}),
@@ -103,12 +104,7 @@ describe('Task 6: OpsWorkOrderSource full lifecycle (pool, messages, hold vs pau
           return json(200, { ok: true, scope: 'pool', work_orders: workOrders })
         }
 
-        const claimMatch = /^\/v3\/work-orders\/([^/]+)\/claim$/.exec(path)
-        if (claimMatch) { log.masterClaims++; return json(200, { ok: true }) }
-        const joinMatch = /^\/v3\/work-orders\/([^/]+)\/join$/.exec(path)
-        if (joinMatch) { log.masterJoins++; return json(200, { ok: true }) }
-
-        const dispMatch = /^\/v3\/work-orders\/([^/]+)\/dispatch-worker$/.exec(path)
+        const dispMatch = /^\/org\/work-orders\/([^/]+)\/dispatch-worker$/.exec(path)
         if (dispMatch) {
           const woId = decodeURIComponent(dispMatch[1]!)
           log.dispatches.push({ woId, body })
@@ -117,11 +113,10 @@ describe('Task 6: OpsWorkOrderSource full lifecycle (pool, messages, hold vs pau
           const suffix = String(body.worker_suffix || (role === 'kb_summary' ? (body.reuse_existing ? 'W1' : `KB${leaseSeq}`) : `W${leaseSeq}`))
           const runId = role === 'kb_summary' ? '' : String(body.target_run_id || `run-${woId}-${suffix}-${leaseSeq}`)
           const actorId = `worker:${woId}:${suffix}`
-          const tok = `opsworker_${woId}_${suffix}_${leaseSeq}`
+          const tok = `t_wrk_${woId}_${suffix}_${leaseSeq}`
           if (runId) {
             runsByActor.set(tok, [{ run_id: runId, work_order_id: woId, agent_actor_id: actorId, status: 'running', division_version: 1 }])
           }
-          // Exact live ops-api v3.1.0 response: flat lease fields + worker_token_once + run: null in kb_summary mode
           return json(200, {
             ok: true,
             lease_id: `wl-${leaseSeq}`,
@@ -133,19 +128,18 @@ describe('Task 6: OpsWorkOrderSource full lifecycle (pool, messages, hold vs pau
             worker_role: role,
             status: 'active',
             expires_at: new Date(Date.now() + 3600_000).toISOString(),
-            worker_token_once: tok,
+            worker_token: tok,
             division_version: 1,
             run: role === 'kb_summary' ? null : { run_id: runId, division_version: 1 },
           })
         }
 
-        const woMatch = /^\/v3\/work-orders\/([^/]+)$/.exec(path)
+        const woMatch = /^\/org\/work-orders\/([^/]+)$/.exec(path)
         if (woMatch && req.method === 'GET') {
           const woId = decodeURIComponent(woMatch[1]!)
           const order = orders.get(woId)
           if (!order) return json(404, { detail: { code: 'not_found', message: 'not found' } })
           const afterSeq = Number(url.searchParams.get('after_seq') ?? '0')
-          // Exact live ops-api v3.1.0 response: messages nested inside work_order
           return json(200, {
             ok: true,
             work_order: {
@@ -163,20 +157,20 @@ describe('Task 6: OpsWorkOrderSource full lifecycle (pool, messages, hold vs pau
           })
         }
 
-        if (path === '/v3/agent/control-state') {
+        if (path === '/org/control-state') {
           return json(200, {
             ok: true,
             env_scope: 'prod',
             hub_instance_id: 'hub-mock',
-            agent_actor_id: token.startsWith('opsworker_') ? 'worker' : 'bot:resolver',
+            agent_actor_id: token.startsWith('t_wrk_') ? 'worker' : 'bot:resolver',
             runs: runsByActor.get(token) ?? [],
             pending_commands: pendingByActor.get(token) ?? [],
           })
         }
 
-        const hbMatch = /^\/v3\/agent\/runs\/([^/]+)\/heartbeat$/.exec(path)
-        if (hbMatch) {
-          const runId = decodeURIComponent(hbMatch[1]!)
+        if (path === '/org/heartbeat') {
+          const runId = String(runsByActor.get(token)?.[0]?.run_id ?? '')
+          if (!runId) return json(200, { ok: true })
           const ov = heartbeatOverrideByRun.get(runId)
           if (ov) {
             return json(ov.status, { detail: { code: ov.code, control_state: ov.control_state ?? 'pause_requested', message: ov.code } })
@@ -185,26 +179,25 @@ describe('Task 6: OpsWorkOrderSource full lifecycle (pool, messages, hold vs pau
           return json(200, { ok: true, run: { run_id: runId, status: 'running', liveness_state: 'active' } })
         }
 
-        const progMatch = /^\/v3\/agent\/runs\/([^/]+)\/progress$/.exec(path)
+        const progMatch = /^\/org\/work-orders\/([^/]+)\/progress$/.exec(path)
         if (progMatch) {
-          const runId = decodeURIComponent(progMatch[1]!)
+          const runId = String(runsByActor.get(token)?.[0]?.run_id ?? '')
           const ov = progressOverrideByRun.get(runId)
           if (ov) return json(ov.status, { detail: { code: ov.code, message: ov.code } })
           return json(200, { ok: true, run: { run_id: runId, status: body.completed ? 'completed' : 'running' } })
         }
 
-        const runGetMatch = /^\/v3\/agent\/runs\/([^/]+)$/.exec(path)
+        const runGetMatch = /^\/org\/runs\/([^/]+)$/.exec(path)
         if (runGetMatch && req.method === 'GET') {
           const runId = decodeURIComponent(runGetMatch[1]!)
           return json(200, { ok: true, env_scope: 'prod', run: runStateByRun.get(runId) ?? { run_id: runId, status: 'running', division_version: 1 } })
         }
 
-        const ackMatch = /^\/v3\/agent\/runs\/([^/]+)\/ack$/.exec(path)
-        if (ackMatch) {
+        if (path === '/org/ack-control') {
           if (body.status !== 'paused' && body.status !== 'stopped') {
             return json(422, { detail: 'V3AgentAckRequest.status only accepts paused|stopped' })
           }
-          const runId = decodeURIComponent(ackMatch[1]!)
+          const runId = String(body.run_id ?? runsByActor.get(token)?.[0]?.run_id ?? '')
           const ov = ackOverrideStatusByRun.get(runId)
           if (ov && body.status === 'paused') {
             return json(ov.status, { detail: { code: ov.code, message: ov.code } })
@@ -214,7 +207,7 @@ describe('Task 6: OpsWorkOrderSource full lifecycle (pool, messages, hold vs pau
           return json(200, { ok: true })
         }
 
-        const ctxMatch = /^\/v3\/work-orders\/([^/]+)\/worker-context$/.exec(path)
+        const ctxMatch = /^\/org\/work-orders\/([^/]+)\/worker-context$/.exec(path)
         if (ctxMatch && req.method === 'POST') {
           if (!['hold', 'archive', 'handoff', 'manual'].includes(String(body.checkpoint_reason ?? ''))) {
             return json(422, { detail: 'V3WorkerContextArchiveRequest.checkpoint_reason must be hold|archive|handoff|manual' })
@@ -223,13 +216,13 @@ describe('Task 6: OpsWorkOrderSource full lifecycle (pool, messages, hold vs pau
           return json(200, { ok: true })
         }
 
-        const kbMatch = /^\/v3\/work-orders\/([^/]+)\/knowledge-summary$/.exec(path)
+        const kbMatch = /^\/org\/work-orders\/([^/]+)\/knowledge-summary$/.exec(path)
         if (kbMatch) {
           log.kbSubmits.push({ woId: decodeURIComponent(kbMatch[1]!), body })
           return json(200, { ok: true })
         }
 
-        if (path === '/v3/archive/overview') {
+        if (path === '/org/archive/overview') {
           return json(200, { ok: true, jobs: archiveJobs })
         }
 
@@ -239,7 +232,7 @@ describe('Task 6: OpsWorkOrderSource full lifecycle (pool, messages, hold vs pau
     servers.push(srv)
     await new Promise<void>(resolve => srv.listen(0, '127.0.0.1', () => resolve()))
     const port = (srv.address() as { port: number }).port
-    const baseUrl = `http://127.0.0.1:${port}/machine-hub/v2`
+    const baseUrl = `http://127.0.0.1:${port}/personal-assistant/center/v1`
 
     const masterClient = new OpsApiClient({
       baseUrl,

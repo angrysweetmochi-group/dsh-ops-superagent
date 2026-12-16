@@ -147,13 +147,13 @@ async function createRc2Harness(
       try { body = JSON.parse(rawBuf.toString('utf8')) as Record<string, unknown> } catch { body = {} }
     }
     const url = new URL(req.url ?? '/', 'http://127.0.0.1')
-    const token = String(req.headers['x-bot-token'] ?? '')
+    const token = String(req.headers['authorization'] ?? '').replace(/^Bearer\s+/i, '').trim() || String(req.headers['x-bot-token'] ?? '')
     await routeHandler({ req, res, url, method: req.method ?? 'GET', body, rawBuf, token })
   })
   servers.push(srv)
   await new Promise<void>(resolveReady => srv.listen(0, '127.0.0.1', resolveReady))
   const port = (srv.address() as { port: number }).port
-  const baseUrl = `http://127.0.0.1:${port}/machine-hub/v2`
+  const baseUrl = `http://127.0.0.1:${port}/personal-assistant/center/v1`
 
   const masterClient = new OpsApiClient({
     baseUrl,
@@ -580,7 +580,7 @@ describe('F2-M-1215-D-RC2 — Item ③ Pending-Approval Alignment (proposal_id v
     const lookupHits: string[] = []
 
     const h = await createRc2Harness(({ url, body, res }) => {
-      if (url.pathname.endsWith('/agent-mcp')) {
+      if (url.pathname.endsWith('/mcp')) {
         const params = body.params as { name: string; arguments: Record<string, unknown> }
         const toolName = params.name
         const args = params.arguments ?? {}
@@ -979,7 +979,7 @@ describe('F2-M-1215-D-LOCAL-RESUME-P1 — Host-Side Auto-Resume, Skip, Expiry, C
           message: { msg_id: `msg_${batchId}` },
         })
       }
-      if (url.pathname.endsWith('/agent-mcp')) {
+      if (url.pathname.endsWith('/mcp')) {
         return recordSend(res, method, url.pathname, 200, mcpTextOk(body.id as number, { status: 'ok' }))
       }
       return recordSend(res, method, url.pathname, 200, { ok: true })

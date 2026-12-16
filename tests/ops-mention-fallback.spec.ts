@@ -1,20 +1,13 @@
 /**
- * Minimal 3rd-`@` fallback wake & strategy-reset regression suite:
+ * Acceptance Criterion 03 strict mention, pause/resume, and stop non-resurrection suite:
  *
  * Verifies:
- * 1. Stuck v1.1 Worker (missing task_ref + stale taskInbox / processedEvents / pendingApproval):
- *    - 1st & 2nd `@` stay silent under normal rules (SSE + polling deduplicate the same seq).
- *    - 3rd consecutive unanswered `@` bypasses stuck rules, clears old `@` state, wakes Worker directly,
- *      grants ONE-SHOT plain-text `ops_post_message` reply, immediately consumes the grant on reply,
- *      and restores strict normal rules (2nd un-tasked post blocked; machine tools remain blocked).
- * 2. Human-paused Worker (`status = 'paused'`):
- *    - 1st & 2nd `@` do NOT wake (normal pause behavior preserved).
- *    - 3rd consecutive unanswered `@` resumes `paused -> active`, clears old `@` state, wakes Worker,
- *      and subsequent 1st normal `@` wakes immediately under healthy `@` strategy.
- * 3. Worker reply between `@`s resets the strike counter to 0 (no premature fallback).
- * 4. Hard safety boundaries NEVER bypassed even after 3+ `@`s:
+ * 1. Paused Worker (`status = 'paused'`) is NEVER woken by 1st, 2nd, 3rd, or Nth `@` mention (old 3rd-`@` pause bypass removed!).
+ *    Only an explicit `work.resumed` from Agent Center T restores active standby eligibility.
+ * 2. Duplicate `@` mentions (same seq/event_id via SSE + polling) NEVER execute twice.
+ * 3. Stuck/un-tasked v1.1 Worker NEVER bypasses Center task gate (`task_ref`) on repeated `@`s; un-tasked writes stay blocked.
+ * 4. Hard safety boundaries NEVER wake or resurrect on any `@` or old message:
  *    - offline/revoked token (`workerToken = ''`), `stopped`, `adminOverrideStopped`, `removedFromOrder`, `kb_summary`.
- * 5. Stale-revision SSE `@` events count strikes and wake on 3rd; `handleWorkerIdle` clears any unused one-shot reply grant.
  */
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { mkdtempSync, rmSync } from 'node:fs'
@@ -49,7 +42,7 @@ afterEach(async () => {
   }
 })
 
-async function createFallbackHarness(
+async function createStrictMentionHarness(
   routeHandler: (ctx: {
     req: IncomingMessage
     res: ServerResponse
@@ -58,7 +51,7 @@ async function createFallbackHarness(
     body: Record<string, unknown>
   }) => void | Promise<void>,
 ) {
-  const dir = mkdtempSync(join(tmpdir(), 'dsh-mention-fb-'))
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-strict-mention-'))
   const store = new Store(join(dir, 'state.sqlite'))
   const server = createServer(async (req, res) => {
     const chunks: Buffer[] = []
@@ -73,13 +66,13 @@ async function createFallbackHarness(
   })
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', () => resolve()))
   const port = (server.address() as { port: number }).port
-  const baseUrl = `http://127.0.0.1:${port}/machine-hub/v2`
+  const baseUrl = `http://127.0.0.1:${port}/personal-assistant/center/v1`
 
   const masterClient = new OpsApiClient({
     baseUrl,
-    token: 'opsbot_master_fb',
+    token: 't_ctrl_master_strict',
     envScope: 'demo',
-    analysisHost: 'DSH-FB-TEST',
+    analysisHost: 'DSH-STRICT-TEST',
     timeoutMs: 5_000,
   })
   const leases = new WorkerLeaseManager(store, () => masterClient)
@@ -116,9 +109,9 @@ async function createFallbackHarness(
   })
   const cfg: OpsSourceConfig = {
     baseUrl,
-    botToken: 'opsbot_master_fb',
+    botToken: 't_ctrl_master_strict',
     envScope: 'demo',
-    analysisHost: 'DSH-FB-TEST',
+    analysisHost: 'DSH-STRICT-TEST',
     autoClaimPool: false,
     pollSeconds: 15,
     controlPollSeconds: 5,
@@ -203,12 +196,13 @@ function makeBaseLease(woId: string, ticketId: string, overrides: Partial<Persis
     workerSuffix: 'W1',
     workerDisplayName: 'DSH SuperAgent (主控智能体) #W1',
     runId: `run-${woId}-r1`,
-    workerToken: `opsworker_tok_${woId}`,
+    workerToken: `t_wrk_tok_${woId}`,
     workerRole: 'worker',
     divisionVersion: 1,
     protocolMode: instId ? 'v1.1' : 'legacy',
     ...(instId ? { instanceId: instId, centerBindStatus: 'bound' as const } : {}),
     bindingStatus,
+    tAdopted: true,
     activeHold: null,
     activeTaskState: 'idle',
     status: 'active',
@@ -220,266 +214,190 @@ function makeBaseLease(woId: string, ticketId: string, overrides: Partial<Persis
   }
 }
 
-describe('Minimal 3rd-@-mention fallback wake & healthy strategy reset', () => {
-  it('1. 3rd consecutive unanswered @ on stuck v1.1 worker clears old @ state, wakes directly, grants one-shot text reply, and restores healthy strict rules', async () => {
-    const postedTexts: string[] = []
+describe('Criterion 03: Strict @-mention dedup, pause/resume compliance & stop non-resurrection (no 3rd-@ bypass)', () => {
+  it('1. paused worker stays paused across 3+ consecutive @ mentions and ONLY resumes on explicit T work.resumed', async () => {
     let pollMessages: Array<Record<string, unknown>> = []
-
-    const h = await createFallbackHarness(({ method, url, body, res }) => {
-      if (url.pathname.endsWith('/v3/agent/control-state')) {
+    const h = await createStrictMentionHarness(({ url, res }) => {
+      if (url.pathname.endsWith('/org/control-state')) {
         return sendJson(res, 200, {
           ok: true,
           env_scope: 'demo',
           controller_id: 'bot:resolver',
-          hub_instance_id: 'hub_fb_1',
+          hub_instance_id: 'agent-center:demo',
+          runs: [],
           pending_commands: [],
           pending_worker_tasks: [],
           pending_worker_tasks_has_more: false,
           worker_holds: [],
         })
       }
-      if (url.pathname.endsWith('/v3/work-orders/WO-FB-V11')) {
+      if (url.pathname.endsWith('/org/work-orders/WO-STRICT-PAUSE')) {
         return sendJson(res, 200, {
           ok: true,
-          work_order: { work_order_id: 'WO-FB-V11', status: 'in_progress', messages: pollMessages },
-          messages: pollMessages,
-        })
-      }
-      if (method === 'POST' && url.pathname.endsWith('/messages')) {
-        postedTexts.push(String(body.text ?? ''))
-        return sendJson(res, 200, { ok: true, msg_id: `msg_fb_${postedTexts.length}` })
-      }
-      return sendJson(res, 200, { ok: true, env_scope: 'demo' })
-    })
-
-    const tk = h.mkTicket('WO-FB-V11')
-    const lease = makeBaseLease('WO-FB-V11', tk.id, {
-      protocolMode: 'v1.1',
-      instanceId: 'ins_fb_v11',
-      centerBindStatus: 'bound',
-      bindingStatus: 'bound',
-      activeTaskState: 'waiting_approval',
-      pendingApprovalRequestId: 'req_stuck_99',
-      pendingApprovalTaskRef: 'task_stuck_99',
-    })
-    const instKey = leaseKeyOf(lease)
-    h.leases.save(lease)
-    h.store.set(KV.ops.lastSeqByInstance(instKey), 9)
-    // Seed stuck old `@` strategy state: processed events, stuck inbox item, early task
-    h.store.set(KV.ops.processedEventsByInstance(instKey), ['evt_old_1', 'evt_old_2'])
-    h.store.set(KV.ops.taskInboxByInstance(instKey), [{
-      eventId: 'evt_stuck_1',
-      taskRef: 'task_stuck_99',
-      taskRevision: 1,
-      triggerReason: 'direct_mention',
-      actorId: lease.workerActorId,
-      instanceId: 'ins_fb_v11',
-      runId: lease.runId,
-      workOrderId: 'WO-FB-V11',
-      enqueuedAt: '2026-12-16T00:00:00Z',
-      state: 'pending_verification',
-    }])
-    h.store.set(KV.ops.earlyTasksByWo('demo|WO-FB-V11'), [{
-      eventId: 'evt_early_stuck',
-      envScope: 'demo',
-      workOrderId: 'WO-FB-V11',
-      actorId: lease.workerActorId,
-      instanceId: 'ins_fb_v11',
-      runId: lease.runId,
-      taskRef: 'task_early_99',
-      taskRevision: 1,
-      triggerReason: 'direct_mention',
-      receivedAt: '2026-12-16T00:00:00Z',
-    }])
-
-    // Strike 1 via SSE `agent.mentioned` (missing task_ref -> ignored by normal v1.1 rule)
-    await h.controller.handleControlEvent({
-      seqId: 100,
-      event: 'agent.mentioned',
-      hubInstanceId: 'hub_fb_1',
-      envScope: 'demo',
-      runId: lease.runId,
-      workOrderId: 'WO-FB-V11',
-      commandId: '',
-      action: 'mentioned',
-      actorId: lease.workerActorId,
-      instanceId: 'ins_fb_v11',
-      data: { seq: 10, sender_id: 'user:eng', sender_type: 'engineer', sender_name: '程庆宇', text: '@DSH SuperAgent #W1 第一次@' },
-    })
-    expect(h.started).toHaveLength(0)
-    expect(h.leases.getMentionFallbackState(instKey).unansweredKeys).toEqual(['seq:10'])
-
-    // Strike 2 via 16s polling (`seq:11`, no task_ref)
-    pollMessages = [{
-      seq: 11,
-      sender_id: 'user:eng',
-      sender_type: 'engineer',
-      sender_name: '程庆宇',
-      text: '@DSH SuperAgent #W1 第二次@',
-      mentions: [{ kind: 'worker', id: lease.workerActorId, display_name: lease.workerDisplayName }],
-    }]
-    await h.controller.syncOnce()
-    expect(h.started).toHaveLength(0)
-    expect(h.leases.getMentionFallbackState(instKey).unansweredKeys).toEqual(['seq:10', 'seq:11'])
-
-    // Duplicate `seq:11` arriving via SSE MUST NOT double-count as strike 3!
-    await h.controller.handleControlEvent({
-      seqId: 101,
-      event: 'agent.mentioned',
-      hubInstanceId: 'hub_fb_1',
-      envScope: 'demo',
-      runId: lease.runId,
-      workOrderId: 'WO-FB-V11',
-      commandId: '',
-      action: 'mentioned',
-      actorId: lease.workerActorId,
-      instanceId: 'ins_fb_v11',
-      data: { seq: 11, sender_id: 'user:eng', sender_type: 'engineer', sender_name: '程庆宇', text: '@DSH SuperAgent #W1 第二次@' },
-    })
-    expect(h.started).toHaveLength(0)
-    expect(h.leases.getMentionFallbackState(instKey).unansweredKeys).toEqual(['seq:10', 'seq:11'])
-
-    // Strike 3 via SSE (`seq:12`) -> triggers minimal fallback wake & wipes old `@` strategy state!
-    await h.controller.handleControlEvent({
-      seqId: 102,
-      event: 'agent.mentioned',
-      hubInstanceId: 'hub_fb_1',
-      envScope: 'demo',
-      runId: lease.runId,
-      workOrderId: 'WO-FB-V11',
-      commandId: '',
-      action: 'mentioned',
-      actorId: lease.workerActorId,
-      instanceId: 'ins_fb_v11',
-      data: { seq: 12, sender_id: 'user:eng', sender_type: 'engineer', sender_name: '程庆宇', text: '@DSH SuperAgent #W1 第三次兜底拉起' },
-    })
-    expect(h.started).toEqual([tk.id])
-    // Old `@` strategy state cleanly wiped
-    expect(h.store.get(KV.ops.processedEventsByInstance(instKey))).toBeUndefined()
-    expect(h.store.get(KV.ops.taskInboxByInstance(instKey))).toBeUndefined()
-    expect(h.store.get(KV.ops.earlyTasksByWo('demo|WO-FB-V11'))).toBeUndefined()
-    const freshLease = h.leases.getByInstanceKey(instKey)!
-    expect(freshLease.activeTaskState).toBe('idle')
-    expect(freshLease.pendingApprovalRequestId).toBeUndefined()
-    expect(h.leases.getMentionFallbackState(instKey).unansweredKeys).toEqual([])
-    expect(h.leases.getMentionFallbackState(instKey).lastFallbackSeq).toBe(12)
-    expect(h.leases.hasFallbackReplyGrant(instKey)).toBe(true)
-
-    // One-shot plain-text reply succeeds even without activeTaskRef, then immediately consumes the grant!
-    const tools = h.makeTools(tk.id)
-    await tools.get('ops_post_message')!.execute({ text: '兜底拉起成功，已恢复健康状态' }, new AbortController().signal)
-    expect(postedTexts).toEqual(['兜底拉起成功，已恢复健康状态'])
-    expect(h.leases.hasFallbackReplyGrant(instKey)).toBe(false)
-
-    // Subsequent call without activeTaskRef is back under strict healthy v1.1 single-path gate!
-    await expect(
-      tools.get('ops_post_message')!.execute({ text: '第二次不应绕过' }, new AbortController().signal),
-    ).rejects.toThrow(/no_active_task/)
-    // Machine tools remain strictly guarded (never unlocked by fallback)
-    await expect(
-      tools.get('ops_list_order_machines')!.execute({}, new AbortController().signal),
-    ).rejects.toThrow()
-  })
-
-  it('2. human-paused worker stays paused on 1st & 2nd @, wakes & resumes to active on 3rd @, and responds on 1st normal @ thereafter', async () => {
-    let pollMessages: Array<Record<string, unknown>> = []
-    const h = await createFallbackHarness(({ url, res }) => {
-      if (url.pathname.endsWith('/v3/agent/control-state')) {
-        return sendJson(res, 200, {
-          ok: true,
-          env_scope: 'demo',
-          controller_id: 'bot:resolver',
-          hub_instance_id: 'hub_fb_pause',
-          pending_commands: [],
-          pending_worker_tasks: [],
-          pending_worker_tasks_has_more: false,
-          worker_holds: [],
-        })
-      }
-      if (url.pathname.endsWith('/v3/work-orders/WO-FB-PAUSE')) {
-        return sendJson(res, 200, {
-          ok: true,
-          work_order: { work_order_id: 'WO-FB-PAUSE', status: 'in_progress', messages: pollMessages },
+          work_order: { work_order_id: 'WO-STRICT-PAUSE', status: 'in_progress', messages: pollMessages },
           messages: pollMessages,
         })
       }
       return sendJson(res, 200, { ok: true, env_scope: 'demo' })
     })
 
-    const tk = h.mkTicket('WO-FB-PAUSE')
-    const lease = makeBaseLease('WO-FB-PAUSE', tk.id, { status: 'paused' })
+    const tk = h.mkTicket('WO-STRICT-PAUSE')
+    const lease = makeBaseLease('WO-STRICT-PAUSE', tk.id, { status: 'paused' })
     const instKey = leaseKeyOf(lease)
     h.leases.save(lease)
     h.store.set(KV.ops.lastSeqByInstance(instKey), 19)
 
-    // 1st & 2nd `@` on paused worker -> 0 wakes, stays paused
+    // 1st, 2nd, 3rd, and 4th `@` on paused worker -> ZERO wakes, stays strictly `paused`!
     pollMessages = [
-      { seq: 20, sender_id: 'user:eng', sender_type: 'engineer', sender_name: '程庆宇', text: '@DSH SuperAgent #W1 还在吗1', mentions: [{ kind: 'worker', id: lease.workerActorId }] },
-      { seq: 21, sender_id: 'user:eng', sender_type: 'engineer', sender_name: '程庆宇', text: '@DSH SuperAgent #W1 还在吗2', mentions: [{ kind: 'worker', id: lease.workerActorId }] },
+      { seq: 20, sender_id: 'user:eng', sender_type: 'engineer', sender_name: '程庆宇', text: '@DSH SuperAgent #W1 1', mentions: [{ kind: 'worker', id: lease.workerActorId }] },
+      { seq: 21, sender_id: 'user:eng', sender_type: 'engineer', sender_name: '程庆宇', text: '@DSH SuperAgent #W1 2', mentions: [{ kind: 'worker', id: lease.workerActorId }] },
+      { seq: 22, sender_id: 'user:eng', sender_type: 'engineer', sender_name: '程庆宇', text: '@DSH SuperAgent #W1 3', mentions: [{ kind: 'worker', id: lease.workerActorId }] },
+      { seq: 23, sender_id: 'user:eng', sender_type: 'engineer', sender_name: '程庆宇', text: '@DSH SuperAgent #W1 4', mentions: [{ kind: 'worker', id: lease.workerActorId }] },
     ]
     await h.controller.syncOnce()
+    for (const seq of [20, 21, 22, 23]) {
+      await h.controller.handleControlEvent({
+        seqId: seq,
+        event: 'agent.mentioned',
+        hubInstanceId: 'agent-center:demo',
+        envScope: 'demo',
+        runId: lease.runId,
+        workOrderId: 'WO-STRICT-PAUSE',
+        commandId: '',
+        action: 'mentioned',
+        actorId: lease.workerActorId,
+        data: { seq, sender_id: 'user:eng', sender_type: 'engineer', sender_name: '程庆宇', text: `@DSH SuperAgent #W1 ${seq}` },
+      })
+    }
     expect(h.started).toHaveLength(0)
+    expect(h.delivered).toHaveLength(0)
     expect(h.leases.getByInstanceKey(instKey)?.status).toBe('paused')
-    expect(h.leases.getMentionFallbackState(instKey).unansweredKeys).toEqual(['seq:20', 'seq:21'])
 
-    // 3rd `@` -> bypasses paused, resumes to active, clears old `@` state, and wakes!
-    pollMessages = [
-      ...pollMessages,
-      { seq: 22, sender_id: 'user:eng', sender_type: 'engineer', sender_name: '程庆宇', text: '@DSH SuperAgent #W1 还在吗3', mentions: [{ kind: 'worker', id: lease.workerActorId }] },
-    ]
-    const res3 = await h.controller.syncOnce()
-    expect(res3.messages).toBe(1)
-    expect(h.started).toEqual([tk.id])
+    // Explicit T `work.resumed` restores `active` standby without spurious model wake
+    await h.controller.handleControlEvent({
+      seqId: 24,
+      event: 'work.resumed',
+      hubInstanceId: 'agent-center:demo',
+      envScope: 'demo',
+      runId: lease.runId,
+      workOrderId: 'WO-STRICT-PAUSE',
+      commandId: '',
+      action: 'resume',
+      actorId: lease.workerActorId,
+      divisionVersion: 2,
+      data: { division_version: 2 },
+    })
     expect(h.leases.getByInstanceKey(instKey)?.status).toBe('active')
-    expect(h.leases.getMentionFallbackState(instKey).unansweredKeys).toEqual([])
-
-    // Worker enters healthy mode -> next 1st normal `@` (seq:23) wakes immediately on the 1st try!
-    pollMessages = [
-      ...pollMessages,
-      { seq: 23, sender_id: 'user:eng', sender_type: 'engineer', sender_name: '程庆宇', text: '@DSH SuperAgent #W1 正常单次@', mentions: [{ kind: 'worker', id: lease.workerActorId }] },
-    ]
-    const resHealthy = await h.controller.syncOnce()
-    expect(resHealthy.messages).toBe(1)
-    expect(h.store.get(KV.ops.lastSeqByInstance(instKey))).toBe(23)
+    expect(h.started).toHaveLength(0)
   })
 
-  it('3. worker reply between @ mentions resets strike counter to 0 so subsequent @ does not trigger premature fallback', async () => {
-    let pollMessages: Array<Record<string, unknown>> = []
-    const h = await createFallbackHarness(({ url, res }) => {
-      if (url.pathname.endsWith('/v3/agent/control-state')) {
-        return sendJson(res, 200, { ok: true, env_scope: 'demo', pending_commands: [], pending_worker_tasks: [], worker_holds: [] })
+  it('2. v1.1 bound worker never bypasses Center task gate on repeated un-tasked @ mentions and keeps strict tool guards', async () => {
+    const h = await createStrictMentionHarness(({ url, res }) => {
+      if (url.pathname.endsWith('/org/control-state')) {
+        return sendJson(res, 200, {
+          ok: true,
+          env_scope: 'demo',
+          controller_id: 'bot:resolver',
+          hub_instance_id: 'agent-center:demo',
+          runs: [],
+          pending_commands: [],
+          pending_worker_tasks: [],
+          pending_worker_tasks_has_more: false,
+          worker_holds: [],
+        })
       }
-      if (url.pathname.endsWith('/v3/work-orders/WO-FB-RESET')) {
-        return sendJson(res, 200, { ok: true, work_order: { work_order_id: 'WO-FB-RESET', status: 'in_progress', messages: pollMessages }, messages: pollMessages })
+      return sendJson(res, 200, { ok: true, env_scope: 'demo', work_order: { work_order_id: 'WO-STRICT-V11', messages: [] }, messages: [] })
+    })
+
+    const tk = h.mkTicket('WO-STRICT-V11')
+    const lease = makeBaseLease('WO-STRICT-V11', tk.id, {
+      protocolMode: 'v1.1',
+      instanceId: 'ins_strict_v11',
+      centerBindStatus: 'bound',
+      bindingStatus: 'bound',
+    })
+    h.leases.save(lease)
+
+    for (const seq of [10, 11, 12, 13]) {
+      await h.controller.handleControlEvent({
+        seqId: 100 + seq,
+        event: 'agent.mentioned',
+        hubInstanceId: 'agent-center:demo',
+        envScope: 'demo',
+        runId: lease.runId,
+        workOrderId: 'WO-STRICT-V11',
+        commandId: '',
+        action: 'mentioned',
+        actorId: lease.workerActorId,
+        instanceId: 'ins_strict_v11',
+        data: { seq, sender_id: 'user:eng', sender_type: 'engineer', sender_name: '程庆宇', text: `@DSH SuperAgent #W1 un-tasked ${seq}` },
+      })
+    }
+    expect(h.started).toHaveLength(0)
+    const tools = h.makeTools(tk.id)
+    await expect(
+      tools.get('ops_post_message')!.execute({ text: '无任务不应绕过' }, new AbortController().signal),
+    ).rejects.toThrow(/no_active_task/)
+  })
+
+  it('3. duplicate @ mentions (SSE + polling on same seq) execute at most once', async () => {
+    const pollMessages = [
+      { seq: 30, sender_id: 'user:eng', sender_type: 'engineer', sender_name: '程庆宇', text: '@DSH SuperAgent #W1 查一下', mentions: [{ kind: 'worker', id: 'worker:WO-STRICT-DEDUP:W1' }] },
+    ]
+    const h = await createStrictMentionHarness(({ url, res }) => {
+      if (url.pathname.endsWith('/org/control-state')) {
+        return sendJson(res, 200, { ok: true, env_scope: 'demo', runs: [], pending_commands: [], pending_worker_tasks: [], worker_holds: [] })
+      }
+      if (url.pathname.endsWith('/org/work-orders/WO-STRICT-DEDUP')) {
+        return sendJson(res, 200, { ok: true, work_order: { work_order_id: 'WO-STRICT-DEDUP', status: 'in_progress', messages: pollMessages }, messages: pollMessages })
       }
       return sendJson(res, 200, { ok: true, env_scope: 'demo' })
     })
 
-    const tk = h.mkTicket('WO-FB-RESET')
-    const lease = makeBaseLease('WO-FB-RESET', tk.id, { status: 'paused' })
+    const tk = h.mkTicket('WO-STRICT-DEDUP')
+    const lease = makeBaseLease('WO-STRICT-DEDUP', tk.id)
     const instKey = leaseKeyOf(lease)
     h.leases.save(lease)
     h.store.set(KV.ops.lastSeqByInstance(instKey), 29)
 
-    pollMessages = [
-      { seq: 30, sender_id: 'user:eng', sender_type: 'engineer', sender_name: '程庆宇', text: '@DSH SuperAgent #W1 第1次', mentions: [{ kind: 'worker', id: lease.workerActorId }] },
-      { seq: 31, sender_id: 'user:eng', sender_type: 'engineer', sender_name: '程庆宇', text: '@DSH SuperAgent #W1 第2次', mentions: [{ kind: 'worker', id: lease.workerActorId }] },
-      // Worker itself replies at seq 32 -> resets consecutive unanswered strikes!
-      { seq: 32, sender_id: lease.workerActorId, sender_type: 'bot', sender_name: lease.workerDisplayName, text: '已处理' },
-      { seq: 33, sender_id: 'user:eng', sender_type: 'engineer', sender_name: '程庆宇', text: '@DSH SuperAgent #W1 新一轮第1次', mentions: [{ kind: 'worker', id: lease.workerActorId }] },
-    ]
-    await h.controller.syncOnce()
-    expect(h.started).toHaveLength(0)
-    expect(h.leases.getMentionFallbackState(instKey).unansweredKeys).toEqual(['seq:33'])
-    expect(h.leases.getMentionFallbackState(instKey).lastFallbackSeq).toBe(32)
+    await h.controller.handleControlEvent({
+      seqId: 30,
+      event: 'agent.mentioned',
+      hubInstanceId: 'agent-center:demo',
+      envScope: 'demo',
+      runId: lease.runId,
+      workOrderId: 'WO-STRICT-DEDUP',
+      commandId: '',
+      action: 'mentioned',
+      actorId: lease.workerActorId,
+      data: { seq: 30, sender_id: 'user:eng', sender_type: 'engineer', sender_name: '程庆宇', text: '@DSH SuperAgent #W1 查一下' },
+    })
+    // Same seq arriving again via SSE and polling MUST NOT trigger a second wake!
+    await h.controller.handleControlEvent({
+      seqId: 31,
+      event: 'agent.mentioned',
+      hubInstanceId: 'agent-center:demo',
+      envScope: 'demo',
+      runId: lease.runId,
+      workOrderId: 'WO-STRICT-DEDUP',
+      commandId: '',
+      action: 'mentioned',
+      actorId: lease.workerActorId,
+      data: { seq: 30, sender_id: 'user:eng', sender_type: 'engineer', sender_name: '程庆宇', text: '@DSH SuperAgent #W1 查一下' },
+    })
+    const syncRes = await h.controller.syncOnce()
+    expect(syncRes.messages).toBe(0)
+    expect(h.started).toEqual([tk.id])
+    expect(h.delivered).toHaveLength(0)
   })
 
-  it('4. hard safety boundaries NEVER wake even after 3+ consecutive @s (offline/revoked token, stopped, adminOverrideStopped, removedFromOrder, kb_summary)', async () => {
-    const h = await createFallbackHarness(({ res }) => sendJson(res, 200, { ok: true, env_scope: 'demo', pending_commands: [], pending_worker_tasks: [], worker_holds: [] }))
+  it('4. stopped, revoked, offline, admin-stopped, removed, and kb_summary workers NEVER wake on any @ mention', async () => {
+    const h = await createStrictMentionHarness(({ res }) => sendJson(res, 200, { ok: true, env_scope: 'demo', runs: [], pending_commands: [], pending_worker_tasks: [], worker_holds: [] }))
 
     const cases: Array<{ woId: string; overrides: Partial<PersistedWorkerLease> }> = [
       { woId: 'WO-GUARD-OFFLINE', overrides: { workerToken: '' } },
       { woId: 'WO-GUARD-STOPPED', overrides: { status: 'stopped' } },
+      { woId: 'WO-GUARD-REVOKED', overrides: { status: 'revoked' } },
       { woId: 'WO-GUARD-ADMIN', overrides: { adminOverrideStopped: true } },
       { woId: 'WO-GUARD-REMOVED', overrides: { removedFromOrder: true } },
       { woId: 'WO-GUARD-KB', overrides: { workerRole: 'kb_summary' } },
@@ -493,7 +411,7 @@ describe('Minimal 3rd-@-mention fallback wake & healthy strategy reset', () => {
         await h.controller.handleControlEvent({
           seqId: seq,
           event: 'agent.mentioned',
-          hubInstanceId: 'hub_guard',
+          hubInstanceId: 'agent-center:demo',
           envScope: 'demo',
           runId: lease.runId,
           workOrderId: c.woId,
@@ -506,46 +424,5 @@ describe('Minimal 3rd-@-mention fallback wake & healthy strategy reset', () => {
     }
     expect(h.started).toHaveLength(0)
     expect(h.delivered).toHaveLength(0)
-  })
-
-  it('5. stale-revision SSE @ events trigger 3rd-strike fallback wake, and handleWorkerIdle clears any unused one-shot reply grant', async () => {
-    const h = await createFallbackHarness(({ res }) => sendJson(res, 200, { ok: true, env_scope: 'demo', pending_commands: [], pending_worker_tasks: [], worker_holds: [] }))
-
-    const tk = h.mkTicket('WO-FB-STALE-REV')
-    const lease = makeBaseLease('WO-FB-STALE-REV', tk.id, {
-      protocolMode: 'v1.1',
-      instanceId: 'ins_stale_rev',
-      centerBindStatus: 'bound',
-      bindingStatus: 'bound',
-      leaseRevision: 3,
-    })
-    const instKey = leaseKeyOf(lease)
-    h.leases.save(lease)
-
-    // 3 consecutive SSE `@` events all carrying stale leaseRevision=1 (< persisted 3)
-    for (const seq of [50, 51, 52]) {
-      await h.controller.handleControlEvent({
-        seqId: 200 + seq,
-        event: 'agent.mentioned',
-        hubInstanceId: 'hub_stale',
-        envScope: 'demo',
-        runId: lease.runId,
-        workOrderId: 'WO-FB-STALE-REV',
-        commandId: '',
-        action: 'mentioned',
-        actorId: lease.workerActorId,
-        instanceId: 'ins_stale_rev',
-        leaseRevision: 1,
-        data: { seq, sender_id: 'user:eng', sender_type: 'engineer', sender_name: '程庆宇', text: `@DSH SuperAgent #W1 stale ${seq}` },
-      })
-      if (seq < 52) expect(h.started).toHaveLength(0)
-    }
-
-    expect(h.started).toEqual([tk.id])
-    expect(h.leases.hasFallbackReplyGrant(instKey)).toBe(true)
-
-    // If the turn finishes idle without calling ops_post_message, the one-shot grant is cleaned up automatically
-    await h.controller.handleWorkerIdle(tk.id)
-    expect(h.leases.hasFallbackReplyGrant(instKey)).toBe(false)
   })
 })

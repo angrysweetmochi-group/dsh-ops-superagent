@@ -44,7 +44,7 @@ it('saves the Eval block on the Policy settings and the Executor with its execut
   prepare.setSelectionRange(5, 5)
   await click('可用的环境变量 3')
   expect(all('.dt-table tbody tr').map(row => row.textContent)).toEqual(['DSH_SUPERAGENT_DIR工单的执行目录执行器', 'DSH_SUPERAGENT_NAME工单短名执行器',
-    'DSH_OPS_PLATFORM_URL工单平台地址工单协作平台 (ops-platform-v3)'])
+    'DSH_OPS_PLATFORM_URL工单平台地址Agent 中心 T（工单组织接入）'])
   await click('DSH_SUPERAGENT_DIR')
   expect(field<HTMLTextAreaElement>(zh.prepareCommand).value).toBe('echo "$DSH_SUPERAGENT_DIR"')
   await type(field<HTMLInputElement>(zh.blockedCommands), 'rm-danger  drop-db')
@@ -100,8 +100,8 @@ it('shows save and discard only while a settings block has edits, at the end of 
   expect(document.activeElement).toBe(workers.form)
   await click(find(zh['term.source'], '.dt-settings-link'))
   expect(all('.dt-savebar')).toHaveLength(0)
-  const opsCard = all('.dt-card').find(card => card.querySelector('.dt-card-title')?.textContent?.includes('工单协作平台'))!
-  await type(field<HTMLInputElement>('工单平台地址 (HTTPS)'), 'https://ops-new.example/machine-hub/v2')
+  const opsCard = all('.dt-card').find(card => card.querySelector('.dt-card-title')?.textContent?.includes('Agent 中心 T'))!
+  await type(field<HTMLInputElement>('Agent 中心 T 地址 (/personal-assistant/center/v1)'), 'https://ops-new.example/personal-assistant/center/v1')
   expect(opsCard.lastElementChild!.classList.contains('dt-savebar')).toBe(true)
   // Platform URL is read by setup, so the bar warns that saving restarts dsh-ops-superagent and interrupts running work.
   expect(opsCard.lastElementChild!.textContent).toContain('2 个进行中的派工会中断')

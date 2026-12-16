@@ -12,7 +12,8 @@ import { Config, resolveOpsDeployment, type OpsSetupProbeClient } from '../src/d
 import { isAbsolutePath } from '../src/infra/paths.ts'
 import { OpsApiClient } from '../src/ops/client.ts'
 import { ContextArchiver } from '../src/ops/context-archive.ts'
-import { WorkerLeaseManager } from '../src/ops/leases.ts'
+import { WorkerLeaseManager, leaseKeyOf } from '../src/ops/leases.ts'
+import { WorkerMcpSessionManager } from '../src/ops/worker-mcp.ts'
 import { ExecutorConfigSchema } from '../src/policy.ts'
 import { SetupError } from '../src/setup.ts'
 
@@ -46,7 +47,7 @@ describe('Windows & POSIX absolute path acceptance', () => {
   })
 })
 
-describe('3-step Ops Setup verification (GET /me + GET /actors + GET /v3/agent/control-state)', () => {
+describe('3-step Ops Setup verification (T GET /org/whoami + /org/actors + /org/control-state)', () => {
   const machine = {
     stateDir: 'D:\\dsh-ops-state',
     skillsDir: 'D:\\dsh-ops-state\\skills',
@@ -55,40 +56,44 @@ describe('3-step Ops Setup verification (GET /me + GET /actors + GET /v3/agent/c
     admissionContextMaxPages: { get: () => 10 } as never,
     admissionContextTimeoutMs: { get: () => 15000 } as never,
   }
+  const T_BASE = 'https://110.42.211.132:8080/personal-assistant/center/v1'
 
   function okProbe(overrides: Partial<OpsSetupProbeClient> = {}): OpsSetupProbeClient {
     return {
       whoami: async () => ({
         ok: true,
         authenticated: true,
+        kind: 'controller',
+        enabled: true,
+        env_scope: 'prod',
         actor: {
           actor_id: 'bot:resolver',
           actor_type: 'bot',
           username: 'resolver-bot',
           display_name: 'DSH SuperAgent（主控智能体）',
-          bot_role: 'resolver',
+          bot_role: 'controller',
           scoped_work_order_id: '',
         },
       }),
       listActors: async () => ({
         actors: [
-          { actor_id: 'bot:resolver', enabled: true, publish_status: 'published', bot_role: 'resolver' },
+          { actor_id: 'bot:resolver', enabled: true, publish_status: 'published', bot_role: 'controller' },
         ],
       }),
       getControlState: async () => ({
         ok: true,
         env_scope: 'prod',
-        hub_instance_id: 'hub-test123',
+        hub_instance_id: 'agent-center:prod',
         agent_actor_id: 'bot:resolver',
       }),
       ...overrides,
     }
   }
 
-  it('succeeds against live ops-api v3.1.0 wrapped GET /me { ok, authenticated, actor } without requiring can_execute_tools', async () => {
+  it('succeeds against Agent Center T /org/whoami { ok, authenticated, kind: controller, actor }', async () => {
     const dep = await resolveOpsDeployment(
       machine,
-      { baseUrl: 'https://110.42.211.132:8080/machine-hub/v2', botToken: 'opsbot_test_token_1234', envScope: 'prod', analysisHost: 'AG-07' },
+      { baseUrl: T_BASE, botToken: 't_ctrl_test_token_1234', envScope: 'prod', analysisHost: 'AG-07' },
       () => okProbe(),
     )
     expect(dep.ops.actorId).toBe('bot:resolver')
@@ -96,13 +101,19 @@ describe('3-step Ops Setup verification (GET /me + GET /actors + GET /v3/agent/c
     expect(dep.ops.displayName).toBe('DSH SuperAgent（主控智能体）')
     expect(dep.ops.envScope).toBe('prod')
     expect(dep.ops.analysisHost).toBe('AG-07')
-    expect(dep.ops.baseUrl).toBe('https://110.42.211.132:8080/machine-hub/v2')
+    expect(dep.ops.baseUrl).toBe(T_BASE)
   })
 
-  it('rejects unauthenticated HTTP 200 GET /me, prod over plain HTTP, triage bots, unpublished bots, worker tokens, and env_scope mismatch', async () => {
+  it('rejects direct M URLs, unauthenticated whoami, prod over plain HTTP, triage bots, unpublished bots, worker tokens, and env_scope mismatch', async () => {
     await expect(resolveOpsDeployment(
       machine,
-      { baseUrl: 'https://110.42.211.132:8080/machine-hub/v2', botToken: 'opsbot_invalid', envScope: 'prod' },
+      { baseUrl: 'https://110.42.211.132:8080/machine-hub/v2', botToken: 'opsbot_x', envScope: 'prod' },
+      () => okProbe(),
+    )).rejects.toMatchObject({ code: 'opsDirectMForbidden' })
+
+    await expect(resolveOpsDeployment(
+      machine,
+      { baseUrl: T_BASE, botToken: 't_ctrl_invalid', envScope: 'prod' },
       () => okProbe({
         whoami: async () => ({ ok: false, authenticated: false, actor: null }),
       }),
@@ -110,13 +121,13 @@ describe('3-step Ops Setup verification (GET /me + GET /actors + GET /v3/agent/c
 
     await expect(resolveOpsDeployment(
       machine,
-      { baseUrl: 'http://110.42.211.132:8080/machine-hub/v2', botToken: 'opsbot_x', envScope: 'prod' },
+      { baseUrl: 'http://110.42.211.132:8080/personal-assistant/center/v1', botToken: 't_ctrl_x', envScope: 'prod' },
       () => okProbe(),
     )).rejects.toMatchObject({ code: 'opsHttpsRequired' } satisfies Partial<SetupError>)
 
     await expect(resolveOpsDeployment(
       machine,
-      { baseUrl: 'https://110.42.211.132:8080/machine-hub/v2', botToken: 'opsbot_x', envScope: 'prod' },
+      { baseUrl: T_BASE, botToken: 't_ctrl_x', envScope: 'prod' },
       () => okProbe({
         whoami: async () => ({ ok: true, authenticated: true, actor: { actor_id: 'bot:triage', actor_type: 'bot', username: 'triage', display_name: 'Triage', bot_role: 'triage', scoped_work_order_id: '' } }),
       }),
@@ -124,15 +135,15 @@ describe('3-step Ops Setup verification (GET /me + GET /actors + GET /v3/agent/c
 
     await expect(resolveOpsDeployment(
       machine,
-      { baseUrl: 'https://110.42.211.132:8080/machine-hub/v2', botToken: 'opsworker_x', envScope: 'prod' },
+      { baseUrl: T_BASE, botToken: 't_wrk_x', envScope: 'prod' },
       () => okProbe({
-        whoami: async () => ({ ok: true, authenticated: true, actor: { actor_id: 'worker:WO-1:W1', actor_type: 'bot', username: 'w1', display_name: 'W1', bot_role: 'worker', scoped_work_order_id: 'WO-1' } }),
+        whoami: async () => ({ ok: true, authenticated: true, kind: 'worker', actor: { actor_id: 'worker:WO-1:W1', actor_type: 'bot', username: 'w1', display_name: 'W1', bot_role: 'worker', scoped_work_order_id: 'WO-1' } }),
       }),
     )).rejects.toMatchObject({ code: 'opsScopedWorkerToken' })
 
     await expect(resolveOpsDeployment(
       machine,
-      { baseUrl: 'https://110.42.211.132:8080/machine-hub/v2', botToken: 'opsbot_x', envScope: 'prod' },
+      { baseUrl: T_BASE, botToken: 't_ctrl_x', envScope: 'prod' },
       () => okProbe({
         listActors: async () => ({ actors: [{ actor_id: 'bot:resolver', enabled: true, publish_status: 'sandbox', bot_role: 'resolver' }] }),
       }),
@@ -140,7 +151,7 @@ describe('3-step Ops Setup verification (GET /me + GET /actors + GET /v3/agent/c
 
     await expect(resolveOpsDeployment(
       machine,
-      { baseUrl: 'https://110.42.211.132:8080/machine-hub/v2', botToken: 'opsbot_x', envScope: 'prod' },
+      { baseUrl: T_BASE, botToken: 't_ctrl_x', envScope: 'prod' },
       () => okProbe({
         getControlState: async () => ({ ok: true, env_scope: 'demo', hub_instance_id: 'hub-1', agent_actor_id: 'bot:resolver' }),
       }),
@@ -263,8 +274,8 @@ describe('Task 5: 16 native ops/F2 Worker tools, external MCP/Skill pass-through
 
     const submitted: Array<{ method: string; url: string; body: Record<string, unknown> }> = []
     const master = new OpsApiClient({
-      baseUrl: 'https://110.42.211.132:8080/machine-hub/v2',
-      token: 'opsbot_master_999',
+      baseUrl: 'https://110.42.211.132:8080/personal-assistant/center/v1',
+      token: 't_ctrl_master_999',
       envScope: 'prod',
       analysisHost: 'AG-07',
       fetchImpl: async (url, init) => {
@@ -277,6 +288,8 @@ describe('Task 5: 16 native ops/F2 Worker tools, external MCP/Skill pass-through
           return new Response(JSON.stringify({
             ok: true,
             lease_id: isKb ? 'wl-kb1' : 'wl-w1',
+            instance_id: isKb ? 'ins-kb1' : 'ins-w1',
+            agent_id: isKb ? 'agw-kb1' : 'agw-w1',
             work_order_id: 'WO-20261214-010',
             run_id: isKb ? '' : 'run-w1',
             worker_actor_id: 'worker:WO-20261214-010:W1',
@@ -285,7 +298,7 @@ describe('Task 5: 16 native ops/F2 Worker tools, external MCP/Skill pass-through
             worker_role: isKb ? 'kb_summary' : 'worker',
             status: 'active',
             expires_at: new Date(Date.now() + 3600_000).toISOString(),
-            worker_token_once: isKb ? 'opsworker_kb_tok_123' : 'opsworker_w1_tok_123',
+            worker_token: isKb ? 't_wrk_kb_tok_123' : 't_wrk_w1_tok_123',
             division_version: 2,
             run: isKb ? null : { run_id: 'run-w1', division_version: 2 },
           }), { status: 200 })
@@ -296,18 +309,98 @@ describe('Task 5: 16 native ops/F2 Worker tools, external MCP/Skill pass-through
             headers: { 'content-type': 'image/png', 'content-disposition': 'attachment; filename="ng_01.png"' },
           })
         }
-        if (u.includes('/v3/f2/access')) {
-          return new Response(JSON.stringify({ ok: true, revision: 5, catalog_version: 'v1', machine_uuid: 'm-1' }), { status: 200 })
-        }
-        if (u.includes('/v3/f2/call')) {
-          return new Response(JSON.stringify({ ok: true, job_id: 'job-99', status: 'queued' }), { status: 200 })
+        if (u.endsWith('/mcp')) {
+          const params = (body.params ?? {}) as Record<string, unknown>
+          const toolName = String(params.name ?? '')
+          const toolArgs = (params.arguments ?? {}) as Record<string, unknown>
+          if (toolName === 'get_context') {
+            return new Response(JSON.stringify({
+              jsonrpc: '2.0',
+              id: body.id ?? 1,
+              result: {
+                structuredContent: {
+                  ok: true,
+                  grant_snapshot: {
+                    grant_id: 'gr-10',
+                    state: 'authorized',
+                    machine_key: 'm-1',
+                    machine_label: 'Winder-01',
+                    access_level: 'read_only',
+                  },
+                  machine_readiness: 'ready',
+                },
+              },
+            }), { status: 200 })
+          }
+          if (toolName === 'hub_catalog') {
+            return new Response(JSON.stringify({
+              jsonrpc: '2.0',
+              id: body.id ?? 1,
+              result: {
+                structuredContent: {
+                  revision: 'cat-10',
+                  items: [
+                    { release_id: 'ord:WO-20261214-010', source: 'boundary_order', tools: ['ops_report_work', 'ops_post_message', 'ops_report_progress'] },
+                    { release_id: 'mach:m-1', source: 'machine', tools: ['f2_machine_get_access', 'f2_machine_call_tool'] },
+                  ],
+                },
+              },
+            }), { status: 200 })
+          }
+          if (toolName === 'hub_describe') {
+            return new Response(JSON.stringify({
+              jsonrpc: '2.0',
+              id: body.id ?? 1,
+              result: {
+                structuredContent: {
+                  ok: true,
+                  release_id: toolArgs.release_id,
+                  tool: toolArgs.tool,
+                  catalog_revision: 'cat-10',
+                  effect: toolArgs.tool === 'f2_machine_get_access' ? 'read' : 'write',
+                  operation_id: `op_${String(toolArgs.tool ?? 'x')}`,
+                },
+              },
+            }), { status: 200 })
+          }
+          if (toolName === 'hub_execute') {
+            if (toolArgs.tool === 'f2_machine_get_access') {
+              return new Response(JSON.stringify({
+                jsonrpc: '2.0',
+                id: body.id ?? 1,
+                result: {
+                  structuredContent: {
+                    ok: true,
+                    status: 'succeeded',
+                    result: { ok: true, revision: 5, catalog_version: 'v1', machine_uuid: 'm-1' },
+                  },
+                },
+              }), { status: 200 })
+            }
+            return new Response(JSON.stringify({
+              jsonrpc: '2.0',
+              id: body.id ?? 1,
+              result: { structuredContent: { ok: true, status: 'succeeded', result: { ok: true } } },
+            }), { status: 200 })
+          }
+          return new Response(JSON.stringify({
+            jsonrpc: '2.0',
+            id: body.id ?? 1,
+            result: { structuredContent: { ok: true, status: 'succeeded', result: { ok: true } } },
+          }), { status: 200 })
         }
         return new Response(JSON.stringify({ ok: true, work_order_id: 'WO-20261214-010', work_order: { messages: [] } }), { status: 200 })
       },
     })
 
     const leases = new WorkerLeaseManager(store, () => master)
-    await leases.ensureWorkLease('WO-20261214-010', 't-10')
+    const workerMcp = new WorkerMcpSessionManager(store, leases)
+    const workLease = await leases.ensureWorkLease('WO-20261214-010', 't-10')
+    leases.updateControlStateByKey(leaseKeyOf(workLease), {
+      activeTaskRef: 'task-10',
+      activeTaskRevision: 1,
+      activeTaskState: 'claimed',
+    })
     const fakeEvents = [{ type: 'user/message', data: { role: 'user', content: [{ type: 'text', text: '分析卷绕机偏移' }] } }]
     const fakeCtx = {
       agents: { get: () => ({ session: { snapshotEvents: () => fakeEvents } }) },
@@ -338,6 +431,7 @@ describe('Task 5: 16 native ops/F2 Worker tools, external MCP/Skill pass-through
 
     const tools = opsWorkerTools({
       leases,
+      workerMcp,
       archiver,
       stateDir: dir,
       cleanupWorkspaceOnClose: () => true,

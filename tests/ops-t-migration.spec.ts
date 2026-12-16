@@ -1,0 +1,1060 @@
+/**
+ * Full D -> T Work-Order Migration Acceptance & Real Cross-Process D <-> T Loopback Suite (Criteria 01–08).
+ *
+ * Spawns the REAL local Python Agent Center T (`personal-assistant/agent_hub/web.py:Center` +
+ * `org_gateway.py` + `mcp.py` + `mcp_boundary.py`) backed by T's isolated `FakeMAndF2Peers` over
+ * loopback TCP (`127.0.0.1:<ephemeral>`), and drives REAL TypeScript D (`resolveOpsDeployment`,
+ * `OpsApiClient`, `WorkerLeaseManager`, `WorkerMcpSessionManager`, `OpsWorkOrderController`,
+ * `opsWorkerTools`, `ContextArchiver`, `scanExternalSkills`) across ALL 8 acceptance criteria:
+ *
+ * - Criterion 01: Zero direct D -> M calls (`direct_d_to_m_calls === 0`) + fail-closed direct-M rejection
+ * - Criterion 02: Independent org Worker instances (`W1`/`W2` same WO, `W3` other WO, `kb_summary`) & single-Worker stop isolation
+ * - Criterion 03: Directed SSE/events ACK, mention dedup, strict pause/resume (no 3rd-@ bypass), stop non-resurrection
+ * - Criterion 04: Full work-order collaboration via T (pool, queue, detail, messages/ops_report_work, progress, summary+409, checklist/plan CRUD, context archive/read, knowledge summary WO & arc-*, archive overview, lookup_operation)
+ * - Criterion 05: Multi-machine F2 authorization via T MCP (`grant_snapshot` + `machine_readiness` separate, READ-only guard, A->B switch invalidating A, release, zero `/v3/f2/*`)
+ * - Criterion 06: Streaming chunk upload, >4 GiB approval proposal (403 -> 0 bytes -> approve -> resume same proposal_id; reject/cancel; cancel-after-commit), small artifact, streaming download (HTTP 202 recall -> 200 + SHA-256)
+ * - Criterion 07: Legacy M lease upgrade adoption onto T (active adopted preserving ticket/proposals, paused stays paused, stopped never resurrects)
+ * - Criterion 08: T outage fail-closed (0 M fallback, explicit affected tasks, D local skills/tools autonomous) & automatic recovery
+ */
+import { spawn, type ChildProcess } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest'
+import { scanExternalSkills } from '../src/app/skill-files.ts'
+import { Store } from '../src/app/store.ts'
+import { opsWorkerTools } from '../src/app/tools/ops-worker.ts'
+import { Engine, type Policy, type SourceScope } from '../src/core/index.ts'
+import { resolveOpsDeployment } from '../src/deployment.ts'
+import { ticketExecution } from '../src/executor/dsh.ts'
+import { KV, type PersistedWorkerLease } from '../src/kv.ts'
+import { OpsApiClient, OpsApiError, type ControlEventEnvelope } from '../src/ops/client.ts'
+import { ContextArchiver } from '../src/ops/context-archive.ts'
+import { WorkerLeaseManager, leaseKeyOf } from '../src/ops/leases.ts'
+import { WorkerMcpSessionManager } from '../src/ops/worker-mcp.ts'
+import { OpsWorkOrderController, type OpsSourceConfig } from '../src/sources/ops.ts'
+
+const PERSONAL_ASSISTANT_DIR = resolve(process.cwd(), '..', 'personal-assistant')
+
+const PYTHON_REAL_T_SERVER = String.raw`
+import json
+import os
+import secrets
+import sys
+import tempfile
+from pathlib import Path
+from socketserver import ThreadingMixIn
+from wsgiref.simple_server import WSGIRequestHandler, WSGIServer
+
+sys.path.insert(0, sys.argv[1])
+from agent_hub.mcp_boundary import McpBoundaryHttpClient
+from agent_hub.service_clients import MServiceClient
+from agent_hub.test_org_migration_d_to_t import FakeMAndF2Peers
+from agent_hub.web import Center
+
+td = tempfile.TemporaryDirectory(prefix="dsh_real_t_loopback_")
+db_path = Path(td.name) / "center.sqlite"
+m_secret = b"m_prod_secret_0123456789abcdef01"
+f2_secret = b"f2_prod_secret_0123456789abcdef0"
+m_to_t_secret = b"in_prod_secret_0123456789abcdef0"
+peers = FakeMAndF2Peers(m_secret=m_secret, f2_secret=f2_secret, m_to_t_secret=m_to_t_secret)
+
+state = {"outage": False}
+
+m_cli = MServiceClient(
+    base_url="http://127.0.0.1:8791",
+    kid="m_prod_v1",
+    secret=m_secret,
+    env_scope="prod",
+    transport=peers.m_transport,
+    stream_transport=peers.m_stream_transport,
+)
+mb_cli = McpBoundaryHttpClient(
+    base_url="http://127.0.0.1:8791",
+    aud="ops-api",
+    kid="m_prod_v1",
+    secret=m_secret,
+    env_scope="prod",
+    transport=peers.m_boundary_transport,
+)
+f2_cli = McpBoundaryHttpClient(
+    base_url="http://127.0.0.1:8791",
+    aud="f2-service",
+    kid="f2_prod_v1",
+    secret=f2_secret,
+    env_scope="prod",
+    transport=peers.f2_transport,
+)
+
+def identity(tok):
+    if tok == "admin_tok_1234567890":
+        return {"id": "u_admin", "username": "geshifu", "admin": True}
+    raise KeyError("bad")
+
+class QuietHandler(WSGIRequestHandler):
+    def log_message(self, format, *args):
+        pass
+
+class ThreadedWSGIServer(ThreadingMixIn, WSGIServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+center_holder = {"center": None}
+
+def app(environ, start_response):
+    path = environ.get("PATH_INFO", "")
+    method = environ.get("REQUEST_METHOD", "GET").upper()
+    if path.startswith("/__test_ctrl"):
+        clen = int(environ.get("CONTENT_LENGTH") or 0)
+        raw = environ["wsgi.input"].read(clen) if clen > 0 else b"{}"
+        body = json.loads(raw.decode("utf-8") or "{}")
+        act = body.get("action", "")
+        center = center_holder["center"]
+        if act == "trigger":
+            req = {
+                "request_id": "req_" + secrets.token_hex(6),
+                "environment": "prod",
+                "work_order_id": body["work_order_id"],
+                "agent_id": body["agent_id"],
+                "action": body["trigger_action"],
+                "event_ref": body["event_ref"],
+            }
+            if body.get("text"):
+                req["text"] = body["text"]
+            if body.get("resume_of"):
+                req["resume_of"] = body["resume_of"]
+            st, res = center.hub.boundary.handle_trigger(
+                {"iss": "ops-api", "env_scope": "prod", "work_order_id": body["work_order_id"], "agent_id": body["agent_id"], "role": body.get("role", "engineer")},
+                req,
+            )
+            out = {"status": st, "result": res}
+        elif act == "grant_f2":
+            key = (body["work_order_id"], body["agent_id"])
+            entry = {
+                "grant_id": body["grant_id"],
+                "state": "authorized",
+                "machine_key": body["machine_key"],
+                "machine_label": body.get("machine_label", body["machine_key"]),
+                "access_level": body.get("access_level", "read_only"),
+            }
+            if body.get("application_id"):
+                entry["application_id"] = body["application_id"]
+            peers.f2_grants[key] = entry
+            out = {"ok": True}
+        elif act == "revoke_f2":
+            peers.f2_grants.pop((body["work_order_id"], body["agent_id"]), None)
+            out = {"ok": True}
+        elif act == "set_proposal_status":
+            pid = body["proposal_id"]
+            if pid in peers.upload_proposals:
+                peers.upload_proposals[pid]["status"] = body["status"]
+            out = {"ok": True, "proposal": peers.upload_proposals.get(pid)}
+        elif act == "set_download_ready":
+            peers.download_recall_ready = bool(body.get("ready", True))
+            out = {"ok": True, "ready": peers.download_recall_ready}
+        elif act == "set_outage":
+            state["outage"] = bool(body.get("outage", False))
+            out = {"ok": True, "outage": state["outage"]}
+        elif act == "stats":
+            out = {
+                "direct_d_to_m_calls": peers.direct_d_to_m_calls,
+                "m_caps": [c[0] for c in peers.m_calls],
+                "f2_ops": [c[0] for c in peers.f2_calls],
+                "control_acks": peers.control_acks,
+                "heartbeats_count": len(peers.heartbeats),
+                "kb_summaries": peers.kb_summaries,
+                "revoked_workers": peers.revoked_workers,
+                "messages": peers.messages,
+                "checklist": peers.checklist,
+                "plans": peers.plans,
+                "contexts": list(peers.contexts.keys()),
+                "artifacts_count": len(peers.artifacts),
+                "upload_proposals": peers.upload_proposals,
+            }
+        else:
+            out = {"error": f"unknown ctrl action {act}"}
+        payload = json.dumps(out, ensure_ascii=False).encode("utf-8")
+        start_response("200 OK", [("Content-Type", "application/json; charset=utf-8"), ("Content-Length", str(len(payload)))])
+        return [payload]
+
+    if state["outage"] and path.startswith("/personal-assistant/center/v1"):
+        payload = json.dumps({"error": "service_unavailable", "message": "Agent Center T temporarily down"}).encode("utf-8")
+        start_response("503 Service Unavailable", [("Content-Type", "application/json; charset=utf-8"), ("Content-Length", str(len(payload)))])
+        return [payload]
+
+    return center_holder["center"](environ, start_response)
+
+httpd = ThreadedWSGIServer(("127.0.0.1", 0), QuietHandler)
+port = httpd.server_address[1]
+origin = f"http://127.0.0.1:{port}"
+center = Center(
+    db_path,
+    origin,
+    identity,
+    env_scope="prod",
+    m_client=m_cli,
+    f2_client=f2_cli,
+    m_boundary_client=mb_cli,
+)
+center_holder["center"] = center
+with center.hub.cv:
+    with center.hub.db:
+        ctl = center.hub.org.create_controller_locked("geshifu", {"action": "create_org_controller", "controller_id": "bot:resolver", "display_name": "DSH SuperAgent"})
+
+httpd.set_app(app)
+print("READY " + json.dumps({
+    "port": port,
+    "origin": origin,
+    "baseUrl": f"{origin}/personal-assistant/center/v1",
+    "controllerToken": ctl["token"],
+    "controllerId": ctl["controller_id"],
+}), flush=True)
+
+try:
+    httpd.serve_forever()
+finally:
+    center.close()
+    td.cleanup()
+`
+
+interface RealTServerHandle {
+  proc: ChildProcess
+  port: number
+  origin: string
+  baseUrl: string
+  controllerToken: string
+  controllerId: string
+  ctrl: (body: Record<string, unknown>) => Promise<Record<string, unknown>>
+  stop: () => Promise<void>
+}
+
+async function startRealPythonTServer(): Promise<RealTServerHandle> {
+  const proc = spawn('python', ['-u', '-c', PYTHON_REAL_T_SERVER, PERSONAL_ASSISTANT_DIR], {
+    stdio: ['ignore', 'pipe', 'pipe'],
+    env: { ...process.env, PYTHONUTF8: '1' },
+  })
+  let stderr = ''
+  proc.stderr?.on('data', chunk => { stderr += String(chunk) })
+
+  const readyInfo = await new Promise<{ port: number; origin: string; baseUrl: string; controllerToken: string; controllerId: string }>((resolveReady, rejectReady) => {
+    const timer = setTimeout(() => rejectReady(new Error(`Real Python T server startup timeout. stderr=${stderr}`)), 15_000)
+    let buf = ''
+    proc.stdout?.on('data', chunk => {
+      buf += String(chunk)
+      for (const line of buf.split(/\r?\n/)) {
+        if (line.startsWith('READY ')) {
+          clearTimeout(timer)
+          resolveReady(JSON.parse(line.slice(6)) as { port: number; origin: string; baseUrl: string; controllerToken: string; controllerId: string })
+          return
+        }
+      }
+    })
+    proc.once('exit', code => {
+      clearTimeout(timer)
+      rejectReady(new Error(`Real Python T server exited early (code=${code}). stderr=${stderr}`))
+    })
+  })
+
+  const ctrl = async (body: Record<string, unknown>): Promise<Record<string, unknown>> => {
+    const resp = await fetch(`${readyInfo.origin}/__test_ctrl`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    })
+    return (await resp.json()) as Record<string, unknown>
+  }
+
+  const stop = async () => {
+    if (!proc.killed) {
+      proc.kill()
+      await new Promise<void>(r => {
+        proc.once('exit', () => r())
+        setTimeout(r, 1500)
+      })
+    }
+  }
+
+  return { proc, ...readyInfo, ctrl, stop }
+}
+
+describe('D -> T Full Work-Order Migration End-to-End against REAL Python Agent Center T (Criteria 01–08)', () => {
+  let realT: RealTServerHandle
+  const cleanups: Array<() => Promise<void>> = []
+
+  beforeAll(async () => {
+    realT = await startRealPythonTServer()
+  }, 20_000)
+
+  afterEach(async () => {
+    await realT.ctrl({ action: 'set_outage', outage: false }).catch(() => {})
+    while (cleanups.length) {
+      await cleanups.pop()!().catch(() => {})
+    }
+  })
+
+  afterAll(async () => {
+    await realT?.stop()
+  })
+
+  function createDHost() {
+    const dir = mkdtempSync(join(tmpdir(), 'dsh-real-t-d-'))
+    const skillsDir = join(dir, 'skills')
+    mkdirSync(skillsDir, { recursive: true })
+    const store = new Store(join(dir, 'orchestrator.sqlite'))
+    const requestedUrls: Array<{ method: string; url: string }> = []
+
+    const masterClient = new OpsApiClient({
+      baseUrl: realT.baseUrl,
+      token: realT.controllerToken,
+      envScope: 'prod',
+      analysisHost: 'DSH-REAL-T-HOST',
+      timeoutMs: 10_000,
+      onRequest: (method, url) => requestedUrls.push({ method, url }),
+    })
+
+    const leases = new WorkerLeaseManager(store, () => masterClient)
+    const workerMcp = new WorkerMcpSessionManager(store, leases)
+    const fakeEvents = [{ type: 'user/message', data: { role: 'user', content: [{ type: 'text', text: '分析现场相机偏差，不泄露 Bearer secret_tok_999' }] } }]
+    const archiver = new ContextArchiver(
+      {
+        agents: { get: () => ({ session: { snapshotEvents: () => fakeEvents } }) },
+        sessionController: { inspect: async () => ({ events: fakeEvents }) },
+      } as never,
+      leases,
+    )
+
+    const started: string[] = []
+    const delivered: string[] = []
+    const halted: Array<{ ticketId: string; reason: string }> = []
+    const strictPolicy: Policy = {
+      version: 'v1',
+      paused: false,
+      evalTimeoutMs: 60_000,
+      gate: () => ({ admissible: false, reason: 'direct_only' }),
+      revalidate: () => false,
+      admitsInferred: () => false,
+    }
+    const scope: SourceScope = { scope: () => ({ listened: true, observed: true }) }
+    const engine = new Engine({
+      repo: store,
+      scope,
+      policy: () => strictPolicy,
+      assessor: { request: () => {}, release: () => {} },
+      executor: {
+        start: t => { started.push(t.id) },
+        deliver: t => { delivered.push(t.id) },
+        stop: () => {},
+      },
+      prepareTicket: (ticket, outcome) => ({ ...ticket, execution: ticketExecution(ticket, outcome, store.settings(), dir) }),
+      outbox: { send: () => ({ id: 'm', status: 'queued', reused: false }), withdraw: () => {}, status: () => undefined },
+    })
+
+    const cfg: OpsSourceConfig = {
+      baseUrl: realT.baseUrl,
+      botToken: realT.controllerToken,
+      envScope: 'prod',
+      analysisHost: 'DSH-REAL-T-HOST',
+      autoClaimPool: false,
+      pollSeconds: 15,
+      controlPollSeconds: 5,
+      cleanupWorkspaceOnClose: false,
+    }
+
+    const controller = new OpsWorkOrderController({
+      store,
+      engine,
+      stateDir: dir,
+      leases,
+      workerMcp,
+      archiver,
+      masterClient: () => masterClient,
+      config: () => cfg,
+      isTurnRunning: () => false,
+      haltWorkerTurn: async (ticketId, reason) => { halted.push({ ticketId, reason }) },
+      killResidualJobs: async () => {},
+    })
+
+    const makeTools = (ticketId: string) => {
+      const ticket = store.tickets.get(ticketId)!
+      return new Map(opsWorkerTools({
+        leases,
+        workerMcp,
+        archiver,
+        stateDir: dir,
+        cleanupWorkspaceOnClose: () => false,
+      }, ticket).map(t => [t.name, t]))
+    }
+
+    const assertZeroDirectMCalls = () => {
+      expect(requestedUrls.length).toBeGreaterThan(0)
+      for (const req of requestedUrls) {
+        const u = new URL(req.url)
+        expect(u.pathname, `Unexpected non-T request: ${req.method} ${req.url}`).toMatch(
+          /^\/personal-assistant\/center\/v1\/(?:org\/|events(?:\/stream)?$|mcp$|health$)/,
+        )
+        expect(u.pathname).not.toMatch(/\/machine-hub|\/v3\/|\/bots\/ws/)
+      }
+    }
+
+    cleanups.push(async () => {
+      store.close()
+      rmSync(dir, { recursive: true, force: true })
+    })
+
+    return {
+      dir,
+      skillsDir,
+      store,
+      masterClient,
+      leases,
+      workerMcp,
+      archiver,
+      engine,
+      controller,
+      requestedUrls,
+      started,
+      delivered,
+      halted,
+      makeTools,
+      assertZeroDirectMCalls,
+    }
+  }
+
+  it('Criteria 01 & 02: zero direct M calls, T controller self-check, multi-Worker W1/W2/W3/kb_summary isolation & single-Worker stop', async () => {
+    const d = createDHost()
+
+    // Direct M URLs are strictly rejected fail-closed at setup & client layer (0 network calls)
+    const machine = {
+      stateDir: d.dir,
+      skillsDir: d.skillsDir,
+      cleanupWorkspaceOnClose: true,
+      promptMaxChars: { get: () => 100000 } as never,
+      admissionContextMaxPages: { get: () => 10 } as never,
+      admissionContextTimeoutMs: { get: () => 15000 } as never,
+    }
+    let probeCalled = 0
+    await expect(resolveOpsDeployment(
+      machine,
+      { baseUrl: 'https://110.42.211.132:8080/machine-hub/v2', botToken: 'opsbot_legacy', envScope: 'prod' },
+      () => { probeCalled++; return d.masterClient },
+    )).rejects.toMatchObject({ code: 'opsDirectMForbidden' })
+    expect(probeCalled).toBe(0)
+
+    // Real T controller self-check: health, whoami, actors, control-state, pool, my-queue, controller heartbeat
+    const healthRes = await d.masterClient.health()
+    expect(healthRes.service).toBe('agent-center')
+    expect(['ok', 'degraded']).toContain(String(healthRes.status))
+    expect(((healthRes.dependencies as Record<string, Record<string, unknown>> | undefined)?.work_order_m)?.available).toBe(true)
+    const who = await d.masterClient.whoami()
+    expect(who).toMatchObject({ ok: true, kind: 'controller', actor_id: 'bot:resolver', env_scope: 'prod' })
+    const actors = await d.masterClient.listActors()
+    expect(actors.actors?.some(a => a.actor_id === 'human:eng1')).toBe(true)
+    const pool = await d.masterClient.listPool()
+    expect(pool.work_orders?.some(w => w.work_order_id === 'WO-100')).toBe(true)
+    const myQueue = await d.masterClient.listMyQueue()
+    expect(Array.isArray(myQueue.work_orders)).toBe(true)
+    await d.controller.sendActiveHeartbeats()
+
+    // Dispatch W1 & W2 on SAME work order WO-100, W3 on WO-200, and kb_summary on WO-300
+    const d1 = await d.controller.ensureDispatchedWorkOrder('WO-100', '卷绕机定位偏差', '', {
+      workerSuffix: 'W1',
+      allowMultipleInstances: true,
+    })
+    const d2 = await d.controller.ensureDispatchedWorkOrder('WO-100', '卷绕机定位偏差', '', {
+      workerSuffix: 'W2',
+      allowMultipleInstances: true,
+    })
+    const d3 = await d.controller.ensureDispatchedWorkOrder('WO-200', '另一张工单', '', {
+      workerSuffix: 'W3',
+      allowMultipleInstances: true,
+    })
+    const kbLease = await d.leases.ensureKbSummaryLease('WO-300', 'tk-kb-300')
+
+    // Every Worker has independent instanceId, agentId, Bearer token, and tAdopted=true
+    const l1 = d.leases.getByInstanceKey(d1.instanceKey)!
+    const l2 = d.leases.getByInstanceKey(d2.instanceKey)!
+    const l3 = d.leases.getByInstanceKey(d3.instanceKey)!
+    expect(new Set([l1.instanceId, l2.instanceId, l3.instanceId, kbLease.instanceId]).size).toBe(4)
+    expect(new Set([l1.workerToken, l2.workerToken, l3.workerToken, kbLease.workerToken]).size).toBe(4)
+    expect(l1.tAdopted).toBe(true)
+    expect(l2.tAdopted).toBe(true)
+
+    // Controller sees all dispatched workers via GET /org/workers
+    const workersRes = await d.masterClient.listWorkers()
+    const listedIds = new Set((workersRes.workers ?? []).map(w => String(w.instance_id ?? '')))
+    expect(listedIds.has(l1.instanceId!)).toBe(true)
+    expect(listedIds.has(l2.instanceId!)).toBe(true)
+    expect(listedIds.has(l3.instanceId!)).toBe(true)
+
+    // Cross-order & role isolation on REAL T: W1 cannot access WO-200; kb_summary cannot write WO-300 summary/checklist/upload
+    await expect(d.leases.clientForInstance(d1.instanceKey).getWorkOrder('WO-200', 0)).rejects.toMatchObject({ status: 403 })
+    await expect(d.leases.clientForInstance(leaseKeyOf(kbLease)).updateSummary('WO-300', { verified_facts: 'forbidden' })).rejects.toMatchObject({ status: 403 })
+    await expect(d.leases.clientForInstance(leaseKeyOf(kbLease)).createChecklistItem('WO-300', { title: 'forbidden' })).rejects.toMatchObject({ status: 403 })
+
+    // Stop ONLY W1 -> W1 token revoked (401) & cannot resurrect (409 stale_binding), while W2 & W3 keep working!
+    const stopRes = await d.controller.stopWorkerInstance(d1.instanceKey, 'single_stop_test')
+    expect(stopRes.stopped).toBe(true)
+    expect(d.leases.getByInstanceKey(d1.instanceKey)?.status).toBe('stopped')
+    expect(d.leases.getByInstanceKey(d1.instanceKey)?.workerToken).toBe('')
+
+    const deadW1Client = d.masterClient.withToken(l1.workerToken)
+    await expect(deadW1Client.whoami()).rejects.toMatchObject({ status: 401 })
+    await expect(
+      d.masterClient.dispatchWorker('WO-100', { reuseExisting: true, targetInstanceId: l1.instanceId }),
+    ).rejects.toMatchObject({ status: 409, code: 'stale_binding' })
+
+    // Sibling W2 (same WO) & W3 (other WO) are 100% unaffected!
+    const w2Who = await d.leases.clientForInstance(d2.instanceKey).whoami()
+    const w3Who = await d.leases.clientForInstance(d3.instanceKey).whoami()
+    expect(w2Who.instance_id).toBe(l2.instanceId)
+    expect(w3Who.instance_id).toBe(l3.instanceId)
+
+    d.assertZeroDirectMCalls()
+    const stats = await realT.ctrl({ action: 'stats' })
+    expect(stats.direct_d_to_m_calls).toBe(0)
+  })
+
+  it('Criteria 03 & 04: REAL T directed SSE/ACK, strict pause/resume, and full work-order collaboration + archive tools', async () => {
+    const d = createDHost()
+    const disp = await d.controller.ensureDispatchedWorkOrder('WO-100', '全量协同测试', '', {
+      workerSuffix: 'W1',
+      allowMultipleInstances: true,
+    })
+    const lease = d.leases.getByInstanceKey(disp.instanceKey)!
+    const wClient = d.leases.clientForInstance(disp.instanceKey)
+
+    // 1. Trigger a real M -> T boundary `mention` for this Worker, receive it over REAL T SSE (`GET /events/stream`),
+    //    claim task, wake ONCE, advance cursor, and ACK via REAL T `POST /events`!
+    const trig1 = await realT.ctrl({
+      action: 'trigger',
+      work_order_id: 'WO-100',
+      agent_id: lease.agentId,
+      trigger_action: 'mention',
+      event_ref: 'evt_real_m1',
+      text: '@W1 请分析卷绕偏差并更新计划表',
+    })
+    expect([200, 202]).toContain(trig1.status)
+
+    const sseEvents: ControlEventEnvelope[] = []
+    const ac = new AbortController()
+    await wClient.streamAgentEvents(0, ac.signal, async ev => {
+      sseEvents.push(ev)
+      if (ev.event === 'agent.mentioned') {
+        const res = await d.controller.handleDirectedOrgEvent(disp.instanceKey, ev)
+        expect(res.handled).toBe(true)
+        expect(res.acked).toBe(true)
+        ac.abort()
+      }
+    })
+    expect(sseEvents.some(e => e.event === 'connected')).toBe(true)
+    expect(sseEvents.some(e => e.event === 'agent.mentioned')).toBe(true)
+    expect(d.started).toEqual([disp.ticketId])
+    expect(d.store.get(KV.ops.workerEventCursorByInstance(disp.instanceKey))).toBeGreaterThan(0)
+
+    // Verify duplicate mention does NOT wake a second time
+    const polledAfterAck = await wClient.pollEvents({ afterId: 0, limit: 20, includeAcked: false })
+    expect(polledAfterAck.events).toHaveLength(0)
+
+    // 2. Full collaboration via REAL T REST & REAL T MCP (`opsWorkerTools`)
+    const tools = d.makeTools(disp.ticketId)
+    const sig = new AbortController().signal
+
+    // ops_get_work_order & ops_get_run_state
+    const woDetail = (await tools.get('ops_get_work_order')!.execute({ after_seq: 0, include_worker_context: false }, sig)) as Record<string, unknown>
+    expect(woDetail.work_order_id).toBe('WO-100')
+    const runState = (await tools.get('ops_get_run_state')!.execute({}, sig)) as { local_lease: Record<string, unknown>; remote: Record<string, unknown> }
+    expect(runState.remote.ok).toBe(true)
+    expect(runState.remote.instance_id).toBe(lease.instanceId)
+
+    // ops_post_message (via REAL T MCP `ops_report_work`!) & ops_report_progress (via REAL T REST/MCP)
+    await tools.get('ops_post_message')!.execute({ text: '已接入 WO-100 并开始核查' }, sig)
+    await tools.get('ops_report_progress')!.execute({ action_text: '核查相机标定', step: 1, total: 2 }, sig)
+
+    // ops_update_summary (valid expected_version succeeds, stale expected_version gets 409 version_conflict!)
+    const sumOk = (await tools.get('ops_update_summary')!.execute({ verified_facts: '标定偏差 0.8mm', expected_version: 1 }, sig)) as Record<string, unknown>
+    expect(sumOk.summary_version).toBe(2)
+    await expect(
+      tools.get('ops_update_summary')!.execute({ verified_facts: '旧版本冲突写入', expected_version: 1 }, sig),
+    ).rejects.toMatchObject({ status: 409, code: 'version_conflict' })
+
+    // Checklist CRUD (create -> list -> update -> delete with X-Operation-Id)
+    const chkCreated = (await tools.get('ops_checklist_item_create')!.execute({ title: '检查真空过滤棉', status: 'pending' }, sig)) as Record<string, unknown>
+    const chkResult = chkCreated.result as Record<string, unknown> | undefined
+    const chkId = String(
+      (chkCreated.item as Record<string, unknown> | undefined)?.item_id
+      ?? (chkResult?.item as Record<string, unknown> | undefined)?.item_id
+      ?? chkCreated.item_id
+      ?? chkCreated.receipt_id
+      ?? '',
+    )
+    expect(chkId).toBeTruthy()
+    const chkList = (await wClient.listChecklistItems('WO-100')) as Record<string, unknown>
+    expect(Array.isArray(chkList.items)).toBe(true)
+    await tools.get('ops_checklist_item_update')!.execute({ item_id: chkId, status: 'passed', result_note: '过滤棉正常' }, sig)
+    await tools.get('ops_checklist_item_delete')!.execute({ item_id: chkId }, sig)
+
+    // Plan CRUD (create -> list -> update -> delete with X-Operation-Id)
+    const plnCreated = (await tools.get('ops_plan_item_create')!.execute({ title: '复测相机标定', owner_name: '程庆宇', status: 'pending' }, sig)) as Record<string, unknown>
+    const plnResult = plnCreated.result as Record<string, unknown> | undefined
+    const plnId = String(
+      (plnCreated.item as Record<string, unknown> | undefined)?.item_id
+      ?? (plnResult?.item as Record<string, unknown> | undefined)?.item_id
+      ?? plnCreated.item_id
+      ?? plnCreated.receipt_id
+      ?? '',
+    )
+    expect(plnId).toBeTruthy()
+    const plnList = (await wClient.listPlanItems('WO-100')) as Record<string, unknown>
+    expect(Array.isArray(plnList.items)).toBe(true)
+    await tools.get('ops_plan_item_update')!.execute({ item_id: plnId, status: 'done', note: '已复测' }, sig)
+    await tools.get('ops_plan_item_delete')!.execute({ item_id: plnId }, sig)
+
+    // Context archive & read + secret redaction
+    const ctxSaved = (await tools.get('ops_archive_context')!.execute({ checkpoint_reason: 'hold', context_summary: '阶段归档' }, sig)) as Record<string, unknown>
+    expect(ctxSaved.saved).toBe(true)
+    const ctxRead = await wClient.getWorkerContext('WO-100', true)
+    expect(JSON.stringify(ctxRead)).not.toContain('secret_tok_999')
+    expect(JSON.stringify(ctxRead)).toContain('[REDACTED]')
+
+    // Finish task cleanly via REAL T MCP
+    const fin = (await tools.get('ops_finish_task')!.execute({ outcome: 'done', summary: '本轮已完成' }, sig)) as Record<string, unknown>
+    expect(fin.finished ?? fin.ok).toBeTruthy()
+
+    // 3. REAL T `pause` -> Worker receives `work.paused` with `pause_id`, halts turn, ACKs via `POST /org/ack-control`,
+    //    stays paused across 3+ mentions, and resumes ONLY on REAL T `resume`!
+    const pauseTrig = await realT.ctrl({
+      action: 'trigger',
+      work_order_id: 'WO-100',
+      agent_id: lease.agentId,
+      trigger_action: 'pause',
+      event_ref: 'evt_real_pause_1',
+    })
+    expect([200, 202]).toContain(pauseTrig.status)
+    const pauseEvents = await wClient.pollEvents({ afterId: 0, limit: 20, includeAcked: false })
+    const pauseEv = (pauseEvents.events ?? []).find(e => e.type === 'work.paused')
+    expect(pauseEv).toBeDefined()
+    await d.controller.handleDirectedOrgEvent(disp.instanceKey, {
+      seqId: pauseEv!.id,
+      event: pauseEv!.type,
+      eventId: pauseEv!.event_id,
+      hubInstanceId: '',
+      envScope: 'prod',
+      runId: pauseEv!.run_id ?? lease.runId,
+      workOrderId: 'WO-100',
+      commandId: String((pauseEv!.payload as Record<string, unknown> | undefined)?.pause_id ?? ''),
+      action: 'paused',
+      instanceId: lease.instanceId,
+      data: { ...pauseEv!, ...(pauseEv!.payload ?? {}) },
+    })
+    expect(d.leases.getByInstanceKey(disp.instanceKey)?.status).toBe('paused')
+    expect(d.halted.some(h => h.ticketId === disp.ticketId)).toBe(true)
+
+    const statsAfterPause = await realT.ctrl({ action: 'stats' })
+    expect((statsAfterPause.control_acks as Array<Record<string, unknown>>).length).toBeGreaterThanOrEqual(1)
+
+    // Explicit REAL T `resume` -> returns to active standby (0 spurious wakes)
+    const resTrig = await realT.ctrl({
+      action: 'trigger',
+      work_order_id: 'WO-100',
+      agent_id: lease.agentId,
+      trigger_action: 'resume',
+      event_ref: 'evt_real_resume_1',
+      resume_of: 'evt_real_pause_1',
+    })
+    expect([200, 202]).toContain(resTrig.status)
+    const resEvents = await wClient.pollEvents({ afterId: 0, limit: 20, includeAcked: false })
+    const resEv = (resEvents.events ?? []).find(e => e.type === 'work.resumed')
+    expect(resEv).toBeDefined()
+    await d.controller.handleDirectedOrgEvent(disp.instanceKey, {
+      seqId: resEv!.id,
+      event: resEv!.type,
+      eventId: resEv!.event_id,
+      hubInstanceId: '',
+      envScope: 'prod',
+      runId: lease.runId,
+      workOrderId: 'WO-100',
+      commandId: '',
+      action: 'resumed',
+      instanceId: lease.instanceId,
+      data: { ...resEv!, ...(resEv!.payload ?? {}) },
+    })
+    expect(d.leases.getByInstanceKey(disp.instanceKey)?.status).toBe('active')
+
+    // 4. Archive overview & knowledge-summary submission (both WO path & `arc-001` job path)
+    const overview = await d.masterClient.getArchiveOverview()
+    expect((overview.jobs as Array<Record<string, unknown>>).some(j => j.job_id === 'arc-001')).toBe(true)
+    const kbLease = await d.leases.ensureKbSummaryLease('WO-100', 'tk-kb-100')
+    const kbClient = d.leases.clientForInstance(leaseKeyOf(kbLease))
+    const kbWoRes = await kbClient.submitKnowledgeSummary('WO-100', { title: 'WO总结', markdown_content: '# 根因\n标定偏移' })
+    expect(kbWoRes.submitted).toBe(true)
+    const kbArcRes = await kbClient.submitKnowledgeSummary('arc-001', { work_order_id: 'WO-100', title: '归档总结', markdown_content: '# 归档\n已复测' })
+    expect(kbArcRes.submitted).toBe(true)
+
+    d.assertZeroDirectMCalls()
+    const finalStats = await realT.ctrl({ action: 'stats' })
+    expect(finalStats.direct_d_to_m_calls).toBe(0)
+  })
+
+  it('Criterion 05: multi-machine F2 authorization via REAL T MCP (grant_snapshot & machine_readiness separate, READ-only guard, A->B switch, release)', async () => {
+    const d = createDHost()
+    const disp = await d.controller.ensureDispatchedWorkOrder('WO-100', '多机台F2测试', '', {
+      workerSuffix: 'W1',
+      allowMultipleInstances: true,
+    })
+    const lease = d.leases.getByInstanceKey(disp.instanceKey)!
+    const wClient = d.leases.clientForInstance(disp.instanceKey)
+
+    // Deliver a boundary mention task so Worker has an active claimed task on REAL T
+    await realT.ctrl({
+      action: 'trigger',
+      work_order_id: 'WO-100',
+      agent_id: lease.agentId,
+      trigger_action: 'mention',
+      event_ref: 'evt_f2_task_1',
+      text: '@W1 先查机台 A 再切机台 B',
+    })
+    const evs = await wClient.pollEvents({ afterId: 0, limit: 10 })
+    const mEv = (evs.events ?? []).find(e => e.type === 'agent.mentioned')!
+    await d.controller.handleDirectedOrgEvent(disp.instanceKey, {
+      seqId: mEv.id,
+      event: mEv.type,
+      eventId: mEv.event_id,
+      hubInstanceId: '',
+      envScope: 'prod',
+      runId: lease.runId,
+      workOrderId: 'WO-100',
+      commandId: '',
+      action: 'mentioned',
+      instanceId: lease.instanceId,
+      taskRef: mEv.task_ref,
+      taskRevision: mEv.revision,
+      triggerReason: mEv.trigger_reason,
+      data: { ...mEv },
+    })
+
+    const tools = d.makeTools(disp.ticketId)
+    const sig = new AbortController().signal
+
+    // 1. List order machines via REAL T MCP
+    const listRes = (await tools.get('ops_list_order_machines')!.execute({}, sig)) as Record<string, unknown>
+    expect(JSON.stringify(listRes)).toContain('mach_A')
+    expect(JSON.stringify(listRes)).toContain('mach_B')
+
+    // 2. Request Machine A (read_only) -> pending_approval with application_id
+    const reqA = (await tools.get('ops_request_machine_access')!.execute({
+      machine: 'mach_A',
+      reason: '只读核查机台 A 状态',
+      access_level: 'read_only',
+    }, sig)) as Record<string, unknown>
+    expect(reqA.status).toBe('pending_approval')
+    expect(reqA.request_id || reqA.application_id).toBeTruthy()
+
+    // 3. F2 approves Machine A (`read_only`) with matching `application_id` ->
+    //    REAL T `pollEvents` runs `reconcile_pending_approvals` -> `continue_after_approval` -> re-queues exact task at rev+1!
+    const appIdA = String(reqA.application_id ?? reqA.request_id ?? '')
+    await realT.ctrl({
+      action: 'grant_f2',
+      work_order_id: 'WO-100',
+      agent_id: lease.agentId,
+      application_id: appIdA,
+      grant_id: 'gr_mach_A',
+      machine_key: 'mach_A',
+      machine_label: '卷绕机 A',
+      access_level: 'read_only',
+    })
+    const contEvs = await wClient.pollEvents({ afterId: mEv.id, limit: 10 })
+    const contEv = (contEvs.events ?? []).find(e => e.trigger_reason === 'machine_auth_approved')
+    expect(contEv).toBeDefined()
+    expect(contEv!.task_ref).toBe(mEv.task_ref)
+    expect(Number(contEv!.revision)).toBeGreaterThan(Number(mEv.revision ?? 1))
+    await d.controller.handleDirectedOrgEvent(disp.instanceKey, {
+      seqId: contEv!.id,
+      event: contEv!.type,
+      eventId: contEv!.event_id,
+      hubInstanceId: '',
+      envScope: 'prod',
+      runId: lease.runId,
+      workOrderId: 'WO-100',
+      commandId: '',
+      action: 'mentioned',
+      instanceId: lease.instanceId,
+      taskRef: contEv!.task_ref,
+      taskRevision: contEv!.revision,
+      triggerReason: contEv!.trigger_reason,
+      data: { ...contEv! },
+    })
+    const catA = (await tools.get('ops_hub_catalog')!.execute({ refresh: true }, sig)) as { items: Array<{ release_id: string; source: string; tools: string[] }> }
+    const machARel = catA.items.find(i => i.source === 'machine')
+    expect(machARel).toBeDefined()
+    expect(machARel!.tools).toContain('app.status')
+
+    const f2Acc = (await tools.get('f2_machine_get_access')!.execute({}, sig)) as Record<string, unknown>
+    expect(f2Acc.has_access).toBe(true)
+    expect(f2Acc.machine_key).toBe('mach_A')
+    expect(f2Acc.grant_snapshot).toBeTruthy()
+    expect(f2Acc.machine_readiness).toBeTruthy()
+
+    // READ tool succeeds via REAL T MCP (`hub_describe -> hub_execute -> lookup_operation`)
+    const callA = (await tools.get('f2_machine_call_tool')!.execute({
+      app_id: 'pyccd',
+      instance_id: machARel!.release_id,
+      tool: 'app.status',
+      args: {},
+    }, sig)) as Record<string, unknown>
+    expect(callA._untrusted_diagnostic_data).toBe(true)
+
+    // READ-only grant strictly blocks upload tool locally!
+    await expect(
+      tools.get('f2_machine_call_tool')!.execute({
+        app_id: 'pyccd',
+        instance_id: machARel!.release_id,
+        tool: 'upload.files',
+        args: {},
+      }, sig),
+    ).rejects.toThrow(/READ|read_only|machine_upload_denied|permission/i)
+
+    // 4. Switch to Machine B (`gr_mach_B`) -> old Machine A release_id is rejected; Machine B catalog becomes active!
+    await realT.ctrl({
+      action: 'grant_f2',
+      work_order_id: 'WO-100',
+      agent_id: lease.agentId,
+      grant_id: 'gr_mach_B',
+      machine_key: 'mach_B',
+      machine_label: '卷绕机 B',
+      access_level: 'read_only',
+    })
+    const catB = (await tools.get('ops_hub_catalog')!.execute({ refresh: true }, sig)) as { items: Array<{ release_id: string; source: string; tools: string[] }> }
+    const machBRel = catB.items.find(i => i.source === 'machine')
+    expect(machBRel).toBeDefined()
+    expect(machBRel!.release_id).not.toBe(machARel!.release_id)
+    await expect(
+      tools.get('ops_hub_execute')!.execute({ release_id: machARel!.release_id, tool: 'app.status', arguments: {} }, sig),
+    ).rejects.toThrow(/denied|已切换机台|不在当前实例/)
+
+    // 5. Release machine access cleanly via REAL T MCP
+    await tools.get('ops_release_machine_access')!.execute({}, sig)
+    expect(d.leases.getByInstanceKey(disp.instanceKey)?.activeHold).toBeNull()
+
+    d.assertZeroDirectMCalls()
+    const stats = await realT.ctrl({ action: 'stats' })
+    expect(stats.direct_d_to_m_calls).toBe(0)
+    expect((stats.f2_ops as string[]).includes('tools.call')).toBe(true)
+    expect((stats.f2_ops as string[]).includes('revoke')).toBe(true)
+  })
+
+  it('Criterion 06: streaming chunk upload, >4 GiB approval proposal, small artifact, and streaming download (HTTP 202 -> 200 SHA-256) via REAL T', async () => {
+    const d = createDHost()
+    const disp = await d.controller.ensureDispatchedWorkOrder('WO-100', '文件流式传输测试', '', {
+      workerSuffix: 'W1',
+      allowMultipleInstances: true,
+    })
+    const wClient = d.leases.clientForInstance(disp.instanceKey)
+    const tools = d.makeTools(disp.ticketId)
+    const sig = new AbortController().signal
+
+    // 1. Small artifact via POST /org/work-orders/WO-100/artifact
+    const smallFile = join(d.dir, 'small_note.png')
+    writeFileSync(smallFile, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3]))
+    const smallRes = await wClient.uploadArtifact(disp.instanceKey, smallFile, {
+      workOrderId: 'WO-100',
+      artifactRole: 'compare_image',
+      compareLabel: '小图对比',
+    })
+    expect(smallRes.batch_id).toBeTruthy()
+
+    // 2. Streaming chunked upload via uploads/init -> PUT part -> complete + cancel-after-commit preserves attachment!
+    const chunkFile = join(d.dir, 'stream_capture.bin')
+    const chunkPayload = Buffer.alloc(140_000)
+    for (let i = 0; i < chunkPayload.length; i++) chunkPayload[i] = (i * 19 + 7) & 0xff
+    const expectedChunkSha = createHash('sha256').update(chunkPayload).digest('hex')
+    writeFileSync(chunkFile, chunkPayload)
+
+    const chunkRes = await wClient.uploadArtifact(disp.instanceKey, chunkFile, {
+      workOrderId: 'WO-100',
+      smallBase64LimitBytes: 1024,
+      chunkBytes: 65536,
+    })
+    expect(chunkRes.upload_channel).toBe('chunked')
+    expect(chunkRes.status).toBe('committed')
+    expect(chunkRes.sha256).toBe(expectedChunkSha)
+
+    // DELETE cancel after commit MUST preserve committed attachment!
+    const cancelAfterCommit = await wClient.cancelChunkUpload('WO-100', String(chunkRes.upload_id))
+    expect(cancelAfterCommit.status).toBe('committed')
+
+    // 3. >4 GiB approval proposal on REAL T: first init returns 403 large_file_approval_required + proposal_id (0 bytes);
+    //    listUploadProposals sees pending; once approved, SAME proposal_id succeeds!
+    const fiveGb = 5 * 1024 ** 3
+    let propId = ''
+    try {
+      await wClient.initChunkUpload('WO-100', {
+        filename: 'huge_5gb_raw.tar',
+        total_bytes: fiveGb,
+        expected_sha256: 'a'.repeat(64),
+      })
+      expect.unreachable('should require >4 GiB approval')
+    } catch (err) {
+      expect(err).toBeInstanceOf(OpsApiError)
+      const apiErr = err as OpsApiError
+      expect(apiErr.status).toBe(403)
+      expect(apiErr.code).toBe('large_file_approval_required')
+      propId = String((apiErr.detail as Record<string, unknown>)?.proposal_id ?? '')
+      expect(propId).toBeTruthy()
+    }
+    const propList = await wClient.listUploadProposals('WO-100')
+    expect((propList.proposals ?? []).some(p => p.proposal_id === propId && p.status === 'pending_approval')).toBe(true)
+
+    // Unapproved retry fails closed with 403 proposal_rejected
+    await expect(
+      wClient.initChunkUpload('WO-100', {
+        filename: 'huge_5gb_raw.tar',
+        total_bytes: fiveGb,
+        expected_sha256: 'a'.repeat(64),
+        proposal_id: propId,
+      }),
+    ).rejects.toMatchObject({ status: 403, code: 'proposal_rejected' })
+
+    // Approve proposal -> resume with SAME proposal_id succeeds and opens resumable upload session
+    await realT.ctrl({ action: 'set_proposal_status', proposal_id: propId, status: 'approved' })
+    const approvedInit = await wClient.initChunkUpload('WO-100', {
+      filename: 'huge_5gb_raw.tar',
+      total_bytes: fiveGb,
+      expected_sha256: 'a'.repeat(64),
+      proposal_id: propId,
+    })
+    expect(approvedInit.upload_id).toBeTruthy()
+    await wClient.cancelChunkUpload('WO-100', String(approvedInit.upload_id))
+
+    // 4. Streaming download: HTTP 202 archive_recall_pending is NOT saved as an attachment; once ready -> 200 + SHA-256 verified!
+    await realT.ctrl({ action: 'set_download_ready', ready: false })
+    const dlWait = (await tools.get('ops_download_file')!.execute({ batch_id: 'b1', rel_path: 'report.bin' }, sig)) as Record<string, unknown>
+    expect(dlWait.ok).toBe(false)
+    expect(dlWait.status).toBe('archive_recall_pending')
+    expect(dlWait.saved_path).toBeNull()
+
+    await realT.ctrl({ action: 'set_download_ready', ready: true })
+    const dlOk = (await tools.get('ops_download_file')!.execute({ batch_id: 'b1', rel_path: 'report.bin' }, sig)) as Record<string, unknown>
+    expect(dlOk.ok).toBe(true)
+    expect(typeof dlOk.saved_path).toBe('string')
+    expect(existsSync(String(dlOk.saved_path))).toBe(true)
+    const savedBytes = readFileSync(String(dlOk.saved_path))
+    expect(createHash('sha256').update(savedBytes).digest('hex')).toBe(dlOk.sha256)
+
+    d.assertZeroDirectMCalls()
+    const stats = await realT.ctrl({ action: 'stats' })
+    expect(stats.direct_d_to_m_calls).toBe(0)
+  })
+
+  it('Criteria 07 & 08: legacy M lease upgrade adoption onto T, T outage fail-closed with affected-task visibility, D local skills autonomy & auto-recovery', async () => {
+    const d = createDHost()
+
+    // Seed an operator-installed local external Skill in <skillsDir> (100% local to D, zero T registration!)
+    const pyccdSkillDir = join(d.skillsDir, 'local-pyccd-helper')
+    mkdirSync(pyccdSkillDir, { recursive: true })
+    writeFileSync(
+      join(pyccdSkillDir, 'SKILL.md'),
+      '---\nname: local-pyccd-helper\ndescription: 本地外置视觉调试技能（完全归 D 自主管理）\n---\n仅在本地运行。',
+      'utf8',
+    )
+
+    // Criterion 07: Seed 3 pre-migration legacy M leases in local SQLite:
+    //  (a) Active legacy lease with a pending >4 GiB local upload proposal
+    //  (b) Paused legacy lease
+    //  (c) Already-stopped legacy lease
+    const mkLegacyLease = (woId: string, ticketId: string, status: PersistedWorkerLease['status'], suffix: string): PersistedWorkerLease => ({
+      instanceKey: `prod|${woId}|worker:${woId}:${suffix}|legacy:wl-old-${suffix}`,
+      envScope: 'prod',
+      woId,
+      ticketId,
+      leaseId: `wl-old-${suffix}`,
+      workerActorId: `worker:${woId}:${suffix}`,
+      workerSuffix: suffix,
+      workerDisplayName: `DSH Legacy #${suffix}`,
+      runId: `run-old-${suffix}`,
+      workerToken: `opsworker_legacy_tok_${suffix}`,
+      workerRole: 'worker',
+      divisionVersion: 1,
+      protocolMode: 'legacy',
+      bindingStatus: 'legacy',
+      activeHold: null,
+      activeTaskState: 'idle',
+      status,
+      adminOverrideStopped: false,
+      removedFromOrder: false,
+      expiresAt: '2026-12-31T00:00:00Z',
+      updatedAt: '2026-12-16T00:00:00Z',
+    })
+    const legActive = mkLegacyLease('WO-100', 'tk-leg-act', 'active', 'W1')
+    const legPaused = mkLegacyLease('WO-101', 'tk-leg-pau', 'paused', 'W1')
+    const legStopped = mkLegacyLease('WO-102', 'tk-leg-stp', 'stopped', 'W1')
+    d.leases.save(legActive)
+    d.leases.save(legPaused)
+    d.leases.save(legStopped)
+    d.leases.saveLocalUploadProposal(legActive.instanceKey!, {
+      proposalId: 'prop_leg_keep_1',
+      woId: 'WO-100',
+      runId: legActive.runId,
+      filePath: join(d.dir, 'keep.bin'),
+      filename: 'keep.bin',
+      totalBytes: 5 * 1024 ** 3,
+      sha256: 'b'.repeat(64),
+      mtimeMs: 1700000000000,
+      status: 'pending_approval',
+      updatedAt: '2026-12-16T00:00:00Z',
+    })
+
+    const adopted = await d.leases.adoptLegacyLeasesOnT()
+    expect(adopted.adopted).toHaveLength(2)
+    expect(adopted.failed).toHaveLength(0)
+
+    // Active legacy lease adopted onto T preserving ticketId & pending upload proposal!
+    const actAfter = d.leases.getByTicket('tk-leg-act')!
+    expect(actAfter.tAdopted).toBe(true)
+    expect(actAfter.instanceId).toBeTruthy()
+    expect(actAfter.workerToken).not.toBe('opsworker_legacy_tok_W1')
+    expect(d.leases.getLocalUploadProposal(leaseKeyOf(actAfter), 'prop_leg_keep_1')?.status).toBe('pending_approval')
+
+    // Paused legacy lease adopted onto T WITHOUT auto-resuming!
+    const pauAfter = d.leases.getByTicket('tk-leg-pau')!
+    expect(pauAfter.tAdopted).toBe(true)
+    expect(pauAfter.status).toBe('paused')
+
+    // Stopped legacy lease NEVER resurrected!
+    const stpAfter = d.leases.getByInstanceKey(legStopped.instanceKey!)!
+    expect(stpAfter.status).toBe('stopped')
+    expect(stpAfter.tAdopted).toBeUndefined()
+
+    // Criterion 08: Simulate Agent Center T outage (HTTP 503) ->
+    //   - ZERO direct M fallback
+    //   - Explicit affected work orders/instances surfaced on outage report
+    //   - Writes fail explicitly (never fake success)
+    //   - D local external Skills continue working autonomously without T!
+    await realT.ctrl({ action: 'set_outage', outage: true })
+    await expect(d.masterClient.listPool()).rejects.toMatchObject({ status: 503 })
+    await expect(d.leases.clientForInstance(leaseKeyOf(actAfter)).postMessage('WO-100', 'should fail during outage')).rejects.toMatchObject({ status: 503 })
+
+    const outageReport = d.controller.recordTOutage(new Error('503 Agent Center T temporarily down'))
+    expect(outageReport.degraded).toBe(true)
+    expect(outageReport.affectedTasks.some(t => t.workOrderId === 'WO-100' && t.instanceId === actAfter.instanceId)).toBe(true)
+    expect(outageReport.affectedTasks.some(t => t.workOrderId === 'WO-101' && t.status === 'paused')).toBe(true)
+    expect(d.controller.formatOutageDetail()).toContain('WO-100')
+
+    // D's local external Skill discovery works 100% locally while T is down (no T call needed or made!)
+    const reqCountBeforeLocal = d.requestedUrls.length
+    const localSkills = scanExternalSkills(d.skillsDir)
+    expect(localSkills.map(s => s.name)).toEqual(['local-pyccd-helper'])
+    expect(d.requestedUrls.length).toBe(reqCountBeforeLocal)
+
+    // Restore T -> reconcileAfterReconnect clears outage cleanly with 0 spurious wakes & 0 direct M calls!
+    await realT.ctrl({ action: 'set_outage', outage: false })
+    const rec = await d.controller.reconcileAfterReconnect()
+    expect(rec.checked).toBeGreaterThanOrEqual(2)
+    expect(d.controller.getOutageReport().degraded).toBe(false)
+    expect(d.started).toHaveLength(0)
+
+    d.assertZeroDirectMCalls()
+    const stats = await realT.ctrl({ action: 'stats' })
+    expect(stats.direct_d_to_m_calls).toBe(0)
+  })
+})

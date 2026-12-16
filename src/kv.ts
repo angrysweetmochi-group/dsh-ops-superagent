@@ -250,10 +250,14 @@ export interface PersistedWorkerLease {
   templateRevision?: number
   bindingRevision?: number
   policyRevision?: number
-  /** Per-instance dynamic machine authorization hold & catalog snapshot (never shared across instances/restarts). */
+  /** Per-instance dynamic machine authorization hold, F2 grant snapshot, readiness & catalog snapshot. */
   activeHold?: PersistedMachineHold | null
+  grantSnapshot?: Record<string, unknown> | null
+  machineReadiness?: string
   holdRevision?: number
   catalogRevision?: string
+  /** True once this Worker instance has been issued or adopted directly on Agent Center T. */
+  tAdopted?: boolean
   /** Per-instance v1.1 task execution state. */
   activeTaskRef?: string
   activeTaskRevision?: number
@@ -319,6 +323,10 @@ export const KV = {
     pendingControlAcksByInstance: family<PersistedPendingControlAck[], [instanceKey: string]>('ops-inst-pending-acks:'),
     ackedCommandsByInstance: family<string[], [instanceKey: string]>('ops-inst-acked-cmds:'),
     mentionFallbackByInstance: family<PersistedMentionFallbackState, [instanceKey: string]>('ops-inst-mention-fb:'),
+    /** Per-instance T directed SSE/poll event cursor (`org_event_inbox.id`). */
+    workerEventCursorByInstance: family<number, [instanceKey: string]>('ops-inst-t-ev-cursor:'),
+    /** Per-environment T controller SSE/poll event cursor (`org_event_inbox.id`). */
+    controllerEventCursorByEnv: family<number, [scopeKey: string]>('ops-ctrl-t-ev-cursor:'),
     masterTasksCursorByEnv: family<number, [scopeKey: string]>('ops-master-tasks-cursor:'),
     operationIdByAction: family<string, [actionKey: string]>('ops-action-opid:'),
     legacyMigrationConflictByWo: family<LegacyMigrationConflict, [woId: string]>('ops-legacy-conflict:'),

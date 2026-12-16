@@ -11,7 +11,7 @@ it('shows ops Source status, health diagnostics, and opens its settings from a s
   await mount()
   await click(zh['tab.source'])
   expect(document.querySelector('.dt-status-title')?.textContent).toBe(zh.statusTitle)
-  expect(all('.dt-form > .dt-list > .dt-row .dt-row-name').map(title => title.textContent)).toEqual(['工单协作平台 (ops-platform-v3)'])
+  expect(all('.dt-form > .dt-list > .dt-row .dt-row-name').map(title => title.textContent)).toEqual(['Agent 中心 T（工单组织接入）'])
   expect(all('.dt-card')).toHaveLength(0)
 
   server.setup = { ...server.setup, problem: problemOf('opsTokenUnset'), accounts: null }
@@ -26,7 +26,7 @@ it('shows ops Source status, health diagnostics, and opens its settings from a s
 it('masks botToken on load and preserves the existing stored secret when saving other fields', async () => {
   at({ page: 'settings', query: { group: 'source', source: 'ops' } })
   await mount()
-  const tokenInput = field<HTMLInputElement>('主控机器人令牌 (bot:resolver)')
+  const tokenInput = field<HTMLInputElement>('组织主控凭据 (T Bearer Token)')
   // Plaintext token must NEVER appear in the DOM
   expect(tokenInput.value).toContain('...')
   expect(tokenInput.value).not.toBe('opsbot_secret_1234567890')
@@ -44,10 +44,10 @@ it('masks botToken on load and preserves the existing stored secret when saving 
 it('shows setup refusal on invalid botToken and warns about restart when changing platform URL', async () => {
   at({ page: 'settings', query: { group: 'source', source: 'ops' } })
   await mount()
-  await type(field<HTMLInputElement>('主控机器人令牌 (bot:resolver)'), 'opsbot_broken')
+  await type(field<HTMLInputElement>('组织主控凭据 (T Bearer Token)'), 'opsbot_broken')
   expect(document.querySelector('.dt-savebar')?.textContent).toContain('2 个进行中的派工会中断')
   await click(zh.save)
-  expect(text()).toContain('拒绝了当前机器人令牌')
+  expect(text()).toContain('拒绝了当前组织主控凭据')
 })
 
 it('lists messages dropped in the last day under the ops Source', async () => {

@@ -1,6 +1,7 @@
 /**
- * Zero-dependency Node.js 22+ HTTP, SSE, and WebSocket client for ops-platform-v3 (`ops-api` v3.1.0+).
- * Runs strictly inside the host process so master and worker tokens never enter worker shell environments.
+ * Zero-dependency Node.js 22+ HTTP & SSE client for Agent Center T (`/personal-assistant/center/v1`).
+ * D Master and all Organization Workers communicate exclusively with T (ZERO direct M work-order calls).
+ * Runs strictly inside the host process so controller and worker Bearer tokens never enter worker shell environments.
  */
 import { createHash } from 'node:crypto'
 import { createReadStream } from 'node:fs'
@@ -10,8 +11,9 @@ import { Readable } from 'node:stream'
 import { setTimeout as delay } from 'node:timers/promises'
 
 export const AGENT_KIT_PROTOCOL_VERSION = '2'
+export const DEFAULT_T_CENTER_URL = 'https://110.42.211.132:8080/personal-assistant/center/v1'
 export type EnvScope = 'prod' | 'demo'
-export type WorkerActivityState = 'working' | 'standby' | 'waiting_reply'
+export type WorkerActivityState = 'idle' | 'working' | 'standby' | 'waiting_reply' | 'completed'
 export type OpsArtifactRole = 'compare_image' | 'analysis_artifact' | 'file' | 'package' | 'report' | 'log' | 'attachment' | 'raw_input'
 export type ChecklistItemStatus = 'pending' | 'passed' | 'failed' | 'na' | 'skip' | 'skipped'
 export type PlanItemStatus = 'pending' | 'in_progress' | 'done' | 'cancelled'
@@ -336,7 +338,7 @@ export interface AgentMcpRpcResponse {
   }
 }
 
-export type AgentMcpCatalogSource = 'order' | 'machine' | 'market' | 'forms' | 'trial'
+export type AgentMcpCatalogSource = 'boundary_order' | 'order' | 'machine' | 'market' | 'forms' | 'trial'
 
 export interface AgentMcpCatalogRelease {
   release_id: string
@@ -348,6 +350,7 @@ export interface AgentMcpCatalogRelease {
   tools: string[]
   machine_label?: string
   app_id?: string
+  software_instance_id?: string
   permissions?: string[]
 }
 
@@ -422,13 +425,25 @@ export interface AgentMcpLookupOperationResult {
 export function mapMcpErrorCodeToStatus(code: string): number {
   switch (code.trim().toLowerCase()) {
     case 'invalid_parameters':
+    case 'invalid_request':
+    case 'mention_to_t_only':
       return 400
+    case 'auth':
     case 'auth_expired':
     case 'unauthorized':
+    case 'unauthenticated':
       return 401
     case 'archive_recall_pending':
       return 202
     case 'denied':
+    case 'wrong_peer':
+    case 'wrong_subject':
+    case 'human_confirmation_required':
+    case 'release_only':
+    case 'grant_inactive':
+    case 'grant_mismatch':
+    case 'tool_not_allowed':
+    case 'permission_denied':
     case 'machine_access_not_held':
     case 'material_confirmation_required':
     case 'large_file_approval_required':
@@ -438,9 +453,25 @@ export function mapMcpErrorCodeToStatus(code: string): number {
     case 'agent_membership_revoked':
     case 'agent_must_reinvite':
       return 403
+    case 'not_found':
     case 'proposal_not_found':
+    case 'application_not_found':
+    case 'grant_not_found':
+    case 'job_not_found':
+    case 'unknown_operation':
       return 404
     case 'stale_binding':
+    case 'worker_stopped':
+    case 'decision_closed':
+    case 'approval_in_progress':
+    case 'machine_offline':
+    case 'app_offline':
+    case 'instance_ambiguous':
+    case 'no_matching_tools':
+    case 'selection_changed':
+    case 'paused':
+    case 'pause_not_found':
+    case 'reconcile_required':
     case 'stale_run':
     case 'stale_hold':
     case 'stale_catalog':
@@ -464,37 +495,96 @@ export function mapMcpErrorCodeToStatus(code: string): number {
       return 429
     case 'unavailable':
     case 'unknown':
+    case 'revoking':
+    case 'storage_unavailable':
       return 503
     default:
       return 400
   }
 }
 
-export interface BotWsEvent {
-  eventId: number
-  event: string
-  sandbox: boolean
-  data: Record<string, unknown>
-}
-
-export interface BotWsHandlers {
-  onAuthOk?: (info: { botId: string; displayName: string; publishStatus: string }) => void
-  onEvent: (event: BotWsEvent) => void | Promise<void>
-  onClose?: (code: number, reason: string) => void
+export interface TOrgEvent {
+  id: number
+  type: string
+  env_scope: string
+  event_id: string
+  work_order_id?: string
+  run_id?: string
+  agent_id?: string
+  actor_id?: string
+  instance_id?: string
+  task_ref?: string
+  revision?: number
+  trigger_reason?: string
+  status?: string
+  acked_at?: number | null
+  created_at?: number
+  payload?: Record<string, unknown>
 }
 
 export interface OpsApiClientOptions {
+  /** Agent Center T base URL (e.g. `https://110.42.211.132:8080/personal-assistant/center/v1`). Direct M URLs are strictly rejected. */
   baseUrl: string
   token: string
   envScope: EnvScope
   analysisHost: string
+  /** Optional `X-Agent-Session` claim header for T MCP/events requests. */
+  sessionId?: string
   timeoutMs?: number
   /** Optional custom fetch implementation (for unit tests or TLS custom agents). */
   fetchImpl?: typeof fetch
-  /** Optional custom WebSocket constructor (defaults to Node 22 globalThis.WebSocket). */
-  webSocketImpl?: typeof WebSocket
-  /** Heartbeat ping interval in ms for /bots/ws (default 25_000). */
-  wsPingIntervalMs?: number
+  /** Optional hook invoked on every outgoing request URL (e.g. for direct-M=0 telemetry assertions). */
+  onRequest?: (method: string, url: string) => void
+}
+
+const DIRECT_M_PATH_PATTERN = /(?:^|\/)(?:machine-hub(?:\/|$)|v3(?:\/|$)|bots\/ws(?:\/|$))/i
+const ALLOWED_T_ROUTE_PATTERN = /^\/(?:org(?:\/|$)|events(?:\/stream)?(?:$|\?)|mcp(?:$|\?)|health(?:$|\?))/
+
+/**
+ * Normalizes a T Agent Center base URL to `<origin>/personal-assistant/center/v1` and fails closed on direct M URLs.
+ */
+export function normalizeTBaseUrl(rawUrl: string): string {
+  const trimmed = rawUrl.trim().replace(/\/+$/, '')
+  if (!trimmed) {
+    throw new OpsApiError(400, 't_url_unset', 'Agent 中心 T 地址（baseUrl）未配置。')
+  }
+  let parsed: URL
+  try {
+    parsed = new URL(trimmed)
+  } catch {
+    throw new OpsApiError(400, 'invalid_t_url', `无效的 Agent 中心 T 地址：${trimmed}`)
+  }
+  if (DIRECT_M_PATH_PATTERN.test(parsed.pathname)) {
+    throw new OpsApiError(
+      400,
+      'direct_m_forbidden',
+      `禁止直连 M 工单接口（${trimmed}）；D 主控与全部 Worker 必须仅连接 Agent 中心 T（/personal-assistant/center/v1）。`,
+    )
+  }
+  let cleanPath = parsed.pathname.replace(/\/+$/, '')
+  if (cleanPath === '' || cleanPath === '/') {
+    cleanPath = '/personal-assistant/center/v1'
+  } else if (cleanPath === '/personal-assistant/center') {
+    cleanPath = '/personal-assistant/center/v1'
+  } else if (cleanPath.endsWith('/personal-assistant/center/v1/org')) {
+    cleanPath = cleanPath.slice(0, -4)
+  } else if (cleanPath.endsWith('/personal-assistant/center/v1/mcp') || cleanPath.endsWith('/personal-assistant/center/v1/events')) {
+    cleanPath = cleanPath.slice(0, cleanPath.lastIndexOf('/'))
+  }
+  return `${parsed.origin}${cleanPath}`
+}
+
+/** Hard fail-closed assertion guaranteeing zero direct M work-order paths ever leave OpsApiClient. */
+export function assertAllowedTRoutePath(path: string): string {
+  const normalized = path.startsWith('/') ? path : `/${path}`
+  if (DIRECT_M_PATH_PATTERN.test(normalized) || !ALLOWED_T_ROUTE_PATTERN.test(normalized)) {
+    throw new OpsApiError(
+      400,
+      'direct_m_forbidden',
+      `禁止向非 T 路径发起工单请求：${normalized}（仅允许 /org/*、/events、/events/stream、/mcp、/health）。`,
+    )
+  }
+  return normalized
 }
 
 /**
@@ -561,7 +651,9 @@ function optionalInt(raw: unknown): number | undefined {
 /** Normalizes a parsed SSE frame from AgentControlHub into a flat control-event envelope. */
 export function extractControlEvent(frame: ParsedSseFrame): ControlEventEnvelope {
   const payload = frame.payload ?? {}
-  const inner = payload.data && typeof payload.data === 'object' ? (payload.data as Record<string, unknown>) : {}
+  const dataInner = payload.data && typeof payload.data === 'object' ? (payload.data as Record<string, unknown>) : {}
+  const payloadInner = payload.payload && typeof payload.payload === 'object' ? (payload.payload as Record<string, unknown>) : {}
+  const inner: Record<string, unknown> = { ...payloadInner, ...dataInner }
   const event = String(frame.event || payload.event || inner.type || payload.type || '').trim()
   const rawId = frame.id !== '' ? frame.id : payload.id
   const parsedSeq = Number(rawId)
@@ -651,7 +743,7 @@ export function extractControlEvent(frame: ParsedSseFrame): ControlEventEnvelope
     runId: String(inner.run_id ?? payload.run_id ?? '').trim(),
     ...(prevRunId ? { prevRunId } : {}),
     workOrderId: String(inner.work_order_id ?? payload.work_order_id ?? '').trim(),
-    commandId: String(inner.command_id ?? payload.command_id ?? '').trim(),
+    commandId: String(inner.command_id ?? inner.pause_id ?? payload.command_id ?? eventId ?? '').trim(),
     action: String(inner.action ?? inner.command_type ?? payload.action ?? payload.command_type ?? '').trim().toLowerCase(),
     ...(divisionVersion !== undefined ? { divisionVersion } : {}),
     ...(controllerId ? { controllerId } : {}),
@@ -686,56 +778,58 @@ export function extractControlEvent(frame: ParsedSseFrame): ControlEventEnvelope
   }
 }
 
-/** Native Node 22 REST, SSE, and WebSocket client for ops-platform-v3 work-order and F2 endpoints. */
+/** Native Node 22 REST, JSON-RPC MCP, and SSE client routed exclusively through Agent Center T (`/personal-assistant/center/v1`). */
 export class OpsApiClient {
   readonly baseUrl: string
   readonly token: string
   readonly envScope: EnvScope
   readonly analysisHost: string
+  readonly sessionId?: string
   private readonly timeoutMs: number
   private readonly fetchImpl: typeof fetch
-  private readonly webSocketImpl: typeof WebSocket
-  private readonly wsPingIntervalMs: number
+  private readonly onRequest?: (method: string, url: string) => void
   private rpcSeq = 0
 
   constructor(options: OpsApiClientOptions) {
-    this.baseUrl = options.baseUrl.trim().replace(/\/+$/, '')
+    this.baseUrl = normalizeTBaseUrl(options.baseUrl)
     this.token = options.token.trim()
     this.envScope = options.envScope
     this.analysisHost = options.analysisHost.trim() || 'DSH-OPS'
+    this.sessionId = options.sessionId?.trim() || undefined
     this.timeoutMs = options.timeoutMs ?? 30_000
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch.bind(globalThis)
-    this.webSocketImpl = options.webSocketImpl ?? globalThis.WebSocket
-    this.wsPingIntervalMs = options.wsPingIntervalMs ?? 25_000
+    this.onRequest = options.onRequest
   }
 
-  /** Returns a derived client sharing baseUrl/envScope/transport but bound to a single-order `opsworker_...` token. */
-  withToken(token: string): OpsApiClient {
+  /** Returns a derived client sharing T baseUrl/envScope/transport bound to an independent org Worker Bearer token. */
+  withToken(token: string, sessionId?: string): OpsApiClient {
     return new OpsApiClient({
       baseUrl: this.baseUrl,
       token,
       envScope: this.envScope,
       analysisHost: this.analysisHost,
+      sessionId: sessionId ?? this.sessionId,
       timeoutMs: this.timeoutMs,
       fetchImpl: this.fetchImpl,
-      webSocketImpl: this.webSocketImpl,
-      wsPingIntervalMs: this.wsPingIntervalMs,
+      onRequest: this.onRequest,
     })
   }
 
   private headers(extra?: Record<string, string>): Record<string, string> {
     const out: Record<string, string> = {
       Accept: 'application/json',
-      'User-Agent': `dsh-ops-superagent/0.2.0 (${this.analysisHost})`,
-      'X-Ops-Agent-Kit': AGENT_KIT_PROTOCOL_VERSION,
+      'X-Ops-Agent-Kit': '2',
+      'User-Agent': `dsh-ops-superagent/0.3.0 (${this.analysisHost})`,
       ...extra,
     }
-    if (this.token) out['X-Bot-Token'] = this.token
+    if (this.token) out.Authorization = `Bearer ${this.token}`
+    if (this.sessionId && !out['X-Agent-Session']) out['X-Agent-Session'] = this.sessionId
     return out
   }
 
   private buildUrl(path: string, query?: Record<string, string | number | boolean | undefined | null>): string {
-    const url = new URL(`${this.baseUrl}${path.startsWith('/') ? path : `/${path}`}`)
+    const safePath = assertAllowedTRoutePath(path)
+    const url = new URL(`${this.baseUrl}${safePath}`)
     if (query) {
       for (const [k, v] of Object.entries(query)) {
         if (v !== undefined && v !== null && v !== '') url.searchParams.set(k, String(v))
@@ -757,23 +851,40 @@ export class OpsApiClient {
     return res
   }
 
+  private parseErrorPayload(status: number, raw: string, parsed: Record<string, unknown>): OpsApiError {
+    const detail = parsed.detail
+    if (detail && typeof detail === 'object') {
+      const d = detail as Record<string, unknown>
+      return new OpsApiError(status, String(d.code ?? d.error ?? 'http_error'), String(d.message ?? raw), d)
+    }
+    const code = String(parsed.code ?? parsed.error ?? 'http_error')
+    const msg = String(detail ?? parsed.message ?? raw ?? `HTTP ${status}`)
+    return new OpsApiError(status, code, msg, parsed)
+  }
+
   async request<T extends Record<string, unknown> = Record<string, unknown>>(
     method: string,
     path: string,
     options: {
       body?: unknown
       query?: Record<string, string | number | boolean | undefined | null>
+      headers?: Record<string, string>
       signal?: AbortSignal
       timeoutMs?: number
     } = {},
   ): Promise<T> {
+    const verb = method.toUpperCase()
     const url = this.buildUrl(path, options.query)
+    this.onRequest?.(verb, url)
     const timeout = AbortSignal.timeout(options.timeoutMs ?? this.timeoutMs)
     const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout
     const hasBody = options.body !== undefined
     const resp = await this.fetchImpl(url, {
-      method: method.toUpperCase(),
-      headers: this.headers(hasBody ? { 'Content-Type': 'application/json; charset=utf-8' } : undefined),
+      method: verb,
+      headers: this.headers({
+        ...(hasBody ? { 'Content-Type': 'application/json; charset=utf-8' } : {}),
+        ...options.headers,
+      }),
       body: hasBody ? JSON.stringify(options.body) : undefined,
       signal,
     })
@@ -790,12 +901,7 @@ export class OpsApiClient {
       parsed = { _empty_body: true, _http_status: resp.status }
     }
     if (!resp.ok) {
-      const detail = parsed.detail
-      if (detail && typeof detail === 'object') {
-        const d = detail as Record<string, unknown>
-        throw new OpsApiError(resp.status, String(d.code ?? 'http_error'), String(d.message ?? raw), d)
-      }
-      throw new OpsApiError(resp.status, String(parsed.code ?? 'http_error'), String(detail ?? parsed.message ?? raw), parsed)
+      throw this.parseErrorPayload(resp.status, raw, parsed)
     }
     return parsed as T
   }
@@ -813,6 +919,7 @@ export class OpsApiClient {
     readSource?: string
   }> {
     const url = this.buildUrl(path, options.query)
+    this.onRequest?.('GET', url)
     const timeout = AbortSignal.timeout(60_000)
     const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout
     const resp = await this.fetchImpl(url, {
@@ -820,7 +927,7 @@ export class OpsApiClient {
       headers: this.headers({ Accept: '*/*' }),
       signal,
     })
-    // 1.4.6 RC2 Item ①: HTTP 202 (e.g. `archive_recall_pending`) is a wait signal, NEVER attachment file bytes!
+    // HTTP 202 (`archive_recall_pending`) is a wait signal, NEVER attachment file bytes!
     if (resp.status === 202) {
       const raw = await resp.text().catch(() => '')
       let parsed: Record<string, unknown> = {}
@@ -835,7 +942,7 @@ export class OpsApiClient {
       const recallObj = parsed.recall && typeof parsed.recall === 'object' && !Array.isArray(parsed.recall)
         ? (parsed.recall as Record<string, unknown>)
         : undefined
-      const code = String(parsed.code ?? parsed.status ?? 'archive_recall_pending').trim() || 'archive_recall_pending'
+      const code = String(parsed.code ?? parsed.error ?? parsed.status ?? 'archive_recall_pending').trim() || 'archive_recall_pending'
       const recallId = String(parsed.recall_id ?? recallObj?.recall_id ?? '').trim() || undefined
       const message = String(parsed.message ?? '').trim()
         || '历史材料已归档，正在后台调取准备中（HTTP 202 等待态，并非附件正文），请就绪后重试下载'
@@ -847,7 +954,17 @@ export class OpsApiClient {
       })
     }
     if (!resp.ok) {
-      const raw = await resp.text()
+      const raw = await resp.text().catch(() => '')
+      let parsed: Record<string, unknown> = {}
+      if (raw.trim()) {
+        try {
+          const json = JSON.parse(raw)
+          if (json && typeof json === 'object') parsed = json as Record<string, unknown>
+        } catch { /* ignore */ }
+      }
+      if (parsed.code || parsed.error || parsed.detail) {
+        throw this.parseErrorPayload(resp.status, raw, parsed)
+      }
       throw new OpsApiError(resp.status, 'download_failed', raw || `HTTP ${resp.status}`)
     }
     if (resp.status !== 200 && resp.status !== 206) {
@@ -879,12 +996,25 @@ export class OpsApiClient {
     }
   }
 
-  // ---- Identity & Control Plane ----
+  // ---- Group A & B: Identity, Actors, Control State, Workers, Run State, Pool, Queue ----
+
+  health(signal?: AbortSignal) {
+    return this.request<Record<string, unknown>>('GET', '/health', { signal })
+  }
 
   whoami(signal?: AbortSignal) {
     return this.request<{
       ok?: boolean
       authenticated?: boolean
+      env_scope?: string
+      kind?: string
+      agent_id?: string
+      instance_id?: string
+      controller_id?: string
+      work_order_id?: string
+      worker_role?: string
+      enabled?: boolean
+      status?: string
       actor?: {
         actor_id?: string
         actor_type?: string
@@ -899,13 +1029,15 @@ export class OpsApiClient {
       display_name?: string
       bot_role?: string
       scoped_work_order_id?: string
-    }>('GET', '/me', { signal })
+    }>('GET', '/org/whoami', { signal })
   }
 
   listActors(signal?: AbortSignal) {
     return this.request<{
-      actors?: Array<{ actor_id?: string; enabled?: boolean | number; publish_status?: string; bot_role?: string }>
-    }>('GET', '/actors', { signal })
+      ok?: boolean
+      env_scope?: string
+      actors?: Array<{ actor_id?: string; agent_id?: string; instance_id?: string; work_order_id?: string; enabled?: boolean | number; publish_status?: string; bot_role?: string; status?: string }>
+    }>('GET', '/org/actors', { signal })
   }
 
   async getControlState(
@@ -937,7 +1069,7 @@ export class OpsApiClient {
       pending_worker_tasks_next_cursor?: number | null
       pending_worker_tasks_has_more?: boolean
       pending_worker_tasks_total?: number
-    }>('GET', '/v3/agent/control-state', {
+    }>('GET', '/org/control-state', {
       query: {
         env_scope: this.envScope,
         tasks_after_id: tasksAfterId,
@@ -948,58 +1080,59 @@ export class OpsApiClient {
     return this.assertEnvScope(res) as typeof res
   }
 
-  async getMachineAuthStatus(woId: string, sinceRevision?: number, signal?: AbortSignal) {
-    return this.request<Record<string, unknown>>(
-      'GET',
-      `/v3/work-orders/${encodeURIComponent(woId)}/machine-auth/status`,
-      {
-        query: sinceRevision !== undefined ? { since_revision: sinceRevision } : undefined,
-        signal,
-      },
-    )
+  async listWorkers(signal?: AbortSignal) {
+    const res = await this.request<{
+      ok?: boolean
+      env_scope?: string
+      controller_id?: string
+      workers?: Array<Record<string, unknown>>
+    }>('GET', '/org/workers', { signal })
+    return this.assertEnvScope(res) as typeof res
   }
 
-  async getRunState(runId: string, signal?: AbortSignal) {
-    const res = await this.request<Record<string, unknown>>('GET', `/v3/agent/runs/${encodeURIComponent(runId)}`, {
-      query: { env_scope: this.envScope },
+  async getRunState(runOrInstanceId: string, signal?: AbortSignal) {
+    const res = await this.request<Record<string, unknown>>('GET', `/org/runs/${encodeURIComponent(runOrInstanceId)}`, {
       signal,
     })
     return this.assertEnvScope(res)
   }
 
-  // ---- Work Order Queries & Collaboration ----
+  // ---- Work Order Queries & Collaboration (Groups B, D, E) ----
 
   listPool(query: { q?: string; stage?: string } = {}, signal?: AbortSignal) {
-    return this.request<{ ok?: boolean; scope?: string; work_orders?: Array<Record<string, unknown>>; items?: Array<Record<string, unknown>> }>('GET', '/v3/work-orders/pool', {
+    return this.request<{ ok?: boolean; env_scope?: string; scope?: string; work_orders?: Array<Record<string, unknown>>; items?: Array<Record<string, unknown>> }>('GET', '/org/work-orders/pool', {
       query: { q: query.q ?? '', stage: query.stage ?? 'all' },
       signal,
     })
   }
 
   listMyQueue(q = '', signal?: AbortSignal) {
-    return this.request<{ ok?: boolean; scope?: string; work_orders?: Array<Record<string, unknown>>; items?: Array<Record<string, unknown>> }>('GET', '/v3/work-orders/my-queue', {
+    return this.request<{ ok?: boolean; env_scope?: string; scope?: string; work_orders?: Array<Record<string, unknown>>; items?: Array<Record<string, unknown>> }>('GET', '/org/work-orders/my-queue', {
       query: { q },
       signal,
     })
   }
 
   getWorkOrder(woId: string, afterSeq = 0, signal?: AbortSignal) {
-    return this.request<Record<string, unknown>>('GET', `/v3/work-orders/${encodeURIComponent(woId)}`, {
+    return this.request<Record<string, unknown>>('GET', `/org/work-orders/${encodeURIComponent(woId)}`, {
       query: { after_seq: afterSeq },
       signal,
     })
   }
 
   postMessage(woId: string, text: string, requestId?: string, signal?: AbortSignal) {
-    return this.request<Record<string, unknown>>('POST', `/v3/work-orders/${encodeURIComponent(woId)}/messages`, {
-      body: { text, channel_scope: 'machine', ...(requestId ? { request_id: requestId } : {}) },
+    return this.request<Record<string, unknown>>('POST', `/org/work-orders/${encodeURIComponent(woId)}/messages`, {
+      body: {
+        text,
+        format: 'markdown',
+        ...(requestId ? { request_id: requestId, operation_id: requestId } : {}),
+      },
       signal,
     })
   }
 
   reportHeartbeat(
-    runId: string,
-    payload: {
+    runIdOrPayload: string | {
       action_text?: string
       tool_name?: string
       target_name?: string
@@ -1007,14 +1140,28 @@ export class OpsApiClient {
       waiting_for?: string
       upload_progress?: OpsUploadProgress
     } = {},
-    signal?: AbortSignal,
+    payloadOrSignal?: {
+      action_text?: string
+      tool_name?: string
+      target_name?: string
+      activity_state?: WorkerActivityState
+      waiting_for?: string
+      upload_progress?: OpsUploadProgress
+    } | AbortSignal,
+    maybeSignal?: AbortSignal,
   ) {
-    return this.request<Record<string, unknown>>('POST', `/v3/agent/runs/${encodeURIComponent(runId)}/heartbeat`, {
+    const payload = typeof runIdOrPayload === 'string'
+      ? (payloadOrSignal && typeof payloadOrSignal === 'object' && !('aborted' in payloadOrSignal) ? payloadOrSignal : {})
+      : runIdOrPayload
+    const signal = typeof runIdOrPayload === 'string'
+      ? maybeSignal
+      : (payloadOrSignal && typeof payloadOrSignal === 'object' && 'aborted' in payloadOrSignal ? payloadOrSignal : undefined)
+    return this.request<Record<string, unknown>>('POST', '/org/heartbeat', {
       body: {
         action_text: (payload.action_text ?? '').slice(0, 400),
         tool_name: (payload.tool_name ?? 'DSH-Worker').slice(0, 80),
         target_name: (payload.target_name ?? '').slice(0, 200),
-        ...(payload.activity_state ? { activity_state: payload.activity_state } : {}),
+        activity_state: payload.activity_state ?? 'idle',
         ...(payload.waiting_for !== undefined ? { waiting_for: payload.waiting_for.slice(0, 80) } : {}),
         ...(payload.upload_progress ? { upload_progress: payload.upload_progress } : {}),
       },
@@ -1023,7 +1170,7 @@ export class OpsApiClient {
   }
 
   reportProgress(
-    runId: string,
+    woId: string,
     payload: {
       tool_name?: string
       target_name?: string
@@ -1031,23 +1178,26 @@ export class OpsApiClient {
       total?: number
       action_text?: string
       completed?: boolean
+      operation_id?: string
       division_version?: number
     },
     signal?: AbortSignal,
   ) {
-    return this.request<Record<string, unknown>>('POST', `/v3/agent/runs/${encodeURIComponent(runId)}/progress`, {
+    return this.request<Record<string, unknown>>('POST', `/org/work-orders/${encodeURIComponent(woId)}/progress`, {
       body: {
         tool_name: payload.tool_name ?? 'DSH-Worker',
         target_name: payload.target_name ?? '',
-        step: payload.step ?? null,
-        total: payload.total ?? null,
+        ...(payload.step !== undefined ? { step: payload.step } : {}),
+        ...(payload.total !== undefined ? { total: payload.total } : {}),
         action_text: payload.action_text ?? '',
         completed: payload.completed ?? false,
-        ...(payload.division_version !== undefined ? { division_version: payload.division_version } : {}),
+        ...(payload.operation_id ? { operation_id: payload.operation_id } : {}),
       },
       signal,
     })
   }
+
+  // ---- Group F: Streaming Chunk Upload, Proposals, Artifacts & Streaming Download via T ----
 
   initChunkUpload(
     woId: string,
@@ -1065,10 +1215,11 @@ export class OpsApiClient {
       expected_sha256?: string
       proposal_id?: string
       chunk_bytes?: number
+      operation_id?: string
     },
     signal?: AbortSignal,
   ) {
-    return this.request<Record<string, unknown>>('POST', `/v3/work-orders/${encodeURIComponent(woId)}/uploads/init`, {
+    return this.request<Record<string, unknown>>('POST', `/org/work-orders/${encodeURIComponent(woId)}/uploads/init`, {
       body: body as Record<string, unknown>,
       signal,
     })
@@ -1083,7 +1234,8 @@ export class OpsApiClient {
     bodyStream: ReadableStream<Uint8Array> | Uint8Array,
     signal?: AbortSignal,
   ): Promise<Record<string, unknown>> {
-    const url = this.buildUrl(`/v3/work-orders/${encodeURIComponent(woId)}/uploads/${encodeURIComponent(uploadId)}/part`, { offset })
+    const url = this.buildUrl(`/org/work-orders/${encodeURIComponent(woId)}/uploads/${encodeURIComponent(uploadId)}/part`, { offset })
+    this.onRequest?.('PUT', url)
     const timeout = AbortSignal.timeout(10 * 60_000)
     const mergedSignal = signal ? AbortSignal.any([signal, timeout]) : timeout
     const endInclusive = offset + partBytes - 1
@@ -1109,12 +1261,7 @@ export class OpsApiClient {
       }
     }
     if (!resp.ok) {
-      const detail = parsed.detail
-      if (detail && typeof detail === 'object') {
-        const d = detail as Record<string, unknown>
-        throw new OpsApiError(resp.status, String(d.code ?? 'http_error'), String(d.message ?? raw), d)
-      }
-      throw new OpsApiError(resp.status, String(parsed.code ?? 'http_error'), String(detail ?? parsed.message ?? raw), parsed)
+      throw this.parseErrorPayload(resp.status, raw, parsed)
     }
     return parsed
   }
@@ -1127,80 +1274,68 @@ export class OpsApiClient {
       note?: string
       post_to_chat?: boolean
       compare_label?: string
+      operation_id?: string
     } = {},
     signal?: AbortSignal,
   ) {
     return this.request<Record<string, unknown>>(
       'POST',
-      `/v3/work-orders/${encodeURIComponent(woId)}/uploads/${encodeURIComponent(uploadId)}/complete`,
-      { body: body as Record<string, unknown>, timeoutMs: 5 * 60_000, signal },
+      `/org/work-orders/${encodeURIComponent(woId)}/uploads/${encodeURIComponent(uploadId)}/complete`,
+      {
+        body: {
+          ...body,
+          operation_id: body.operation_id || `updone_${uploadId}`,
+        } as Record<string, unknown>,
+        timeoutMs: 5 * 60_000,
+        signal,
+      },
     )
   }
 
   cancelChunkUpload(woId: string, uploadId: string, signal?: AbortSignal) {
     return this.request<Record<string, unknown>>(
       'DELETE',
-      `/v3/work-orders/${encodeURIComponent(woId)}/uploads/${encodeURIComponent(uploadId)}`,
+      `/org/work-orders/${encodeURIComponent(woId)}/uploads/${encodeURIComponent(uploadId)}`,
       { signal },
     )
   }
 
-  /** Read-only query of upload approval proposals visible to the current scoped Worker (recent 50). */
+  /** Read-only query of upload approval proposals visible to the current scoped Worker via T. */
   listUploadProposals(woId: string, signal?: AbortSignal) {
     return this.request<{
       ok?: boolean
       proposals?: Array<Record<string, unknown>>
       data?: { proposals?: Array<Record<string, unknown>> }
-    }>('GET', `/v3/work-orders/${encodeURIComponent(woId)}/upload-proposals`, { signal })
+    }>('GET', `/org/work-orders/${encodeURIComponent(woId)}/upload-proposals`, { signal })
   }
 
-  /** Channel B: streaming multipart upload (`POST /v3/work-orders/{wo_id}/files`) for small/medium files. */
+  /** Unified onto T streaming chunked upload (`uploads/init -> PUT /part -> /complete`); ZERO direct M multipart call. */
   async uploadWorkOrderFileMultipart(
     woId: string,
     filePath: string,
     opts: { note?: string; category?: string; postToChat?: boolean; runId?: string } = {},
     signal?: AbortSignal,
   ): Promise<Record<string, unknown>> {
-    const name = basename(filePath)
-    const mime = guessMimeType(name)
-    const raw = await readFile(filePath)
-    const form = new FormData()
-    form.append('file', new Blob([raw], { type: mime }), name)
-    if (opts.note) form.append('note', opts.note)
-    if (opts.category) form.append('category', opts.category)
-    form.append('post_to_chat', String(opts.postToChat ?? true))
-    if (opts.runId) form.append('run_id', opts.runId)
-    const url = this.buildUrl(`/v3/work-orders/${encodeURIComponent(woId)}/files`)
-    const timeout = AbortSignal.timeout(5 * 60_000)
-    const mergedSignal = signal ? AbortSignal.any([signal, timeout]) : timeout
-    const resp = await this.fetchImpl(url, {
-      method: 'POST',
-      headers: this.headers(),
-      body: form,
-      signal: mergedSignal,
-    })
-    const text = await resp.text()
-    let parsed: Record<string, unknown> = {}
-    if (text) {
-      try { parsed = JSON.parse(text) as Record<string, unknown> } catch { parsed = { raw: text } }
-    }
-    if (!resp.ok) {
-      const detail = parsed.detail
-      if (detail && typeof detail === 'object') {
-        const d = detail as Record<string, unknown>
-        throw new OpsApiError(resp.status, String(d.code ?? 'http_error'), String(d.message ?? text), d)
-      }
-      throw new OpsApiError(resp.status, String(parsed.code ?? 'http_error'), String(detail ?? parsed.message ?? text), parsed)
-    }
-    return parsed
+    return this.uploadArtifact(
+      opts.runId ?? '',
+      filePath,
+      {
+        workOrderId: woId,
+        note: opts.note,
+        category: opts.category,
+        postToChat: opts.postToChat,
+        smallBase64LimitBytes: 0,
+      },
+      signal,
+    )
   }
 
   /**
-   * Uploads any local file or image (no size limit, including 1.3 GB+ raw images and `.pyccdcase` packages):
-   * - `total_bytes > smallBase64LimitBytes` (default 8 MiB) with `workOrderId`: uses Channel A (100 MiB streaming
-   *   chunked upload `uploads/init -> PUT /part?offset=... (3x retry) -> /complete` with constant ~4 MiB RAM,
-   *   streaming SHA-256 verification, real-time Agent card progress bar, and auto-cancel cleanup on fatal error).
-   * - `total_bytes <= smallBase64LimitBytes`: uses Channel C (`POST /v3/agent/runs/{run_id}/artifact`) with `post_to_chat`.
+   * Uploads any local file or image exclusively through T (no size limit, including >4 GiB approval proposals):
+   * - `total_bytes > smallBase64LimitBytes` (default 8 MiB) or `> 4 GiB` or resuming a `proposalId`: uses T streaming
+   *   chunked upload (`POST /org/work-orders/{wo}/uploads/init -> PUT /part?offset=... -> POST /complete`) with
+   *   server `received_bytes` resume, streaming SHA-256 verification, and 0-byte transfer prior to >4 GiB approval.
+   * - `total_bytes <= smallBase64LimitBytes`: uses T `POST /org/work-orders/{wo}/artifact` (with `workOrderId`).
    */
   async uploadArtifact(
     runId: string,
@@ -1228,6 +1363,8 @@ export class OpsApiClient {
       chunkBytes?: number
       /** Retries per failed part (default 3). */
       maxPartRetries?: number
+      /** Optional idempotency operation_id. */
+      operationId?: string
     } = {},
     signal?: AbortSignal,
   ) {
@@ -1235,6 +1372,10 @@ export class OpsApiClient {
     const initialSize = info.size
     if (initialSize <= 0) {
       throw new OpsApiError(422, 'empty_file', `待上传文件为空：${basename(filePath)}`)
+    }
+    const woId = (opts.workOrderId ?? '').trim()
+    if (!woId) {
+      throw new OpsApiError(400, 'invalid_parameters', '经 T 上传工单文件必须提供 workOrderId')
     }
     const name = basename(filePath)
     const stem = name.slice(0, name.length - extname(name).length) || name
@@ -1247,14 +1388,13 @@ export class OpsApiClient {
     const exceedsLargeThreshold = initialSize > largeFileThreshold
     const requiresProposalPreHash = exceedsLargeThreshold || Boolean(cleanProposalId)
 
-    if (opts.workOrderId && (initialSize > smallLimit || requiresProposalPreHash)) {
-      const woId = opts.workOrderId
+    if (initialSize > smallLimit || requiresProposalPreHash) {
       const requestedChunk = Math.max(256 * 1024, Math.min(256 * 1024 * 1024, opts.chunkBytes ?? DEFAULT_CHUNK_UPLOAD_BYTES))
       let totalBytes = initialSize
       let precomputedSha256: string | undefined
       let frozenMtimeMs: number | undefined
 
-      // 1.4.6 RC2 Item ②: For files > 4 GiB (or resuming an existing proposal_id), freeze snapshot & stream-compute exact size + SHA-256 BEFORE initChunkUpload!
+      // For files > 4 GiB (or resuming an existing proposal_id), freeze snapshot & stream-compute exact size + SHA-256 BEFORE initChunkUpload!
       if (requiresProposalPreHash) {
         const frozen = await freezeAndHashLocalFile(filePath)
         totalBytes = frozen.size
@@ -1295,6 +1435,7 @@ export class OpsApiClient {
             run_id: runId,
             ...(precomputedSha256 ? { expected_sha256: precomputedSha256 } : {}),
             ...(cleanProposalId ? { proposal_id: cleanProposalId } : {}),
+            ...(opts.operationId ? { operation_id: opts.operationId } : {}),
             chunk_bytes: requestedChunk,
           },
           signal,
@@ -1348,6 +1489,16 @@ export class OpsApiClient {
         throw error
       }
 
+      // If server already committed this upload session on resume, return the existing receipt without re-uploading.
+      if (String(initRes.status ?? '').toLowerCase() === 'committed') {
+        return {
+          ...initRes,
+          upload_channel: 'chunked',
+          total_bytes: totalBytes,
+          ...(cleanProposalId ? { proposal_id: cleanProposalId } : {}),
+        }
+      }
+
       const uploadId = String(initRes.upload_id ?? '').trim()
       if (!uploadId) {
         throw new OpsApiError(502, 'missing_upload_id', `uploads/init for ${woId} returned no upload_id`)
@@ -1357,13 +1508,17 @@ export class OpsApiClient {
         ? Math.trunc(rawServerChunk)
         : requestedChunk
       const maxRetries = Math.max(0, Math.trunc(opts.maxPartRetries ?? 3))
+      const rawReceived = Number(initRes.received_bytes ?? 0)
+      let offset = Number.isFinite(rawReceived) && rawReceived > 0 && rawReceived <= totalBytes
+        ? Math.trunc(rawReceived)
+        : 0
 
       try {
-        let offset = 0
         while (offset < totalBytes) {
           const partLen = Math.min(effChunkBytes, totalBytes - offset)
           const endInclusive = offset + partLen - 1
           let attempt = 0
+          let partResp: Record<string, unknown> = {}
           while (true) {
             try {
               const nodeStream = createReadStream(filePath, {
@@ -1372,10 +1527,9 @@ export class OpsApiClient {
                 highWaterMark: 4 * 1024 * 1024,
               })
               const webStream = Readable.toWeb(nodeStream) as unknown as ReadableStream<Uint8Array>
-              await this.uploadChunkPart(woId, uploadId, offset, totalBytes, partLen, webStream, signal)
+              partResp = await this.uploadChunkPart(woId, uploadId, offset, totalBytes, partLen, webStream, signal)
               break
             } catch (error) {
-              // Never retry non-transient auth/control/session errors or caller aborts
               const nonRetryable = signal?.aborted
                 || (error instanceof OpsApiError && (error.status === 400 || error.status === 401 || error.status === 403 || error.status === 404 || error.status === 409 || error.status === 422))
               if (nonRetryable || attempt >= maxRetries) throw error
@@ -1383,7 +1537,10 @@ export class OpsApiClient {
               await delay(Math.min(1000 * attempt, 5000), undefined, { signal }).catch(() => {})
             }
           }
-          offset += partLen
+          const serverReceived = Number(partResp.received_bytes)
+          offset = Number.isFinite(serverReceived) && serverReceived >= offset + partLen
+            ? Math.min(totalBytes, Math.trunc(serverReceived))
+            : offset + partLen
         }
         const sha256 = await computeFileSha256Streaming(filePath)
         if (precomputedSha256 && sha256 !== precomputedSha256) {
@@ -1402,25 +1559,38 @@ export class OpsApiClient {
             note: opts.note ?? '',
             post_to_chat: postToChat,
             compare_label: opts.compareLabel ?? stem,
+            operation_id: `updone_${uploadId}`,
           },
           signal,
         )
         return {
           ...completed,
           upload_channel: 'chunked',
+          upload_id: uploadId,
           total_bytes: totalBytes,
           sha256,
           ...(cleanProposalId ? { proposal_id: cleanProposalId } : {}),
         }
       } catch (error) {
-        await this.cancelChunkUpload(woId, uploadId).catch(() => {})
+        // Cancel on deterministic content integrity errors or explicit control halt; preserve resumable session on transient T outage/disconnect.
+        const shouldCancel = error instanceof OpsApiError && (
+          error.code === 'source_changed'
+          || error.code === 'control_halted'
+          || error.code === 'admin_override_stop'
+          || error.code === 'worker_stopped'
+          || error.status === 400
+          || error.status === 422
+        )
+        if (shouldCancel) {
+          await this.cancelChunkUpload(woId, uploadId).catch(() => {})
+        }
         throw error
       }
     }
 
     const raw = await readFile(filePath)
     const dataUrl = `data:${mime};base64,${raw.toString('base64')}`
-    return this.request<Record<string, unknown>>('POST', `/v3/agent/runs/${encodeURIComponent(runId)}/artifact`, {
+    return this.request<Record<string, unknown>>('POST', `/org/work-orders/${encodeURIComponent(woId)}/artifact`, {
       body: {
         filename: name,
         data_url: dataUrl,
@@ -1429,7 +1599,8 @@ export class OpsApiClient {
         compare_label: opts.compareLabel ?? stem,
         note: opts.note ?? '',
         post_to_chat: postToChat,
-        ...(opts.divisionVersion !== undefined ? { division_version: opts.divisionVersion } : {}),
+        ...(runId ? { run_id: runId } : {}),
+        ...(opts.operationId ? { operation_id: opts.operationId } : {}),
       },
       signal,
     })
@@ -1437,78 +1608,108 @@ export class OpsApiClient {
 
   updateSummary(
     woId: string,
-    fields: { verified_facts?: string; open_hypotheses?: string; blockers?: string; next_step?: string },
+    fields: {
+      verified_facts?: string
+      open_hypotheses?: string
+      blockers?: string
+      next_step?: string
+      expected_version?: number
+      expected_updated_at?: string
+      operation_id?: string
+    },
     signal?: AbortSignal,
   ) {
-    return this.request<Record<string, unknown>>('PATCH', `/v3/work-orders/${encodeURIComponent(woId)}/summary`, {
+    return this.request<Record<string, unknown>>('PATCH', `/org/work-orders/${encodeURIComponent(woId)}/summary`, {
       body: fields,
       signal,
     })
   }
 
-  // ---- Work-Order Checklist & Plan Items ----
+  // ---- Work-Order Checklist & Plan Items (Group D) ----
 
-  listChecklistItems(woId: string, signal?: AbortSignal) {
-    return this.request<Record<string, unknown>>('GET', `/v3/work-orders/${encodeURIComponent(woId)}/checklist-items`, {
+  listChecklistItems(woId: string, statusOrSignal?: string | AbortSignal, maybeSignal?: AbortSignal) {
+    const status = typeof statusOrSignal === 'string' ? statusOrSignal : ''
+    const signal = typeof statusOrSignal === 'string' ? maybeSignal : statusOrSignal
+    return this.request<Record<string, unknown>>('GET', `/org/work-orders/${encodeURIComponent(woId)}/checklist-items`, {
+      query: status ? { status } : undefined,
       signal,
     })
   }
 
-  createChecklistItem(woId: string, body: ChecklistItemCreatePayload, signal?: AbortSignal) {
-    return this.request<Record<string, unknown>>('POST', `/v3/work-orders/${encodeURIComponent(woId)}/checklist-items`, {
+  createChecklistItem(woId: string, body: ChecklistItemCreatePayload & { operation_id?: string }, signal?: AbortSignal) {
+    return this.request<Record<string, unknown>>('POST', `/org/work-orders/${encodeURIComponent(woId)}/checklist-items`, {
       body: body as unknown as Record<string, unknown>,
       signal,
     })
   }
 
-  updateChecklistItem(woId: string, itemId: string, body: ChecklistItemUpdatePayload, signal?: AbortSignal) {
+  updateChecklistItem(woId: string, itemId: string, body: ChecklistItemUpdatePayload & { operation_id?: string }, signal?: AbortSignal) {
     return this.request<Record<string, unknown>>(
       'PATCH',
-      `/v3/work-orders/${encodeURIComponent(woId)}/checklist-items/${encodeURIComponent(itemId)}`,
+      `/org/work-orders/${encodeURIComponent(woId)}/checklist-items/${encodeURIComponent(itemId)}`,
       { body: body as unknown as Record<string, unknown>, signal },
     )
   }
 
-  deleteChecklistItem(woId: string, itemId: string, signal?: AbortSignal) {
+  deleteChecklistItem(
+    woId: string,
+    itemId: string,
+    signalOrOpts?: AbortSignal | { signal?: AbortSignal; operationId?: string },
+  ) {
+    const opts = signalOrOpts && typeof signalOrOpts === 'object' && !('aborted' in signalOrOpts)
+      ? signalOrOpts
+      : { signal: signalOrOpts as AbortSignal | undefined }
     return this.request<Record<string, unknown>>(
       'DELETE',
-      `/v3/work-orders/${encodeURIComponent(woId)}/checklist-items/${encodeURIComponent(itemId)}`,
-      { signal },
+      `/org/work-orders/${encodeURIComponent(woId)}/checklist-items/${encodeURIComponent(itemId)}`,
+      {
+        headers: opts.operationId ? { 'X-Operation-Id': opts.operationId } : undefined,
+        signal: opts.signal,
+      },
     )
   }
 
   listPlanItems(woId: string, signal?: AbortSignal) {
-    return this.request<Record<string, unknown>>('GET', `/v3/work-orders/${encodeURIComponent(woId)}/plan-items`, {
+    return this.request<Record<string, unknown>>('GET', `/org/work-orders/${encodeURIComponent(woId)}/plan-items`, {
       signal,
     })
   }
 
-  createPlanItem(woId: string, body: PlanItemCreatePayload, signal?: AbortSignal) {
-    return this.request<Record<string, unknown>>('POST', `/v3/work-orders/${encodeURIComponent(woId)}/plan-items`, {
+  createPlanItem(woId: string, body: PlanItemCreatePayload & { operation_id?: string }, signal?: AbortSignal) {
+    return this.request<Record<string, unknown>>('POST', `/org/work-orders/${encodeURIComponent(woId)}/plan-items`, {
       body: body as unknown as Record<string, unknown>,
       signal,
     })
   }
 
-  updatePlanItem(woId: string, itemId: string, body: PlanItemUpdatePayload, signal?: AbortSignal) {
+  updatePlanItem(woId: string, itemId: string, body: PlanItemUpdatePayload & { operation_id?: string }, signal?: AbortSignal) {
     return this.request<Record<string, unknown>>(
       'PATCH',
-      `/v3/work-orders/${encodeURIComponent(woId)}/plan-items/${encodeURIComponent(itemId)}`,
+      `/org/work-orders/${encodeURIComponent(woId)}/plan-items/${encodeURIComponent(itemId)}`,
       { body: body as unknown as Record<string, unknown>, signal },
     )
   }
 
-  deletePlanItem(woId: string, itemId: string, signal?: AbortSignal) {
+  deletePlanItem(
+    woId: string,
+    itemId: string,
+    signalOrOpts?: AbortSignal | { signal?: AbortSignal; operationId?: string },
+  ) {
+    const opts = signalOrOpts && typeof signalOrOpts === 'object' && !('aborted' in signalOrOpts)
+      ? signalOrOpts
+      : { signal: signalOrOpts as AbortSignal | undefined }
     return this.request<Record<string, unknown>>(
       'DELETE',
-      `/v3/work-orders/${encodeURIComponent(woId)}/plan-items/${encodeURIComponent(itemId)}`,
-      { signal },
+      `/org/work-orders/${encodeURIComponent(woId)}/plan-items/${encodeURIComponent(itemId)}`,
+      {
+        headers: opts.operationId ? { 'X-Operation-Id': opts.operationId } : undefined,
+        signal: opts.signal,
+      },
     )
   }
 
   ackControl(
-    runId: string,
-    payload: {
+    runIdOrPayload: string | {
       status: 'paused' | 'stopped'
       done_summary?: string
       current_progress?: string
@@ -1518,9 +1719,34 @@ export class OpsApiClient {
       ask_division?: boolean
       command_id?: string
     },
-    signal?: AbortSignal,
+    payloadOrSignal?: {
+      status: 'paused' | 'stopped'
+      done_summary?: string
+      current_progress?: string
+      remaining_items?: string
+      blockers?: string
+      suggestion?: string
+      ask_division?: boolean
+      command_id?: string
+    } | AbortSignal,
+    maybeSignal?: AbortSignal,
   ) {
-    return this.request<Record<string, unknown>>('POST', `/v3/agent/runs/${encodeURIComponent(runId)}/ack`, {
+    const payload = typeof runIdOrPayload === 'string'
+      ? (payloadOrSignal as {
+        status: 'paused' | 'stopped'
+        done_summary?: string
+        current_progress?: string
+        remaining_items?: string
+        blockers?: string
+        suggestion?: string
+        ask_division?: boolean
+        command_id?: string
+      })
+      : runIdOrPayload
+    const signal = typeof runIdOrPayload === 'string'
+      ? maybeSignal
+      : (payloadOrSignal && typeof payloadOrSignal === 'object' && 'aborted' in payloadOrSignal ? payloadOrSignal : undefined)
+    return this.request<Record<string, unknown>>('POST', '/org/ack-control', {
       body: {
         status: payload.status,
         done_summary: payload.done_summary ?? '',
@@ -1536,13 +1762,13 @@ export class OpsApiClient {
   }
 
   downloadWorkOrderFile(woId: string, batchId: string, relPath?: string, signal?: AbortSignal) {
-    return this.downloadBytes(`/v3/work-orders/${encodeURIComponent(woId)}/files/${encodeURIComponent(batchId)}/download`, {
+    return this.downloadBytes(`/org/work-orders/${encodeURIComponent(woId)}/files/${encodeURIComponent(batchId)}/download`, {
       query: relPath ? { rel_path: relPath } : undefined,
       signal,
     })
   }
 
-  // ---- Scoped Worker Lease Dispatch, Context Archive & Closure Summary ----
+  // ---- Organization Worker Dispatch, Stop/Revoke, Context Archive & Closure Summary (Groups B & G) ----
 
   dispatchWorker(
     woId: string,
@@ -1556,23 +1782,25 @@ export class OpsApiClient {
       toolMode?: string
       reuseExisting?: boolean
       targetRunId?: string
+      targetInstanceId?: string
+      legacyLeaseId?: string
       templateId?: string
       templateRevision?: number
       initialTask?: boolean
     } = {},
     signal?: AbortSignal,
   ) {
-    return this.request<Record<string, unknown>>('POST', `/v3/work-orders/${encodeURIComponent(woId)}/dispatch-worker`, {
+    return this.request<Record<string, unknown>>('POST', `/org/work-orders/${encodeURIComponent(woId)}/dispatch-worker`, {
       body: {
         ...(opts.operationId ? { operation_id: opts.operationId } : {}),
         worker_suffix: opts.workerSuffix ?? '',
         worker_role: opts.workerRole ?? 'worker',
         task_scope: opts.taskScope ?? '',
         analysis_host: opts.analysisHost ?? this.analysisHost,
-        ttl_minutes: opts.ttlMinutes ?? 180,
-        tool_mode: opts.toolMode ?? 'toolkit_managed',
         reuse_existing: opts.reuseExisting ?? true,
         ...(opts.targetRunId ? { target_run_id: opts.targetRunId } : {}),
+        ...(opts.targetInstanceId ? { target_instance_id: opts.targetInstanceId } : {}),
+        ...(opts.legacyLeaseId ? { legacy_lease_id: opts.legacyLeaseId } : {}),
         ...(opts.templateId ? { template_id: opts.templateId } : {}),
         ...(opts.templateRevision !== undefined ? { template_revision: opts.templateRevision } : {}),
         ...(opts.initialTask !== undefined ? { initial_task: opts.initialTask } : {}),
@@ -1581,33 +1809,19 @@ export class OpsApiClient {
     })
   }
 
-  revokeWorker(woId: string, leaseId: string, reason = '', signal?: AbortSignal) {
+  stopWorker(targetId: string, reason = '', signal?: AbortSignal) {
     return this.request<Record<string, unknown>>(
       'POST',
-      `/v3/work-orders/${encodeURIComponent(woId)}/workers/${encodeURIComponent(leaseId)}/revoke`,
+      `/org/workers/${encodeURIComponent(targetId)}/stop`,
       { body: { reason }, signal },
     )
   }
 
-  renewWorker(
-    woId: string,
-    leaseId: string,
-    extendMinutes = 180,
-    signalOrOpts?: AbortSignal | { operationId?: string; signal?: AbortSignal },
-  ) {
-    const opts = signalOrOpts && typeof signalOrOpts === 'object' && !('aborted' in signalOrOpts)
-      ? signalOrOpts
-      : { signal: signalOrOpts as AbortSignal | undefined }
+  revokeWorker(woId: string, targetId: string, reason = '', signal?: AbortSignal) {
     return this.request<Record<string, unknown>>(
       'POST',
-      `/v3/work-orders/${encodeURIComponent(woId)}/workers/${encodeURIComponent(leaseId)}/renew`,
-      {
-        body: {
-          ...(opts.operationId ? { operation_id: opts.operationId } : {}),
-          extend_minutes: Math.max(10, Math.min(1440, Math.trunc(extendMinutes))),
-        },
-        signal: opts.signal,
-      },
+      `/org/work-orders/${encodeURIComponent(woId)}/workers/${encodeURIComponent(targetId)}/revoke`,
+      { body: { reason }, signal },
     )
   }
 
@@ -1620,10 +1834,11 @@ export class OpsApiClient {
       worker_context_json?: Record<string, unknown>
       worker_context_markdown?: string
       run_id?: string
+      operation_id?: string
     },
     signal?: AbortSignal,
   ) {
-    return this.request<Record<string, unknown>>('POST', `/v3/work-orders/${encodeURIComponent(woId)}/worker-context`, {
+    return this.request<Record<string, unknown>>('POST', `/org/work-orders/${encodeURIComponent(woId)}/worker-context`, {
       body: {
         checkpoint_reason: payload.checkpoint_reason || 'hold',
         worker_session_id: payload.worker_session_id,
@@ -1631,13 +1846,14 @@ export class OpsApiClient {
         worker_context_json: payload.worker_context_json ?? {},
         worker_context_markdown: payload.worker_context_markdown ?? '',
         run_id: payload.run_id ?? '',
+        ...(payload.operation_id ? { operation_id: payload.operation_id } : {}),
       },
       signal,
     })
   }
 
   getWorkerContext(woId: string, includeContent = true, signal?: AbortSignal) {
-    return this.request<Record<string, unknown>>('GET', `/v3/work-orders/${encodeURIComponent(woId)}/worker-context`, {
+    return this.request<Record<string, unknown>>('GET', `/org/work-orders/${encodeURIComponent(woId)}/worker-context`, {
       query: { include_content: includeContent ? 'true' : 'false' },
       signal,
     })
@@ -1654,12 +1870,14 @@ export class OpsApiClient {
       worker_context_json?: Record<string, unknown>
       worker_context_markdown?: string
       run_id?: string
+      work_order_id?: string
+      operation_id?: string
     },
     signal?: AbortSignal,
   ) {
     const path = woOrJobId.startsWith('arc-')
-      ? `/v3/archive/jobs/${encodeURIComponent(woOrJobId)}/knowledge-summary`
-      : `/v3/work-orders/${encodeURIComponent(woOrJobId)}/knowledge-summary`
+      ? `/org/archive/jobs/${encodeURIComponent(woOrJobId)}/knowledge-summary`
+      : `/org/work-orders/${encodeURIComponent(woOrJobId)}/knowledge-summary`
     return this.request<Record<string, unknown>>('POST', path, {
       body: {
         title: payload.title ?? '',
@@ -1670,46 +1888,41 @@ export class OpsApiClient {
         ...(payload.worker_context_json ? { worker_context_json: payload.worker_context_json } : {}),
         worker_context_markdown: payload.worker_context_markdown ?? '',
         run_id: payload.run_id ?? '',
+        ...(payload.work_order_id ? { work_order_id: payload.work_order_id } : {}),
+        ...(payload.operation_id ? { operation_id: payload.operation_id } : {}),
       },
       signal,
     })
   }
 
   getArchiveOverview(signal?: AbortSignal) {
-    return this.request<Record<string, unknown>>('GET', '/v3/archive/overview', { signal })
+    return this.request<Record<string, unknown>>('GET', '/org/archive/overview', { signal })
   }
 
-  // ---- v1.1 Lease-Authenticated Agent MCP JSON-RPC Channel ----
+  // ---- Group H: Direct JSON-RPC 2.0 Agent Center T MCP Channel (`POST /mcp`) ----
 
   /**
-   * Sends a single JSON-RPC 2.0 MCP request through M's lease-verified Worker proxy:
-   * `POST /v3/work-orders/{wo_id}/runs/{run_id}/agent-mcp`.
-   * Path parameters (`woId`, `runId`) MUST come solely from verified local lease records (never model input),
-   * and this client MUST carry only the Worker's scoped `opsworker_...` token (never master or personal credentials).
+   * Sends a single JSON-RPC 2.0 MCP request directly to Agent Center T (`POST /personal-assistant/center/v1/mcp`)
+   * authenticated with the Worker's own independent Bearer token (`worker_token`).
    */
   async callAgentMcp(
-    woId: string,
-    runId: string,
+    _woId: string,
+    _runId: string,
     rpc: AgentMcpRpcRequest,
     signal?: AbortSignal,
   ): Promise<AgentMcpRpcResponse> {
-    if (!woId.trim() || !runId.trim()) {
-      throw new OpsApiError(400, 'invalid_binding_path', 'agent-mcp requires verified local work_order_id and run_id')
-    }
     if (!this.token) {
-      throw new OpsApiError(401, 'auth_expired', 'agent-mcp requires an active scoped worker lease token')
+      throw new OpsApiError(401, 'auth', 'T MCP 通道需要有效的独立 Worker Bearer 凭据')
     }
-    const path = `/v3/work-orders/${encodeURIComponent(woId)}/runs/${encodeURIComponent(runId)}/agent-mcp`
-    return this.request<AgentMcpRpcResponse & Record<string, unknown>>('POST', path, {
+    return this.request<AgentMcpRpcResponse & Record<string, unknown>>('POST', '/mcp', {
       body: rpc,
       signal,
     })
   }
 
   /**
-   * Invokes an L1 MCP tool (`get_task`, `claim_task`, `get_context`, `hub_catalog`, `hub_describe`, `hub_execute`,
-   * `finish_task`, `lookup_operation`) over `POST /v3/work-orders/{wo_id}/runs/{run_id}/agent-mcp` and unwraps
-   * the JSON-encoded text content and business error envelope.
+   * Invokes an MCP tool (`get_task`, `claim_task`, `get_context`, `hub_catalog`, `hub_describe`, `hub_execute`,
+   * `finish_task`, `lookup_operation`) directly over T's `POST /mcp` and unwraps JSON text & error envelopes.
    */
   async callAgentMcpTool<T extends Record<string, unknown> = Record<string, unknown>>(
     woId: string,
@@ -1739,7 +1952,7 @@ export class OpsApiClient {
       throw new OpsApiError(
         httpStatus === 202 ? 202 : 502,
         'unconfirmed_response',
-        `MCP tool ${toolName} returned empty, truncated, or unconfirmed proxy response (HTTP ${httpStatus})`,
+        `MCP tool ${toolName} returned empty, truncated, or unconfirmed response (HTTP ${httpStatus})`,
         rpcResp,
       )
     }
@@ -1756,6 +1969,7 @@ export class OpsApiClient {
     const firstText = Array.isArray(result.content)
       ? result.content.find(c => c && typeof c === 'object' && typeof c.text === 'string')?.text
       : undefined
+    const resultObj = result as Record<string, unknown>
     if (typeof firstText === 'string' && firstText.trim()) {
       try {
         const parsed = JSON.parse(firstText)
@@ -1768,12 +1982,14 @@ export class OpsApiClient {
           { raw: firstText.slice(0, 240) },
         )
       }
+    } else if (resultObj.structuredContent && typeof resultObj.structuredContent === 'object' && !Array.isArray(resultObj.structuredContent)) {
+      payload = resultObj.structuredContent as Record<string, unknown>
     } else if (result && typeof result === 'object') {
-      payload = result as Record<string, unknown>
+      payload = resultObj
     }
 
     if (result.isError === true || payload.ok === false) {
-      const code = String(payload.code ?? 'mcp_tool_error').trim()
+      const code = String(payload.code ?? payload.error ?? 'mcp_tool_error').trim()
       const msg = String(payload.message ?? payload.raw ?? `MCP tool ${toolName} failed (${code})`)
       const status = mapMcpErrorCodeToStatus(code)
       throw new OpsApiError(status, code, msg, payload)
@@ -1866,34 +2082,101 @@ export class OpsApiClient {
     return this.callAgentMcpTool<AgentMcpLookupOperationResult>(woId, runId, 'lookup_operation', args, signal)
   }
 
-  // ---- F2 Field Machine Read-Only Tools (Legacy v3.1.0 Path) ----
+  // ---- Group I: Directed T Event Stream (`/events/stream`) & Poll/ACK (`/events`) ----
 
-  async callF2(action: F2Action, args: Record<string, unknown>, signal?: AbortSignal): Promise<Record<string, unknown>> {
-    if (this.envScope !== 'prod' || !this.baseUrl.startsWith('https://')) {
-      throw new OpsApiError(
-        403,
-        'secure_production_transport_required',
-        'F2 field machine tools strictly require envScope=prod over https://',
-      )
-    }
-    return this.request<Record<string, unknown>>('POST', `/v3/f2/${action}`, { body: args, signal })
+  async pollEvents(
+    opts: {
+      afterId?: number
+      limit?: number
+      includeAcked?: boolean
+      waitMs?: number
+      signal?: AbortSignal
+    } = {},
+  ) {
+    const afterId = typeof opts.afterId === 'number' && Number.isFinite(opts.afterId) && opts.afterId >= 0
+      ? Math.trunc(opts.afterId)
+      : 0
+    const limit = typeof opts.limit === 'number' && Number.isFinite(opts.limit)
+      ? Math.max(1, Math.min(100, Math.trunc(opts.limit)))
+      : 50
+    const waitMs = typeof opts.waitMs === 'number' && Number.isFinite(opts.waitMs)
+      ? Math.max(0, Math.min(25_000, Math.trunc(opts.waitMs)))
+      : 0
+    const res = await this.request<{
+      ok?: boolean
+      env_scope?: string
+      target_kind?: string
+      target_id?: string
+      events?: TOrgEvent[]
+      next_after_id?: number
+    }>('POST', '/events', {
+      body: {
+        action: 'poll',
+        after_id: afterId,
+        limit,
+        ...(opts.includeAcked ? { include_acked: true } : {}),
+        ...(waitMs > 0 ? { wait_ms: waitMs } : {}),
+      },
+      timeoutMs: Math.max(this.timeoutMs, waitMs + 10_000),
+      signal: opts.signal,
+    })
+    return this.assertEnvScope(res) as typeof res
   }
 
-  // ---- Streaming: SSE (/v3/agent/stream) & WebSocket (/bots/ws) ----
+  ackEvent(eventId: string, taskRef?: string, signal?: AbortSignal) {
+    return this.request<{
+      ok?: boolean
+      event_id?: string
+      task_ref?: string
+      acked?: number
+      status?: string
+    }>('POST', '/events', {
+      body: {
+        action: 'ack',
+        event_id: eventId,
+        ...(taskRef ? { task_ref: taskRef } : {}),
+      },
+      signal,
+    })
+  }
 
+  /**
+   * Streams directed SSE events from T (`GET /events/stream`) with `Last-Event-ID` cursor resume.
+   * Works for both the Controller Bearer token and each independent Organization Worker Bearer token.
+   */
   async streamAgentEvents(
-    lastEventId: number,
+    afterId: number,
     signal: AbortSignal,
     onEvent: (envelope: ControlEventEnvelope) => void | Promise<void>,
+    opts: { heartbeatSec?: number; maxDurationSec?: number } = {},
   ): Promise<void> {
-    const url = this.buildUrl('/v3/agent/stream', { env_scope: this.envScope, last_event_id: lastEventId })
+    const safeAfter = Number.isFinite(afterId) && afterId > 0 ? Math.trunc(afterId) : 0
+    const url = this.buildUrl('/events/stream', {
+      after_id: safeAfter,
+      heartbeat_sec: opts.heartbeatSec ?? 15,
+      max_duration_sec: opts.maxDurationSec ?? 300,
+    })
+    this.onRequest?.('GET', url)
     const resp = await this.fetchImpl(url, {
       method: 'GET',
-      headers: this.headers({ Accept: 'text/event-stream' }),
+      headers: this.headers({
+        Accept: 'text/event-stream',
+        ...(safeAfter > 0 ? { 'Last-Event-ID': String(safeAfter) } : {}),
+      }),
       signal,
     })
     if (!resp.ok || !resp.body) {
       const raw = await resp.text().catch(() => '')
+      let parsed: Record<string, unknown> = {}
+      if (raw.trim()) {
+        try {
+          const j = JSON.parse(raw)
+          if (j && typeof j === 'object') parsed = j as Record<string, unknown>
+        } catch { /* ignore */ }
+      }
+      if (parsed.error || parsed.code) {
+        throw this.parseErrorPayload(resp.status || 502, raw, parsed)
+      }
       throw new OpsApiError(resp.status || 502, 'sse_connect_failed', raw || `SSE HTTP ${resp.status}`)
     }
     const reader = resp.body.getReader()
@@ -1922,91 +2205,5 @@ export class OpsApiClient {
     } finally {
       reader.releaseLock()
     }
-  }
-
-  /**
-   * Maintains a lightweight WebSocket connection to `/bots/ws` for live green online presence
-   * and durable `bot_event_outbox` replay (`last_event_id`). Resolves when closed or aborted.
-   */
-  connectBotWs(lastEventId: number, signal: AbortSignal, handlers: BotWsHandlers): Promise<void> {
-    const wsUrl = `${this.baseUrl.replace(/^http/i, 'ws')}/bots/ws`
-    return new Promise<void>((resolve, reject) => {
-      if (signal.aborted) { resolve(); return }
-      const WsCtor = this.webSocketImpl
-      const ws = new WsCtor(wsUrl)
-      let settled = false
-      let pingTimer: ReturnType<typeof setInterval> | undefined
-
-      const cleanup = () => {
-        if (pingTimer) { clearInterval(pingTimer); pingTimer = undefined }
-        signal.removeEventListener('abort', onAbort)
-      }
-      const finish = (err?: Error) => {
-        if (settled) return
-        settled = true
-        cleanup()
-        if (err) reject(err)
-        else resolve()
-      }
-      const onAbort = () => {
-        try { ws.close(1000, 'shutdown') } catch { /* ignore */ }
-        finish()
-      }
-      signal.addEventListener('abort', onAbort, { once: true })
-
-      ws.addEventListener('open', () => {
-        ws.send(JSON.stringify({ type: 'auth', token: this.token, last_event_id: lastEventId }))
-        pingTimer = setInterval(() => {
-          if (ws.readyState === ws.OPEN) {
-            try { ws.send(JSON.stringify({ type: 'ping' })) } catch { /* ignore */ }
-          }
-        }, this.wsPingIntervalMs)
-      })
-
-      ws.addEventListener('message', async (ev) => {
-        try {
-          const text = typeof ev.data === 'string' ? ev.data : String(ev.data)
-          const msg = JSON.parse(text) as Record<string, unknown>
-          const mtype = String(msg.type ?? '')
-          if (mtype === 'ping') {
-            if (ws.readyState === ws.OPEN) ws.send(JSON.stringify({ type: 'pong', ts: new Date().toISOString() }))
-            return
-          }
-          if (mtype === 'auth_ok') {
-            handlers.onAuthOk?.({
-              botId: String(msg.bot_id ?? ''),
-              displayName: String(msg.display_name ?? ''),
-              publishStatus: String(msg.publish_status ?? ''),
-            })
-            return
-          }
-          if (mtype === 'auth_error') {
-            const err = new OpsApiError(403, String(msg.error ?? 'auth_error'), String(msg.message ?? 'WebSocket auth failed'))
-            try { ws.close(4003, 'auth_error') } catch { /* ignore */ }
-            finish(err)
-            return
-          }
-          if (mtype === 'event') {
-            await handlers.onEvent({
-              eventId: Number(msg.event_id ?? 0) || 0,
-              event: String(msg.event ?? ''),
-              sandbox: Boolean(msg.sandbox),
-              data: msg.data && typeof msg.data === 'object' ? (msg.data as Record<string, unknown>) : {},
-            })
-          }
-        } catch {
-          // Ignore malformed non-JSON frames rather than crashing the connection.
-        }
-      })
-
-      ws.addEventListener('error', () => {
-        if (!signal.aborted) finish(new OpsApiError(502, 'ws_error', `WebSocket error on ${wsUrl}`))
-      })
-
-      ws.addEventListener('close', (ev) => {
-        handlers.onClose?.(ev.code, ev.reason)
-        finish()
-      })
-    })
   }
 }
