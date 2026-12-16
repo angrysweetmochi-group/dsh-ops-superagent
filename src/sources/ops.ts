@@ -36,7 +36,7 @@ import {
   type WorkerActivityState,
 } from '../ops/client.ts'
 import type { ContextArchiver } from '../ops/context-archive.ts'
-import { isLeaseBindingReady, leaseKeyOf, resolveBindingStatus, type InternalBindingStatus, type WorkerLeaseManager } from '../ops/leases.ts'
+import { isLeaseBindingReady, leaseKeyOf, type InternalBindingStatus, type WorkerLeaseManager } from '../ops/leases.ts'
 import { parseHoldObject, WorkerMcpSessionManager } from '../ops/worker-mcp.ts'
 import { health, sourceContext, type SourceContext } from './host.ts'
 import type { SourceKind } from './kind.ts'
@@ -332,6 +332,118 @@ export class OpsWorkOrderController {
 
   constructor(private readonly host: OpsControllerHost) {
     this.workerMcp = host.workerMcp ?? new WorkerMcpSessionManager(host.store, host.leases)
+    if (typeof host.leases.onInstanceRekeyed === 'function') {
+      host.leases.onInstanceRekeyed((oldKey, newKey) => this.rekeyControllerState(oldKey, newKey))
+    }
+  }
+
+  /** Keeps controller & MCP in-memory per-instance state synced when a placeholder/legacy key is re-indexed to a bound key. */
+  private rekeyControllerState(oldKey: string, newKey: string): void {
+    if (!oldKey || !newKey || oldKey === newKey) return
+    const holdSig = this.activeHolds.get(oldKey)
+    if (holdSig !== undefined) {
+      if (!this.activeHolds.has(newKey)) this.activeHolds.set(newKey, holdSig)
+      this.activeHolds.delete(oldKey)
+    }
+    const oldPrefix = `${oldKey}:`
+    for (const k of [...this.deliveredMentionKeys]) {
+      if (k.startsWith(oldPrefix)) {
+        this.deliveredMentionKeys.add(`${newKey}:${k.slice(oldPrefix.length)}`)
+        this.deliveredMentionKeys.delete(k)
+      }
+    }
+    this.workerMcp.rekeyInstance(oldKey, newKey)
+  }
+
+  /**
+   * Idempotently ensures a newly bound v1.1 instance (`pending_bind -> bound` or `legacy -> bound`)
+   * has a valid standby Ticket and workspace directory on disk BEFORE draining early/pending Center tasks.
+   * Re-entering for an already-provisioned Ticket is a safe no-op (never creates a second workspace or starts the model).
+   */
+  private async ensureStandbyWorkspaceForBoundLease(instanceKey: string, signal?: AbortSignal): Promise<void> {
+    const lease = this.host.leases.getByInstanceKey(instanceKey)
+    if (!lease || lease.workerRole !== 'worker' || lease.protocolMode !== 'v1.1' || !isLeaseBindingReady(lease)) return
+    if (lease.status !== 'active' && lease.status !== 'paused') return
+
+    const existingTicket = lease.ticketId && this.host.store.tickets
+      ? this.host.store.tickets.get(lease.ticketId)
+      : undefined
+    if (existingTicket) {
+      if (existingTicket.execution?.directory) {
+        await mkdir(existingTicket.execution.directory, { recursive: true }).catch(() => {})
+      }
+      this.host.leases.bindTicket(lease.woId, existingTicket.id, 'work', instanceKey)
+      return
+    }
+
+    if (typeof this.host.engine?.dispatchDirect !== 'function') return
+
+    const envScope = lease.envScope ?? this.envScope()
+    const woId = lease.woId
+    let resolvedFolderKey = ''
+    let resolvedTitle = woId
+    if (lease.workerToken) {
+      try {
+        const initDetail = await this.host.leases.clientForInstance(instanceKey).getWorkOrder(woId, 0, signal)
+        const initWo = (initDetail.work_order && typeof initDetail.work_order === 'object' ? initDetail.work_order : initDetail) as Record<string, unknown>
+        const serverFolderKey = String(initWo.folder_key ?? initDetail.folder_key ?? '').trim()
+        if (serverFolderKey) resolvedFolderKey = serverFolderKey
+        const serverTitle = String(initWo.issue_title ?? initDetail.issue_title ?? '').trim()
+        if (serverTitle) resolvedTitle = serverTitle
+        const initMsgs = Array.isArray(initWo.messages)
+          ? (initWo.messages as Array<Record<string, unknown>>)
+          : Array.isArray(initDetail.messages)
+            ? (initDetail.messages as Array<Record<string, unknown>>)
+            : []
+        const initMaxSeq = initMsgs.reduce((acc, m) => Math.max(acc, Number(m.seq ?? 0) || 0), 0)
+        if (initMaxSeq > 0 && initMaxSeq > this.lastSeqOf(instanceKey, woId)) {
+          this.setLastSeq(instanceKey, woId, initMaxSeq)
+        }
+      } catch { /* Fall back cleanly to woId when offline/minimal detail mock. */ }
+    }
+
+    const otherInstancesOnWo = this.host.leases.listByWo(woId, envScope).filter(r => leaseKeyOf(r) !== instanceKey).length
+    const baseFolder = resolveWorkOrderFolderName(resolvedFolderKey, woId)
+    const folderName = otherInstancesOnWo > 0
+      ? `${baseFolder}__${lease.workerSuffix || lease.instanceId || 'W2'}`
+      : baseFolder
+    const triggerId = key('ops', 'dispatch', woId, lease.instanceId || lease.workerActorId || lease.workerSuffix || 'W1')
+    const trigger = this.buildTrigger(
+      triggerId,
+      woId,
+      'ops-platform',
+      true,
+      buildInitialIntakePrompt(woId, resolvedTitle),
+      new Date().toISOString(),
+      {
+        dispatch: true,
+        standby: true,
+        ...(lease.workerSuffix ? { workerSuffix: lease.workerSuffix } : {}),
+        ...(lease.instanceId ? { instanceId: lease.instanceId } : {}),
+      },
+    )
+    const ticket = this.host.engine.dispatchDirect(trigger, {
+      title: (otherInstancesOnWo > 0 ? `${woId} #${lease.workerSuffix} ${resolvedTitle}` : `${woId} ${resolvedTitle}`).trim().slice(0, 200),
+      scope: otherInstancesOnWo > 0 ? `${woId}:${lease.workerSuffix}` : woId,
+      worktreeName: folderName,
+      exactDirectory: true,
+      standby: true,
+    })
+    if (ticket.execution?.directory) {
+      await mkdir(ticket.execution.directory, { recursive: true }).catch(() => {})
+    }
+    const latest = this.host.leases.getByInstanceKey(instanceKey)
+    if (latest) {
+      if (latest.ticketId !== ticket.id) {
+        this.host.leases.save({ ...latest, ticketId: ticket.id, updatedAt: new Date().toISOString() })
+      } else {
+        this.host.leases.bindTicket(woId, ticket.id, 'work', instanceKey)
+      }
+    }
+    await this.sendHeartbeatByKey(instanceKey, 'DSH Worker 中心绑定已就绪，等待中心任务派发', 'DSH-Worker', woId, signal, {
+      activityState: 'standby',
+      waitingFor: '',
+    }).catch(() => {})
   }
 
   /** Checks whether `commandId` has been confirmed ACKed by M (21-02: never true after failed ACK). */
@@ -1136,82 +1248,138 @@ export class OpsWorkOrderController {
     snapshots: ReadonlyArray<ControlStateWorkerHold>,
     envScope: EnvScope,
     signal?: AbortSignal,
-  ): Promise<void> {
+  ): Promise<string[]> {
+    const newlyBoundKeys: string[] = []
     for (const wh of snapshots) {
       if (!wh || typeof wh !== 'object') continue
       const snapEnv = String(wh.env_scope ?? envScope).trim().toLowerCase()
       if (snapEnv && snapEnv !== envScope) continue
       const woId = String(wh.work_order_id ?? '').trim()
       if (!woId) continue
-      const matched = this.host.leases.findInstance({
+      const snapInstId = String(wh.instance_id ?? '').trim()
+      const snapActorId = String(wh.actor_id ?? '').trim()
+      const snapRunId = String(wh.run_id ?? '').trim()
+      const snapLeaseId = String(wh.lease_id ?? '').trim()
+      const snapControllerId = String(wh.controller_id ?? '').trim()
+      const snapBindRev = typeof wh.binding_revision === 'number' && Number.isFinite(wh.binding_revision)
+        ? Math.trunc(wh.binding_revision)
+        : undefined
+
+      let matched = this.host.leases.findInstance({
         envScope,
         woId,
-        instanceId: String(wh.instance_id ?? '').trim() || undefined,
-        actorId: String(wh.actor_id ?? '').trim() || undefined,
-        runId: String(wh.run_id ?? '').trim() || undefined,
-        leaseId: String(wh.lease_id ?? '').trim() || undefined,
+        instanceId: snapInstId || undefined,
+        actorId: snapActorId || undefined,
+        runId: snapRunId || undefined,
+        leaseId: snapLeaseId || undefined,
       })
+      if (!matched) {
+        // Strictly ONLY for an existing unbound/legacy placeholder record (`!row.instanceId`) whose full
+        // invariant identity `(envScope, woId, actorId, runId, leaseId[, controllerId][, bindingRevision])`
+        // matches uniquely — NEVER guesses by suffix (`W1`) or alters an already-bound instance's ownership!
+        matched = this.host.leases.findUniqueUnboundMatch({
+          envScope,
+          woId,
+          actorId: snapActorId || undefined,
+          controllerId: snapControllerId || undefined,
+          runId: snapRunId || undefined,
+          leaseId: snapLeaseId || undefined,
+          bindingRevision: snapBindRev,
+          strictBindingRevision: true,
+        })
+      }
       if (!matched) continue
 
       // Step 2 (v1.2 §2): Strictly verify full invariant identity BEFORE touching versions or holds!
       // NEVER write an older page's `lease_revision`, `run_revision`, or `hold` onto a newer instance!
       if (!this.matchesInvariantIdentity(matched, wh)) continue
 
-      const instKey = leaseKeyOf(matched)
-      await this.withInstanceLock(instKey, async () => {
-        const current = this.host.leases.getByInstanceKey(instKey)
+      const oldInstKey = leaseKeyOf(matched)
+      let activeInstKey = oldInstKey
+      let becameBoundReady = false
+      await this.withInstanceLock(oldInstKey, async () => {
+        const current = this.host.leases.getByInstanceKey(oldInstKey)
         if (!current || !this.matchesInvariantIdentity(current, wh)) return
 
         const snapRunRev = typeof wh.run_revision === 'number' && Number.isFinite(wh.run_revision) ? Math.trunc(wh.run_revision) : undefined
         const snapLeaseRev = typeof wh.lease_revision === 'number' && Number.isFinite(wh.lease_revision) ? Math.trunc(wh.lease_revision) : undefined
         const snapHoldRev = typeof wh.hold_revision === 'number' && Number.isFinite(wh.hold_revision) ? Math.trunc(wh.hold_revision) : undefined
+        const snapTemplateRev = typeof wh.template_revision === 'number' && Number.isFinite(wh.template_revision) ? Math.trunc(wh.template_revision) : undefined
+        const snapPolicyRev = typeof wh.policy_revision === 'number' && Number.isFinite(wh.policy_revision) ? Math.trunc(wh.policy_revision) : undefined
 
         // Never downgrade versions from an older page
         if (snapRunRev !== undefined && current.runRevision !== undefined && snapRunRev < current.runRevision) return
         if (snapLeaseRev !== undefined && current.leaseRevision !== undefined && snapLeaseRev < current.leaseRevision) return
 
-        const patch: Parameters<WorkerLeaseManager['updateControlStateByKey']>[1] = {}
-        if (snapRunRev !== undefined && (current.runRevision === undefined || snapRunRev > current.runRevision)) {
-          patch.runRevision = snapRunRev
-        }
-        if (snapLeaseRev !== undefined && (current.leaseRevision === undefined || snapLeaseRev > current.leaseRevision)) {
-          patch.leaseRevision = snapLeaseRev
-        }
-        if (wh.controller_id && !current.controllerId) {
-          patch.controllerId = String(wh.controller_id).trim()
-        }
-        if (wh.center_bind_status !== undefined) {
-          const resolvedBind = resolveBindingStatus({
-            centerBindStatusRaw: wh.center_bind_status,
-            instanceId: current.instanceId,
-            hasV11Metadata: true,
-          })
-          patch.centerBindStatus = resolvedBind.centerBindStatus
-          patch.bindingStatus = resolvedBind.bindingStatus
+        let effective = current
+        const hasBindingMeta = Boolean(
+          wh.center_bind_status !== undefined
+          || snapInstId
+          || wh.agent_id
+          || wh.controller_id
+          || wh.protocol_version
+          || wh.template_id
+          || snapTemplateRev !== undefined
+          || snapPolicyRev !== undefined
+          || snapBindRev !== undefined
+          || snapRunRev !== undefined
+          || snapLeaseRev !== undefined,
+        )
+        if (hasBindingMeta) {
+          let bindRes: ReturnType<WorkerLeaseManager['applyAuthoritativeBinding']>
+          try {
+            bindRes = this.host.leases.applyAuthoritativeBinding(oldInstKey, {
+              envScope,
+              woId,
+              actorId: snapActorId || undefined,
+              controllerId: snapControllerId || undefined,
+              runId: snapRunId || undefined,
+              leaseId: snapLeaseId || undefined,
+              instanceId: snapInstId || undefined,
+              agentId: String(wh.agent_id ?? '').trim() || undefined,
+              templateId: String(wh.template_id ?? '').trim() || undefined,
+              templateRevision: snapTemplateRev,
+              bindingRevision: snapBindRev,
+              policyRevision: snapPolicyRev,
+              runRevision: snapRunRev,
+              leaseRevision: snapLeaseRev,
+              protocolVersion: String(wh.protocol_version ?? '').trim() || undefined,
+              centerBindStatusRaw: wh.center_bind_status,
+            })
+          } catch (error) {
+            if (error instanceof OpsApiError && error.code === 'stale_binding') return
+            throw error
+          }
+          if (!bindRes) return
+          effective = bindRes.lease
+          activeInstKey = bindRes.newKey
+          if (bindRes.rekeyed) {
+            this.workerMcp.invalidateInstance(activeInstKey)
+          }
+          becameBoundReady = bindRes.becameBoundReady || (bindRes.rekeyed && isLeaseBindingReady(effective))
         }
 
         const runStatus = String(wh.run_status ?? '').trim().toLowerCase()
-        if (runStatus === 'paused' && current.status === 'active') {
-          if (current.ticketId) await this.host.haltWorkerTurn(current.ticketId, 'control_state_paused').catch(() => {})
-          this.workerMcp.invalidateInstance(instKey)
-          patch.status = 'paused'
-        } else if ((runStatus === 'stopped' || runStatus === 'revoked') && current.status !== 'stopped' && current.status !== 'revoked') {
-          if (current.ticketId) await this.host.haltWorkerTurn(current.ticketId, 'control_state_stopped').catch(() => {})
-          this.workerMcp.terminateInstance(instKey)
-          patch.status = runStatus === 'revoked' ? 'revoked' : 'stopped'
-          patch.workerToken = ''
-        }
-
-        if (Object.keys(patch).length > 0) {
-          this.host.leases.updateControlStateByKey(instKey, patch)
+        if (runStatus === 'paused' && effective.status === 'active') {
+          if (effective.ticketId) await this.host.haltWorkerTurn(effective.ticketId, 'control_state_paused').catch(() => {})
+          this.workerMcp.invalidateInstance(activeInstKey)
+          effective = this.host.leases.updateControlStateByKey(activeInstKey, { status: 'paused' }) ?? effective
+        } else if ((runStatus === 'stopped' || runStatus === 'revoked') && effective.status !== 'stopped' && effective.status !== 'revoked') {
+          if (effective.ticketId) await this.host.haltWorkerTurn(effective.ticketId, 'control_state_stopped').catch(() => {})
+          this.workerMcp.terminateInstance(activeInstKey)
+          effective = this.host.leases.updateControlStateByKey(activeInstKey, {
+            status: runStatus === 'revoked' ? 'revoked' : 'stopped',
+            workerToken: '',
+          }) ?? effective
+          becameBoundReady = false
         }
 
         // Apply hold snapshot monotonically
         if (wh.hold_id === null || wh.activation_state === 'none') {
-          const canApplyRev = snapHoldRev === undefined || current.holdRevision === undefined || snapHoldRev >= current.holdRevision
-          if (canApplyRev && (current.activeHold !== null || (snapHoldRev !== undefined && snapHoldRev !== current.holdRevision))) {
-            this.workerMcp.invalidateInstance(instKey)
-            this.host.leases.updateMachineHoldByKey(instKey, null, snapHoldRev)
+          const canApplyRev = snapHoldRev === undefined || effective.holdRevision === undefined || snapHoldRev >= effective.holdRevision
+          if (canApplyRev && (effective.activeHold !== null || (snapHoldRev !== undefined && snapHoldRev !== effective.holdRevision))) {
+            this.workerMcp.invalidateInstance(activeInstKey)
+            this.host.leases.updateMachineHoldByKey(activeInstKey, null, snapHoldRev)
           }
         } else if (typeof wh.hold_id === 'string' && wh.hold_id.trim()) {
           const parsedHold = parseHoldObject({
@@ -1225,19 +1393,24 @@ export class OpsWorkOrderController {
             activation_state: wh.activation_state,
           })
           if (parsedHold) {
-            const canApplyRev = snapHoldRev === undefined || current.holdRevision === undefined || snapHoldRev >= current.holdRevision
-            const changed = (current.activeHold?.holdId ?? null) !== parsedHold.holdId
-              || current.activeHold?.activationState !== parsedHold.activationState
-              || (snapHoldRev !== undefined && snapHoldRev !== current.holdRevision)
+            const canApplyRev = snapHoldRev === undefined || effective.holdRevision === undefined || snapHoldRev >= effective.holdRevision
+            const changed = (effective.activeHold?.holdId ?? null) !== parsedHold.holdId
+              || effective.activeHold?.activationState !== parsedHold.activationState
+              || (snapHoldRev !== undefined && snapHoldRev !== effective.holdRevision)
             if (canApplyRev && changed) {
-              this.workerMcp.invalidateInstance(instKey)
-              this.host.leases.updateMachineHoldByKey(instKey, parsedHold, snapHoldRev)
+              this.workerMcp.invalidateInstance(activeInstKey)
+              this.host.leases.updateMachineHoldByKey(activeInstKey, parsedHold, snapHoldRev)
             }
           }
         }
-        void signal
       })
+
+      if (becameBoundReady) {
+        await this.ensureStandbyWorkspaceForBoundLease(activeInstKey, signal).catch(() => {})
+        newlyBoundKeys.push(activeInstKey)
+      }
     }
+    return newlyBoundKeys
   }
 
   private async executeMasterCatchupPass(
@@ -1317,7 +1490,16 @@ export class OpsWorkOrderController {
       }
 
       if (Array.isArray(state.worker_holds) && state.worker_holds.length > 0) {
-        await this.applyWorkerHoldSnapshots(state.worker_holds, cfg.envScope, signal)
+        const newlyBoundKeys = await this.applyWorkerHoldSnapshots(state.worker_holds, cfg.envScope, signal)
+        for (const boundKey of newlyBoundKeys) {
+          touchedInstances.add(boundKey)
+          await this.drainEarlyTasksForInstance(boundKey, signal).catch(() => {})
+          await this.workerMcp.reconcilePendingOperations(boundKey, signal).catch(() => {})
+        }
+        if (newlyBoundKeys.length > 0 && opts.fromZero === false) {
+          // Ensure one coalesced catch-up pass from `tasks_after_id=0` picks up any lower-seq tasks queued before binding completed
+          this.masterCatchupNeedsRescan = true
+        }
       }
 
       // Phase 2 (Step 2): Durably persist the ENTIRE page of `pending_worker_tasks[]` BEFORE storing cursor!
@@ -3042,21 +3224,48 @@ export class OpsWorkOrderController {
     }
 
     if (eventName === 'work.binding_changed') {
-      const targetLease = this.resolveTargetLease(ev)
+      let targetLease = this.resolveTargetLease(ev)
+      if (!targetLease) {
+        const evEnv: EnvScope = ev.envScope === 'demo' ? 'demo' : this.envScope()
+        const candidateActor = (
+          ev.actorId
+          || ev.targetWorkerId
+          || String(ev.data.target_worker_id ?? ev.data.actor_id ?? ev.data.agent_actor_id ?? '').trim()
+        ) || undefined
+        const cleanActor = candidateActor && candidateActor !== 'bot:resolver' ? candidateActor : undefined
+        const unboundMatch = this.host.leases.findUniqueUnboundMatch({
+          envScope: evEnv,
+          woId,
+          actorId: cleanActor,
+          controllerId: ev.controllerId || undefined,
+          runId: ev.runId || undefined,
+          leaseId: ev.leaseId || undefined,
+          bindingRevision: ev.bindingRevision,
+          strictBindingRevision: false,
+        })
+        if (unboundMatch) {
+          const revCheck = this.host.leases.verifyRevisions(unboundMatch, {
+            bindingRevision: ev.bindingRevision,
+            runRevision: ev.runRevision,
+            leaseRevision: ev.leaseRevision,
+          })
+          if (revCheck.ok) targetLease = unboundMatch
+        }
+      }
       if (!targetLease) return
-      const instKey = leaseKeyOf(targetLease)
+      const oldInstKey = leaseKeyOf(targetLease)
+      let effectiveKey = oldInstKey
       let becameBoundReady = false
-      await this.withInstanceLock(instKey, async () => {
-        const lease = this.host.leases.getByInstanceKey(instKey)
+      await this.withInstanceLock(oldInstKey, async () => {
+        const lease = this.host.leases.getByInstanceKey(oldInstKey)
         if (!lease) return
-        const wasReady = isLeaseBindingReady(lease)
-        this.workerMcp.invalidateInstance(instKey)
+        this.workerMcp.invalidateInstance(oldInstKey)
         const removed = ev.data.removed === true || ev.data.enabled === false || ev.data.revoked === true
         if (removed) {
           this.purgeEarlyTasksForLease(lease)
           if (lease.ticketId) await this.host.haltWorkerTurn(lease.ticketId, 'binding_changed_revoked').catch(() => {})
-          this.workerMcp.terminateInstance(instKey)
-          this.host.leases.updateControlStateByKey(instKey, {
+          this.workerMcp.terminateInstance(oldInstKey)
+          this.host.leases.updateControlStateByKey(oldInstKey, {
             status: 'revoked',
             removedFromOrder: true,
             workerToken: '',
@@ -3079,27 +3288,48 @@ export class OpsWorkOrderController {
           await this.host.haltWorkerTurn(lease.ticketId, 'work_binding_changed').catch(() => {})
         }
 
-        const nextInstId = ev.instanceId || lease.instanceId || ''
-        const resolvedBind = resolveBindingStatus({
-          centerBindStatusRaw: ev.data.center_bind_status,
-          legacyBindingStatusRaw: ev.data.binding_status,
-          bindingPendingFlag: ev.data.binding_pending,
-          instanceId: nextInstId,
-          hasV11Metadata: true,
-        })
-
-        const updated = this.host.leases.updateControlStateByKey(instKey, {
-          ...(ev.bindingRevision !== undefined ? { bindingRevision: ev.bindingRevision } : {}),
-          ...(ev.agentId ? { agentId: ev.agentId } : {}),
-          ...(nextInstId ? { instanceId: nextInstId } : {}),
-          ...(resolvedBind.centerBindStatus ? { centerBindStatus: resolvedBind.centerBindStatus } : {}),
-          bindingStatus: resolvedBind.bindingStatus,
-        })
-        becameBoundReady = !wasReady && isLeaseBindingReady(updated)
+        let bindRes: ReturnType<WorkerLeaseManager['applyAuthoritativeBinding']>
+        try {
+          bindRes = this.host.leases.applyAuthoritativeBinding(
+            oldInstKey,
+            {
+              envScope: lease.envScope ?? this.envScope(),
+              woId,
+              actorId: ev.actorId,
+              controllerId: ev.controllerId,
+              runId: ev.runId || undefined,
+              leaseId: ev.leaseId || undefined,
+              instanceId: ev.instanceId || undefined,
+              agentId: ev.agentId || undefined,
+              templateId: String(ev.data.template_id ?? '').trim() || undefined,
+              templateRevision: typeof ev.data.template_revision === 'number' ? Math.trunc(ev.data.template_revision) : undefined,
+              bindingRevision: ev.bindingRevision,
+              policyRevision: typeof ev.data.policy_revision === 'number' ? Math.trunc(ev.data.policy_revision) : undefined,
+              runRevision: ev.runRevision,
+              leaseRevision: ev.leaseRevision,
+              protocolVersion: String(ev.data.protocol_version ?? 'v1.1').trim() || 'v1.1',
+              centerBindStatusRaw: ev.data.center_bind_status,
+              legacyBindingStatusRaw: ev.data.binding_status,
+              bindingPendingFlag: ev.data.binding_pending === true,
+            },
+            { allowReplaceInstance: true, directBindingRevision: true },
+          )
+        } catch (error) {
+          if (error instanceof OpsApiError && error.code === 'stale_binding') return
+          throw error
+        }
+        if (!bindRes) return
+        effectiveKey = bindRes.newKey
+        if (bindRes.rekeyed) {
+          this.workerMcp.invalidateInstance(effectiveKey)
+        }
+        becameBoundReady = bindRes.becameBoundReady || (bindRes.rekeyed && isLeaseBindingReady(bindRes.lease))
       })
       if (becameBoundReady) {
-        // Step 2: Merge one catch-up from `tasks_after_id=0` when binding transitions to ready!
-        await this.drainEarlyTasksForInstance(instKey, signal).catch(() => {})
+        // Provision standby workspace idempotently (if missing from 202 pending_bind), then drain early tasks & catch up from 0!
+        await this.ensureStandbyWorkspaceForBoundLease(effectiveKey, signal).catch(() => {})
+        await this.drainEarlyTasksForInstance(effectiveKey, signal).catch(() => {})
+        await this.workerMcp.reconcilePendingOperations(effectiveKey, signal).catch(() => {})
         await this.reconcileMasterPendingTasks(signal, { fromZero: true }).catch(() => {})
       }
       return

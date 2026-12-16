@@ -625,8 +625,14 @@ export function opsWorkerTools(host: OpsWorkerToolsHost, ticket: Ticket): Tool[]
             worker_actor_id: lease.workerActorId,
             worker_suffix: lease.workerSuffix,
             worker_role: lease.workerRole,
+            protocol_mode: lease.protocolMode ?? (lease.instanceId ? 'v1.1' : 'legacy'),
             instance_id: lease.instanceId ?? '',
-            center_bind_status: lease.centerBindStatus ?? (lease.bindingStatus === 'pending_binding' ? 'pending_bind' : lease.bindingStatus ?? 'unbound'),
+            center_bind_status: lease.centerBindStatus
+              ?? (lease.bindingStatus === 'pending_binding'
+                ? 'pending_bind'
+                : lease.bindingStatus === 'bound' || lease.bindingStatus === 'bind_failed' || lease.bindingStatus === 'unbound'
+                  ? lease.bindingStatus
+                  : ''),
             binding_status: lease.bindingStatus ?? 'legacy',
             template_id: lease.templateId ?? '',
             template_revision: lease.templateRevision,

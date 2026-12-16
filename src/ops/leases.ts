@@ -47,9 +47,21 @@ const NON_FALLBACK_RENEW_CODES = new Set([
 export type CenterBindStatus = 'bound' | 'pending_bind' | 'bind_failed' | 'unbound'
 export type InternalBindingStatus = 'bound' | 'pending_binding' | 'bind_failed' | 'unbound' | 'legacy'
 
+/** Recognizes unified protocol versions (`v1.1`, `v1.2`, ...). */
+export function isUnifiedProtocolVersion(raw: unknown): boolean {
+  return /^v1\.\d+$/i.test(String(raw ?? '').trim())
+}
+
+function firstNonEmpty(...values: unknown[]): string {
+  for (const v of values) {
+    if (typeof v === 'string' && v.trim()) return v.trim()
+  }
+  return ''
+}
+
 /**
  * Resolves explicit Center binding state (v1.2 §2.1 & §3).
- * Explicit non-bound states (`pending_bind`, `bind_failed`, `unbound`) ALWAYS take precedence
+ * Explicit non-bound states (`pending_bind`, `bind_failed`, `template_required`, `unbound`) ALWAYS take precedence
  * over any residual `instance_id` so D never claims while pending or failed.
  */
 export function resolveBindingStatus(params: {
@@ -67,7 +79,7 @@ export function resolveBindingStatus(params: {
   if (raw === 'pending_bind' || raw === 'pending_binding' || raw === 'waiting_binding' || params.bindingPendingFlag === true) {
     return { centerBindStatus: 'pending_bind', bindingStatus: 'pending_binding' }
   }
-  if (raw === 'bind_failed') {
+  if (raw === 'bind_failed' || raw === 'template_required') {
     return { centerBindStatus: 'bind_failed', bindingStatus: 'bind_failed' }
   }
   if (raw === 'unbound') {
@@ -99,6 +111,13 @@ function positiveIntOrUndefined(raw: unknown): number | undefined {
   if (typeof raw === 'number' && Number.isFinite(raw) && raw >= 0) return Math.trunc(raw)
   if (typeof raw === 'string' && /^\d+$/.test(raw.trim())) return Number.parseInt(raw.trim(), 10)
   return undefined
+}
+
+/** Returns true when a persisted `instanceKey` still uses a placeholder suffix (`legacy:...` or `pending:...`). */
+export function isPlaceholderInstanceKey(instanceKey: string): boolean {
+  const parts = instanceKey.split('|')
+  const tail = parts.length >= 4 ? parts.slice(3).join('|') : ''
+  return tail.startsWith('legacy:') || tail.startsWith('pending:')
 }
 
 /** Builds a deterministic composite storage key for a Worker instance (never synthesizes `instanceId`). */
@@ -171,50 +190,95 @@ export function parseDispatchLease(
   resp: Record<string, unknown>,
   opts: { fallbackRoundNo?: number; envScope?: EnvScope; allowMissingToken?: boolean } = {},
 ): PersistedWorkerLease {
-  const worker = (resp.worker && typeof resp.worker === 'object' ? resp.worker : null) as Record<string, unknown> | null
-  const lease = (resp.lease && typeof resp.lease === 'object' ? resp.lease : worker ?? resp) as Record<string, unknown>
-  const run = (resp.run && typeof resp.run === 'object' ? resp.run : {}) as Record<string, unknown>
-  const binding = (resp.binding && typeof resp.binding === 'object' ? resp.binding : {}) as Record<string, unknown>
-  const workerToken = String(resp.worker_token_once ?? resp.worker_token ?? lease.worker_token_once ?? lease.worker_token ?? '').trim()
+  const rawData = (resp.data && typeof resp.data === 'object' && !Array.isArray(resp.data) ? resp.data : null) as Record<string, unknown> | null
+  const dataObj = rawData
+    && (
+      'lease_id' in rawData
+      || 'worker_token_once' in rawData
+      || 'worker_token' in rawData
+      || 'worker' in rawData
+      || 'lease' in rawData
+      || 'instance_id' in rawData
+      || 'center_bind_status' in rawData
+      || 'protocol_version' in rawData
+    )
+    ? rawData
+    : null
+  const worker = (
+    (resp.worker && typeof resp.worker === 'object' && !Array.isArray(resp.worker) ? resp.worker : null)
+    ?? (dataObj?.worker && typeof dataObj.worker === 'object' && !Array.isArray(dataObj.worker) ? dataObj.worker : null)
+  ) as Record<string, unknown> | null
+  const lease = (
+    (resp.lease && typeof resp.lease === 'object' && !Array.isArray(resp.lease) ? resp.lease : null)
+    ?? (dataObj?.lease && typeof dataObj.lease === 'object' && !Array.isArray(dataObj.lease) ? dataObj.lease : null)
+    ?? worker
+    ?? dataObj
+    ?? resp
+  ) as Record<string, unknown>
+  const run = (
+    (resp.run && typeof resp.run === 'object' && !Array.isArray(resp.run) ? resp.run : null)
+    ?? (dataObj?.run && typeof dataObj.run === 'object' && !Array.isArray(dataObj.run) ? dataObj.run : null)
+    ?? {}
+  ) as Record<string, unknown>
+  const binding = (
+    (resp.binding && typeof resp.binding === 'object' && !Array.isArray(resp.binding) ? resp.binding : null)
+    ?? (dataObj?.binding && typeof dataObj.binding === 'object' && !Array.isArray(dataObj.binding) ? dataObj.binding : null)
+    ?? {}
+  ) as Record<string, unknown>
+  const workerToken = firstNonEmpty(
+    resp.worker_token_once,
+    resp.worker_token,
+    dataObj?.worker_token_once,
+    dataObj?.worker_token,
+    lease.worker_token_once,
+    lease.worker_token,
+  )
   if (!workerToken && !opts.allowMissingToken) {
     throw new OpsApiError(502, 'missing_worker_token', `dispatch-worker for ${woId} returned no worker_token_once`)
   }
-  const rawEnv = String(resp.env_scope ?? lease.env_scope ?? binding.env_scope ?? opts.envScope ?? 'prod').trim().toLowerCase()
+  const rawEnv = firstNonEmpty(resp.env_scope, dataObj?.env_scope, lease.env_scope, binding.env_scope, opts.envScope ?? 'prod').toLowerCase()
   const envScope: EnvScope = rawEnv === 'demo' ? 'demo' : 'prod'
-  const rawDiv = run.division_version ?? resp.division_version ?? lease.division_version ?? 1
+  const rawDiv = run.division_version ?? resp.division_version ?? dataObj?.division_version ?? lease.division_version ?? 1
   const divisionVersion = typeof rawDiv === 'number' && Number.isFinite(rawDiv) && rawDiv >= 1 ? Math.trunc(rawDiv) : 1
-  const rawRound = run.round_no ?? resp.round_no ?? lease.round_no ?? opts.fallbackRoundNo
+  const rawRound = run.round_no ?? resp.round_no ?? dataObj?.round_no ?? lease.round_no ?? opts.fallbackRoundNo
   const roundNo = typeof rawRound === 'number' && Number.isFinite(rawRound) && rawRound >= 1 ? Math.trunc(rawRound) : undefined
 
-  const workerSuffix = String(lease.worker_suffix ?? resp.worker_suffix ?? (role === 'kb_summary' ? 'KB1' : 'W1')).trim()
-  const workerActorId = String(
-    lease.actor_id ?? resp.actor_id ?? lease.worker_actor_id ?? resp.worker_actor_id ?? `worker:${woId}:${workerSuffix}`,
-  ).trim()
-  const leaseId = String(lease.lease_id ?? resp.lease_id ?? '').trim()
-  const runId = String(run.run_id ?? lease.run_id ?? resp.run_id ?? '').trim()
+  const workerSuffix = firstNonEmpty(lease.worker_suffix, resp.worker_suffix, dataObj?.worker_suffix) || (role === 'kb_summary' ? 'KB1' : 'W1')
+  const workerActorId = firstNonEmpty(
+    lease.actor_id,
+    resp.actor_id,
+    dataObj?.actor_id,
+    lease.worker_actor_id,
+    resp.worker_actor_id,
+    dataObj?.worker_actor_id,
+  ) || `worker:${woId}:${workerSuffix}`
+  const leaseId = firstNonEmpty(lease.lease_id, resp.lease_id, dataObj?.lease_id)
+  const runId = firstNonEmpty(run.run_id, lease.run_id, resp.run_id, dataObj?.run_id)
 
   // v1.1 / v1.2 Center binding metadata — strictly server-supplied, never synthesized
-  const controllerId = String(resp.controller_id ?? worker?.controller_id ?? lease.controller_id ?? binding.controller_id ?? '').trim() || undefined
-  const instanceId = String(resp.instance_id ?? worker?.instance_id ?? lease.instance_id ?? binding.instance_id ?? '').trim()
-  const agentId = String(resp.agent_id ?? worker?.agent_id ?? lease.agent_id ?? binding.agent_id ?? '').trim()
-  const templateId = String(resp.template_id ?? worker?.template_id ?? lease.template_id ?? binding.template_id ?? '').trim()
-  const templateRevision = positiveIntOrUndefined(resp.template_revision ?? worker?.template_revision ?? lease.template_revision ?? binding.template_revision)
-  const bindingRevision = positiveIntOrUndefined(resp.binding_revision ?? worker?.binding_revision ?? lease.binding_revision ?? binding.binding_revision)
-  const policyRevision = positiveIntOrUndefined(resp.policy_revision ?? worker?.policy_revision ?? lease.policy_revision ?? binding.policy_revision)
-  const runRevision = positiveIntOrUndefined(run.run_revision ?? resp.run_revision ?? worker?.run_revision ?? lease.run_revision)
-  const leaseRevision = positiveIntOrUndefined(lease.lease_revision ?? worker?.lease_revision ?? resp.lease_revision)
-  const centerBindRaw = resp.center_bind_status ?? worker?.center_bind_status ?? lease.center_bind_status ?? binding.center_bind_status
-  const legacyBindRaw = resp.binding_status ?? worker?.binding_status ?? lease.binding_status ?? binding.status
-  const bindingPendingFlag = resp.binding_pending === true || worker?.binding_pending === true || lease.binding_pending === true
-  const protocolVersionRaw = String(resp.protocol_version ?? worker?.protocol_version ?? lease.protocol_version ?? '').trim()
+  const controllerId = firstNonEmpty(resp.controller_id, dataObj?.controller_id, worker?.controller_id, lease.controller_id, binding.controller_id) || undefined
+  const instanceId = firstNonEmpty(resp.instance_id, dataObj?.instance_id, worker?.instance_id, lease.instance_id, binding.instance_id)
+  const agentId = firstNonEmpty(resp.agent_id, dataObj?.agent_id, worker?.agent_id, lease.agent_id, binding.agent_id)
+  const templateId = firstNonEmpty(resp.template_id, dataObj?.template_id, worker?.template_id, lease.template_id, binding.template_id)
+  const templateRevision = positiveIntOrUndefined(resp.template_revision ?? dataObj?.template_revision ?? worker?.template_revision ?? lease.template_revision ?? binding.template_revision)
+  const bindingRevision = positiveIntOrUndefined(resp.binding_revision ?? dataObj?.binding_revision ?? worker?.binding_revision ?? lease.binding_revision ?? binding.binding_revision)
+  const policyRevision = positiveIntOrUndefined(resp.policy_revision ?? dataObj?.policy_revision ?? worker?.policy_revision ?? lease.policy_revision ?? binding.policy_revision)
+  const runRevision = positiveIntOrUndefined(run.run_revision ?? resp.run_revision ?? dataObj?.run_revision ?? worker?.run_revision ?? lease.run_revision)
+  const leaseRevision = positiveIntOrUndefined(lease.lease_revision ?? worker?.lease_revision ?? resp.lease_revision ?? dataObj?.lease_revision)
+  const centerBindRaw = resp.center_bind_status ?? dataObj?.center_bind_status ?? worker?.center_bind_status ?? lease.center_bind_status ?? binding.center_bind_status
+  const legacyBindRaw = resp.binding_status ?? dataObj?.binding_status ?? worker?.binding_status ?? lease.binding_status ?? binding.status
+  const bindingPendingFlag = resp.binding_pending === true || dataObj?.binding_pending === true || worker?.binding_pending === true || lease.binding_pending === true
+  const protocolVersionRaw = firstNonEmpty(resp.protocol_version, dataObj?.protocol_version, worker?.protocol_version, lease.protocol_version, binding.protocol_version)
 
   const hasV11Metadata = Boolean(
-    protocolVersionRaw === 'v1.1'
+    isUnifiedProtocolVersion(protocolVersionRaw)
     || instanceId
     || agentId
+    || controllerId
     || templateId
     || templateRevision !== undefined
     || bindingRevision !== undefined
+    || policyRevision !== undefined
     || runRevision !== undefined
     || leaseRevision !== undefined
     || centerBindRaw !== undefined
@@ -250,7 +314,7 @@ export function parseDispatchLease(
     ...(controllerId ? { controllerId } : {}),
     workerActorId,
     workerSuffix,
-    workerDisplayName: String(lease.worker_display_name ?? resp.worker_display_name ?? '').trim(),
+    workerDisplayName: firstNonEmpty(lease.worker_display_name, resp.worker_display_name, dataObj?.worker_display_name),
     runId,
     ...(runRevision !== undefined ? { runRevision } : {}),
     ...(roundNo !== undefined ? { roundNo } : {}),
@@ -271,7 +335,7 @@ export function parseDispatchLease(
     status: 'active',
     adminOverrideStopped: false,
     removedFromOrder: false,
-    expiresAt: String(lease.expires_at ?? resp.expires_at ?? '').trim(),
+    expiresAt: firstNonEmpty(lease.expires_at, resp.expires_at, dataObj?.expires_at),
     updatedAt: new Date().toISOString(),
   }
 }
@@ -279,6 +343,7 @@ export function parseDispatchLease(
 export type LeaseControlPatch = Partial<Pick<
   PersistedWorkerLease,
   | 'status'
+  | 'protocolMode'
   | 'divisionVersion'
   | 'runId'
   | 'runRevision'
@@ -307,12 +372,57 @@ export type LeaseControlPatch = Partial<Pick<
   | 'expiresAt'
 >>
 
+export interface AuthoritativeBindingSnapshot {
+  envScope?: EnvScope
+  woId: string
+  actorId?: string
+  controllerId?: string
+  runId?: string
+  leaseId?: string
+  instanceId?: string
+  agentId?: string
+  templateId?: string
+  templateRevision?: number
+  bindingRevision?: number
+  policyRevision?: number
+  runRevision?: number
+  leaseRevision?: number
+  protocolVersion?: string
+  centerBindStatusRaw?: unknown
+  legacyBindingStatusRaw?: unknown
+  bindingPendingFlag?: boolean
+}
+
+export interface AuthoritativeBindingApplyResult {
+  lease: PersistedWorkerLease
+  previousKey: string
+  newKey: string
+  rekeyed: boolean
+  wasReady: boolean
+  becameBoundReady: boolean
+}
+
 /** Manages per-instance scoped `opsworker_...` leases, multi-instance isolation, restart renewals, and `kb_summary` transitions. */
 export class WorkerLeaseManager {
+  private readonly rekeyListeners = new Set<(oldKey: string, newKey: string) => void>()
+
   constructor(
     private readonly store: Pick<Store, 'get' | 'set' | 'delete' | 'keys' | 'atomic'>,
     private readonly masterClient: () => OpsApiClient,
   ) {}
+
+  /** Subscribes to atomic placeholder -> bound `instanceKey` re-indexing events (keeps in-memory caches synced). */
+  onInstanceRekeyed(listener: (oldKey: string, newKey: string) => void): () => void {
+    this.rekeyListeners.add(listener)
+    return () => { this.rekeyListeners.delete(listener) }
+  }
+
+  private notifyRekeyed(oldKey: string, newKey: string): void {
+    if (!oldKey || !newKey || oldKey === newKey) return
+    for (const listener of this.rekeyListeners) {
+      try { listener(oldKey, newKey) } catch { /* Best-effort cache sync. */ }
+    }
+  }
 
   private currentEnvScope(): EnvScope {
     try {
@@ -340,10 +450,18 @@ export class WorkerLeaseManager {
     return generated
   }
 
-  /** Primary composite lookup by `instanceKey`. */
+  /** Primary composite lookup by `instanceKey` (falls back to exact-key unmigrated `leaseByWo` only when unambiguous). */
   getByInstanceKey(instanceKey: string): PersistedWorkerLease | undefined {
     const row = this.store.get(KV.ops.leaseByKey(instanceKey))
-    return row ? { ...row, instanceKey: row.instanceKey || instanceKey } : undefined
+    if (row) return { ...row, instanceKey: row.instanceKey || instanceKey }
+    const parts = instanceKey.split('|')
+    if (parts.length >= 4 && parts[1]) {
+      const legacy = this.store.get(KV.ops.leaseByWo(parts[1]))
+      if (legacy && leaseKeyOf(legacy) === instanceKey) {
+        return { ...legacy, instanceKey }
+      }
+    }
+    return undefined
   }
 
   /** Reverse lookup: `ticketId -> instanceKey`. */
@@ -370,7 +488,9 @@ export class WorkerLeaseManager {
     if (!woId) return undefined
     const byTicket = this.listByWo(woId).find(row => row.ticketId === ticketId)
     if (byTicket) return byTicket
-    return this.store.get(KV.ops.leaseByWo(woId))
+    const legacy = this.store.get(KV.ops.leaseByWo(woId))
+    if (legacy && (!legacy.ticketId || legacy.ticketId === ticketId)) return legacy
+    return undefined
   }
 
   /** Lists all persisted Worker instances across both composite storage and any unmigrated legacy records. */
@@ -475,6 +595,351 @@ export class WorkerLeaseManager {
       return { ok: false, staleField: 'lease_revision' }
     }
     return { ok: true }
+  }
+
+  /**
+   * Finds ONE unique local unbound/legacy placeholder lease (`!row.instanceId`) matching authoritative server
+   * identity `(envScope, woId, actorId, runId, leaseId[, controllerId][, bindingRevision])`.
+   * Strictly NEVER matches an already-bound instance, NEVER guesses by suffix (`W1`), and returns `undefined`
+   * if 0 or >1 candidates match or if any required identity field is absent/conflicting.
+   */
+  findUniqueUnboundMatch(query: {
+    envScope?: EnvScope
+    woId: string
+    actorId?: string
+    controllerId?: string
+    runId?: string
+    leaseId?: string
+    bindingRevision?: number
+    strictBindingRevision?: boolean
+  }): PersistedWorkerLease | undefined {
+    const env = query.envScope ?? this.currentEnvScope()
+    const woId = query.woId.trim()
+    const actor = String(query.actorId ?? '').trim().toLowerCase()
+    const ctrl = String(query.controllerId ?? '').trim()
+    const runId = String(query.runId ?? '').trim()
+    const leaseId = String(query.leaseId ?? '').trim()
+    if (!woId || !actor || !runId || !leaseId) return undefined
+
+    const candidates = this.listByWo(woId, env).filter(row => {
+      if (row.workerRole !== 'worker') return false
+      if (row.status !== 'active' && row.status !== 'paused') return false
+      // Strictly ONLY unbound/legacy placeholder records lacking a server-issued instanceId!
+      if (row.instanceId && row.instanceId.trim()) return false
+      if (row.envScope && row.envScope !== env) return false
+      const rowActor = String(row.workerActorId ?? '').trim().toLowerCase()
+      if (!rowActor || rowActor !== actor) return false
+      if (row.runId !== runId) return false
+      if (row.leaseId !== leaseId) return false
+      if (ctrl && row.controllerId && row.controllerId !== ctrl) return false
+      if (query.bindingRevision !== undefined && row.bindingRevision !== undefined) {
+        if (query.strictBindingRevision ? query.bindingRevision !== row.bindingRevision : query.bindingRevision < row.bindingRevision) {
+          return false
+        }
+      }
+      return true
+    })
+    return candidates.length === 1 ? candidates[0] : undefined
+  }
+
+  /**
+   * Atomically migrates a placeholder/legacy lease storage key (`oldKey`) to its canonical key (`newKey`)
+   * along with ALL per-instance KV records, reverse ticket pointers, and compatible `leaseByWo` entry.
+   * Refuses to overwrite a distinct existing instance occupying `newKey`.
+   */
+  rekeyAndSaveLease(oldKey: string, nextLease: PersistedWorkerLease): PersistedWorkerLease {
+    const normalized: PersistedWorkerLease = {
+      ...nextLease,
+      envScope: nextLease.envScope ?? this.currentEnvScope(),
+      instanceKey: nextLease.instanceKey || leaseKeyOf(nextLease),
+    }
+    const newKey = normalized.instanceKey!
+    if (!oldKey || oldKey === newKey) {
+      return this.save(normalized)
+    }
+
+    const occupant = this.getByInstanceKey(newKey)
+    if (
+      occupant
+      && (
+        occupant.woId !== normalized.woId
+        || occupant.workerActorId.toLowerCase() !== normalized.workerActorId.toLowerCase()
+        || (occupant.runId && normalized.runId && occupant.runId !== normalized.runId)
+        || (occupant.leaseId && normalized.leaseId && occupant.leaseId !== normalized.leaseId)
+      )
+    ) {
+      throw new OpsApiError(
+        409,
+        'stale_binding',
+        `目标实例键 ${newKey} 已被其他有效绑定占用，拒绝覆盖归属`,
+        { old_key: oldKey, target_key: newKey },
+      )
+    }
+
+    this.store.atomic(() => {
+      this.store.set(KV.ops.leaseByKey(newKey), normalized)
+      this.store.delete(KV.ops.leaseByKey(oldKey))
+
+      // 1. Incremental message seq cursor
+      const oldSeq = this.store.get(KV.ops.lastSeqByInstance(oldKey))
+      const newSeq = this.store.get(KV.ops.lastSeqByInstance(newKey))
+      if (oldSeq !== undefined) {
+        this.store.set(KV.ops.lastSeqByInstance(newKey), newSeq !== undefined ? Math.max(oldSeq, newSeq) : oldSeq)
+        this.store.delete(KV.ops.lastSeqByInstance(oldKey))
+      }
+
+      // 2. Hold checkpoint signature
+      const oldHoldCp = this.store.get(KV.ops.holdCheckpointedByInstance(oldKey))
+      if (oldHoldCp !== undefined) {
+        if (this.store.get(KV.ops.holdCheckpointedByInstance(newKey)) === undefined) {
+          this.store.set(KV.ops.holdCheckpointedByInstance(newKey), oldHoldCp)
+        }
+        this.store.delete(KV.ops.holdCheckpointedByInstance(oldKey))
+      }
+
+      // 3. Durable task inbox
+      const oldTasks = this.store.get(KV.ops.taskInboxByInstance(oldKey))
+      if (oldTasks && oldTasks.length > 0) {
+        const curTasks = this.store.get(KV.ops.taskInboxByInstance(newKey)) ?? []
+        const seen = new Set(curTasks.map(t => `${t.taskRef}:${t.taskRevision}`))
+        const merged = [...curTasks]
+        for (const t of oldTasks) {
+          const sig = `${t.taskRef}:${t.taskRevision}`
+          if (seen.has(sig)) continue
+          seen.add(sig)
+          merged.push({
+            ...t,
+            ...(!t.instanceId && normalized.instanceId ? { instanceId: normalized.instanceId } : {}),
+          })
+        }
+        this.store.set(KV.ops.taskInboxByInstance(newKey), merged)
+        this.store.delete(KV.ops.taskInboxByInstance(oldKey))
+      }
+
+      // 4. Processed event dedup history
+      const oldEvents = this.store.get(KV.ops.processedEventsByInstance(oldKey))
+      if (oldEvents && oldEvents.length > 0) {
+        const curEvents = this.store.get(KV.ops.processedEventsByInstance(newKey)) ?? []
+        const merged = [...new Set([...oldEvents, ...curEvents])].slice(-5000)
+        this.store.set(KV.ops.processedEventsByInstance(newKey), merged)
+        this.store.delete(KV.ops.processedEventsByInstance(oldKey))
+      }
+
+      // 5. Persisted MCP operations
+      const oldOps = this.store.get(KV.ops.operationsByInstance(oldKey))
+      if (oldOps && Object.keys(oldOps).length > 0) {
+        const curOps = this.store.get(KV.ops.operationsByInstance(newKey)) ?? {}
+        this.store.set(KV.ops.operationsByInstance(newKey), { ...oldOps, ...curOps })
+        this.store.delete(KV.ops.operationsByInstance(oldKey))
+      }
+
+      // 6. Persisted local >4 GiB upload proposals
+      const oldProps = this.store.get(KV.ops.localUploadProposalsByInstance(oldKey))
+      if (oldProps && Object.keys(oldProps).length > 0) {
+        const curProps = this.store.get(KV.ops.localUploadProposalsByInstance(newKey)) ?? {}
+        this.store.set(KV.ops.localUploadProposalsByInstance(newKey), { ...oldProps, ...curProps })
+        this.store.delete(KV.ops.localUploadProposalsByInstance(oldKey))
+      }
+
+      // 7. Context cursor
+      const oldCtx = this.store.get(KV.ops.contextCursorByInstance(oldKey))
+      if (oldCtx !== undefined) {
+        if (this.store.get(KV.ops.contextCursorByInstance(newKey)) === undefined) {
+          this.store.set(KV.ops.contextCursorByInstance(newKey), oldCtx)
+        }
+        this.store.delete(KV.ops.contextCursorByInstance(oldKey))
+      }
+
+      // 8. Pending control ACKs
+      const oldPendingAcks = this.store.get(KV.ops.pendingControlAcksByInstance(oldKey))
+      if (oldPendingAcks && oldPendingAcks.length > 0) {
+        const curPendingAcks = this.store.get(KV.ops.pendingControlAcksByInstance(newKey)) ?? []
+        const seen = new Set(curPendingAcks.map(a => a.commandId))
+        const merged = [...curPendingAcks, ...oldPendingAcks.filter(a => !seen.has(a.commandId))]
+        this.store.set(KV.ops.pendingControlAcksByInstance(newKey), merged)
+        this.store.delete(KV.ops.pendingControlAcksByInstance(oldKey))
+      }
+
+      // 9. Acked command history
+      const oldAcked = this.store.get(KV.ops.ackedCommandsByInstance(oldKey))
+      if (oldAcked && oldAcked.length > 0) {
+        const curAcked = this.store.get(KV.ops.ackedCommandsByInstance(newKey)) ?? []
+        const merged = [...new Set([...oldAcked, ...curAcked])].slice(-500)
+        this.store.set(KV.ops.ackedCommandsByInstance(newKey), merged)
+        this.store.delete(KV.ops.ackedCommandsByInstance(oldKey))
+      }
+
+      // 10. Reverse ticket -> instanceKey pointers
+      for (const tk of this.store.keys(KV.ops.instanceKeyByTicket)) {
+        if (this.store.get(tk) === oldKey) {
+          this.store.set(tk, newKey)
+        }
+      }
+      if (normalized.ticketId) {
+        this.store.set(KV.ops.instanceKeyByTicket(normalized.ticketId), newKey)
+        this.store.set(KV.ops.woByTicket(normalized.ticketId), normalized.woId)
+        this.store.set(KV.ops.modeByTicket(normalized.ticketId), normalized.workerRole === 'kb_summary' ? 'kb_summary' : 'work')
+      }
+
+      // 11. Legacy single-per-wo mirror (update ONLY when unambiguous)
+      const prevLegacy = this.store.get(KV.ops.leaseByWo(normalized.woId))
+      const sameLegacySlot = !prevLegacy
+        || prevLegacy.instanceKey === oldKey
+        || prevLegacy.instanceKey === newKey
+        || (
+          prevLegacy.workerActorId === normalized.workerActorId
+          && prevLegacy.leaseId === normalized.leaseId
+          && prevLegacy.runId === normalized.runId
+        )
+        || (prevLegacy.workerActorId === normalized.workerActorId && (!prevLegacy.instanceId || prevLegacy.instanceId === normalized.instanceId))
+        || (prevLegacy.status !== 'active' && prevLegacy.status !== 'paused' && normalized.status === 'active')
+      if (sameLegacySlot) {
+        this.store.set(KV.ops.leaseByWo(normalized.woId), normalized)
+        if (normalized.ticketId) this.store.set(KV.ops.ticketByWo(normalized.woId), normalized.ticketId)
+      }
+
+      // 12. Clear legacy migration conflict ONLY if its snapshot matches this exact resolved lease
+      const conflict = this.store.get(KV.ops.legacyMigrationConflictByWo(normalized.woId))
+      if (
+        conflict
+        && conflict.legacySnapshot.workerActorId === normalized.workerActorId
+        && conflict.legacySnapshot.leaseId === normalized.leaseId
+        && conflict.legacySnapshot.runId === normalized.runId
+      ) {
+        this.store.delete(KV.ops.legacyMigrationConflictByWo(normalized.woId))
+      }
+    })
+
+    this.notifyRekeyed(oldKey, newKey)
+    return normalized
+  }
+
+  /**
+   * Applies an authoritative server binding snapshot (`worker_holds[]` or `work.binding_changed`) to ONE exact lease.
+   * - Never synthesizes `instanceId`.
+   * - Never overwrites an already-bound `instanceId` unless `allowReplaceInstance` is explicitly set (e.g. `work.binding_changed`).
+   * - Upgrades `protocolMode` to `'v1.1'` whenever authoritative server v1.1/v1.2 binding metadata is present.
+   * - Atomically re-indexes from placeholder/legacy key to canonical key when `instanceId` or binding state transitions.
+   */
+  applyAuthoritativeBinding(
+    currentKey: string,
+    snap: AuthoritativeBindingSnapshot,
+    opts: { allowReplaceInstance?: boolean; directBindingRevision?: boolean } = {},
+  ): AuthoritativeBindingApplyResult | undefined {
+    const current = this.getByInstanceKey(currentKey)
+    if (!current) return undefined
+    const wasReady = isLeaseBindingReady(current)
+
+    const incomingInst = String(snap.instanceId ?? '').trim()
+    if (incomingInst && current.instanceId && incomingInst !== current.instanceId && !opts.allowReplaceInstance) {
+      return undefined
+    }
+    const nextInstId = incomingInst || current.instanceId || ''
+    const nextAgentId = String(snap.agentId ?? '').trim() || current.agentId || ''
+    const nextControllerId = String(snap.controllerId ?? '').trim() || current.controllerId || ''
+    const nextTemplateId = String(snap.templateId ?? '').trim() || current.templateId || ''
+
+    const hasServerV11Metadata = Boolean(
+      current.protocolMode === 'v1.1'
+      || isUnifiedProtocolVersion(snap.protocolVersion)
+      || nextInstId
+      || nextAgentId
+      || nextTemplateId
+      || snap.centerBindStatusRaw !== undefined
+      || snap.legacyBindingStatusRaw !== undefined
+      || snap.bindingPendingFlag === true
+      || snap.bindingRevision !== undefined
+      || snap.leaseRevision !== undefined
+      || snap.runRevision !== undefined
+      || snap.policyRevision !== undefined
+      || snap.templateRevision !== undefined,
+    )
+    const nextProtocolMode: 'v1.1' | 'legacy' = hasServerV11Metadata ? 'v1.1' : 'legacy'
+
+    const hasExplicitBindState = snap.centerBindStatusRaw !== undefined
+      || snap.legacyBindingStatusRaw !== undefined
+      || snap.bindingPendingFlag === true
+    const resolvedBind = hasExplicitBindState
+      ? resolveBindingStatus({
+        centerBindStatusRaw: snap.centerBindStatusRaw,
+        legacyBindingStatusRaw: snap.legacyBindingStatusRaw,
+        bindingPendingFlag: snap.bindingPendingFlag,
+        instanceId: nextInstId,
+        hasV11Metadata: nextProtocolMode === 'v1.1',
+      })
+      : resolveBindingStatus({
+        centerBindStatusRaw: current.centerBindStatus,
+        legacyBindingStatusRaw: current.bindingStatus === 'legacy' ? undefined : current.bindingStatus,
+        instanceId: nextInstId,
+        hasV11Metadata: nextProtocolMode === 'v1.1',
+      })
+
+    const nextRunRev = snap.runRevision !== undefined
+      ? Math.max(snap.runRevision, current.runRevision ?? 0)
+      : current.runRevision
+    const nextLeaseRev = snap.leaseRevision !== undefined
+      ? Math.max(snap.leaseRevision, current.leaseRevision ?? 0)
+      : current.leaseRevision
+    const nextBindingRev = snap.bindingRevision !== undefined
+      ? (opts.directBindingRevision ? snap.bindingRevision : Math.max(snap.bindingRevision, current.bindingRevision ?? 0))
+      : current.bindingRevision
+    const nextTemplateRev = snap.templateRevision !== undefined
+      ? Math.max(snap.templateRevision, current.templateRevision ?? 0)
+      : current.templateRevision
+    const nextPolicyRev = snap.policyRevision !== undefined
+      ? Math.max(snap.policyRevision, current.policyRevision ?? 0)
+      : current.policyRevision
+
+    const envScope = current.envScope ?? snap.envScope ?? this.currentEnvScope()
+    const canonicalKey = makeWorkerInstanceKey({
+      envScope,
+      woId: current.woId,
+      actorId: current.workerActorId || `worker:${current.woId}:${current.workerSuffix || 'W1'}`,
+      instanceId: nextInstId || undefined,
+      leaseId: current.leaseId,
+      bindingStatus: resolvedBind.bindingStatus,
+    })
+    const canUpgradeLegacyRenewedPlaceholder = isPlaceholderInstanceKey(currentKey)
+      && Boolean(incomingInst)
+      && incomingInst === current.instanceId
+      && resolvedBind.centerBindStatus === 'bound'
+      && resolvedBind.bindingStatus === 'bound'
+    const canRekey = (!current.instanceId && (Boolean(nextInstId) || current.bindingStatus !== resolvedBind.bindingStatus))
+      || canUpgradeLegacyRenewedPlaceholder
+      || (Boolean(opts.allowReplaceInstance) && Boolean(nextInstId) && nextInstId !== current.instanceId)
+    const targetKey = canRekey ? canonicalKey : currentKey
+
+    const nextLease: PersistedWorkerLease = {
+      ...current,
+      envScope,
+      instanceKey: targetKey,
+      protocolMode: nextProtocolMode,
+      ...(nextControllerId ? { controllerId: nextControllerId } : {}),
+      ...(nextAgentId ? { agentId: nextAgentId } : {}),
+      ...(nextInstId ? { instanceId: nextInstId } : {}),
+      ...(nextTemplateId ? { templateId: nextTemplateId } : {}),
+      ...(nextTemplateRev !== undefined ? { templateRevision: nextTemplateRev } : {}),
+      ...(nextBindingRev !== undefined ? { bindingRevision: nextBindingRev } : {}),
+      ...(nextPolicyRev !== undefined ? { policyRevision: nextPolicyRev } : {}),
+      ...(nextRunRev !== undefined ? { runRevision: nextRunRev } : {}),
+      ...(nextLeaseRev !== undefined ? { leaseRevision: nextLeaseRev } : {}),
+      ...(resolvedBind.centerBindStatus ? { centerBindStatus: resolvedBind.centerBindStatus } : {}),
+      bindingStatus: resolvedBind.bindingStatus,
+      updatedAt: new Date().toISOString(),
+    }
+
+    const saved = targetKey !== currentKey
+      ? this.rekeyAndSaveLease(currentKey, nextLease)
+      : this.save(nextLease)
+
+    return {
+      lease: saved,
+      previousKey: currentKey,
+      newKey: leaseKeyOf(saved),
+      rekeyed: leaseKeyOf(saved) !== currentKey,
+      wasReady,
+      becameBoundReady: !wasReady && isLeaseBindingReady(saved),
+    }
   }
 
   /**
@@ -690,12 +1155,27 @@ export class WorkerLeaseManager {
         continue
       }
 
-      const protocolMode: 'v1.1' | 'legacy' = legacy.instanceId ? 'v1.1' : (legacy.protocolMode ?? 'legacy')
-      const bindingStatus: 'bound' | 'pending_binding' | 'legacy' = legacy.instanceId
-        ? 'bound'
-        : protocolMode === 'v1.1'
-          ? 'pending_binding'
-          : 'legacy'
+      const hasV11Meta = Boolean(
+        legacy.protocolMode === 'v1.1'
+        || legacy.instanceId
+        || legacy.agentId
+        || legacy.controllerId
+        || legacy.templateId
+        || legacy.templateRevision !== undefined
+        || legacy.bindingRevision !== undefined
+        || legacy.policyRevision !== undefined
+        || legacy.runRevision !== undefined
+        || legacy.leaseRevision !== undefined
+        || legacy.centerBindStatus !== undefined
+        || (legacy.bindingStatus !== undefined && legacy.bindingStatus !== 'legacy'),
+      )
+      const protocolMode: 'v1.1' | 'legacy' = hasV11Meta ? 'v1.1' : 'legacy'
+      const { centerBindStatus, bindingStatus } = resolveBindingStatus({
+        centerBindStatusRaw: legacy.centerBindStatus,
+        legacyBindingStatusRaw: legacy.bindingStatus === 'legacy' ? undefined : legacy.bindingStatus,
+        instanceId: legacy.instanceId,
+        hasV11Metadata: hasV11Meta,
+      })
       const instKey = makeWorkerInstanceKey({
         envScope: legacyEnv,
         woId,
@@ -709,10 +1189,12 @@ export class WorkerLeaseManager {
         envScope: legacyEnv,
         instanceKey: instKey,
         protocolMode,
+        ...(centerBindStatus ? { centerBindStatus } : {}),
         bindingStatus,
       }
       this.store.atomic(() => {
         this.store.set(KV.ops.leaseByKey(instKey), migratedLease)
+        this.store.set(KV.ops.leaseByWo(woId), migratedLease)
         if (migratedLease.ticketId) {
           this.store.set(KV.ops.instanceKeyByTicket(migratedLease.ticketId), instKey)
           this.store.set(KV.ops.woByTicket(migratedLease.ticketId), woId)
@@ -829,7 +1311,26 @@ export class WorkerLeaseManager {
         },
         signal,
       )
-      return this.save(parseDispatchLease(woId, ticketId, 'worker', inPlace, { fallbackRoundNo: existing.roundNo, envScope }))
+      const parsedInPlace = parseDispatchLease(woId, ticketId, 'worker', inPlace, { fallbackRoundNo: existing.roundNo, envScope })
+      const oldKey = leaseKeyOf(existing)
+      const canUpgradePlaceholder = !existing.instanceId
+        || (
+          isPlaceholderInstanceKey(oldKey)
+          && Boolean(parsedInPlace.instanceId)
+          && parsedInPlace.instanceId === existing.instanceId
+          && isLeaseBindingReady(parsedInPlace)
+        )
+      if (
+        canUpgradePlaceholder
+        && parsedInPlace.instanceKey
+        && parsedInPlace.instanceKey !== oldKey
+        && existing.runId === parsedInPlace.runId
+        && existing.leaseId === parsedInPlace.leaseId
+        && existing.workerActorId.toLowerCase() === parsedInPlace.workerActorId.toLowerCase()
+      ) {
+        return this.rekeyAndSaveLease(oldKey, parsedInPlace)
+      }
+      return this.save(parsedInPlace)
     }
 
     const dispatchOpId = this.getOrCreateActionOperationId(
@@ -880,17 +1381,42 @@ export class WorkerLeaseManager {
       opts.ttlMinutes ?? 180,
       { operationId: opId, signal: opts.signal },
     )
-    const workerObj = (extended.worker && typeof extended.worker === 'object' ? extended.worker : null) as Record<string, unknown> | null
-    const leaseNested = (extended.lease && typeof extended.lease === 'object' ? extended.lease : null) as Record<string, unknown> | null
-    const bindingNested = (extended.binding && typeof extended.binding === 'object' ? extended.binding : null) as Record<string, unknown> | null
-    const runNested = (extended.run && typeof extended.run === 'object' ? extended.run : null) as Record<string, unknown> | null
-    const leaseObj: Record<string, unknown> = workerObj ?? leaseNested ?? extended
+    const rawData = (extended.data && typeof extended.data === 'object' && !Array.isArray(extended.data) ? extended.data : null) as Record<string, unknown> | null
+    const dataObj = rawData && ('lease_id' in rawData || 'worker' in rawData || 'lease' in rawData || 'instance_id' in rawData || 'center_bind_status' in rawData || 'protocol_version' in rawData)
+      ? rawData
+      : null
+    const workerObj = (
+      (extended.worker && typeof extended.worker === 'object' && !Array.isArray(extended.worker) ? extended.worker : null)
+      ?? (dataObj?.worker && typeof dataObj.worker === 'object' && !Array.isArray(dataObj.worker) ? dataObj.worker : null)
+    ) as Record<string, unknown> | null
+    const leaseNested = (
+      (extended.lease && typeof extended.lease === 'object' && !Array.isArray(extended.lease) ? extended.lease : null)
+      ?? (dataObj?.lease && typeof dataObj.lease === 'object' && !Array.isArray(dataObj.lease) ? dataObj.lease : null)
+    ) as Record<string, unknown> | null
+    const bindingNested = (
+      (extended.binding && typeof extended.binding === 'object' && !Array.isArray(extended.binding) ? extended.binding : null)
+      ?? (dataObj?.binding && typeof dataObj.binding === 'object' && !Array.isArray(dataObj.binding) ? dataObj.binding : null)
+    ) as Record<string, unknown> | null
+    const runNested = (
+      (extended.run && typeof extended.run === 'object' && !Array.isArray(extended.run) ? extended.run : null)
+      ?? (dataObj?.run && typeof dataObj.run === 'object' && !Array.isArray(dataObj.run) ? dataObj.run : null)
+    ) as Record<string, unknown> | null
+    const leaseObj: Record<string, unknown> = workerObj ?? leaseNested ?? dataObj ?? extended
 
-    const nextRunId = String(leaseObj.run_id ?? runNested?.run_id ?? extended.run_id ?? '').trim()
-    const nextInstId = String(leaseObj.instance_id ?? bindingNested?.instance_id ?? extended.instance_id ?? '').trim()
-    const nextLeaseId = String(leaseObj.lease_id ?? extended.lease_id ?? '').trim()
+    const nextRunId = firstNonEmpty(leaseObj.run_id, runNested?.run_id, extended.run_id, dataObj?.run_id)
+    const nextInstId = firstNonEmpty(leaseObj.instance_id, bindingNested?.instance_id, extended.instance_id, dataObj?.instance_id)
+    const nextLeaseId = firstNonEmpty(leaseObj.lease_id, extended.lease_id, dataObj?.lease_id)
+    const nextActorId = firstNonEmpty(leaseObj.actor_id, leaseObj.worker_actor_id, extended.actor_id, extended.worker_actor_id, dataObj?.actor_id, dataObj?.worker_actor_id)
 
-    // Strict same-binding guard (21-04): changed run_id, instance_id, or lease_id MUST NOT reuse old holds/auth in-place!
+    // Strict same-binding guard (21-04): changed actor_id, run_id, instance_id, or lease_id MUST NOT reuse old holds/auth in-place!
+    if (nextActorId && existing.workerActorId && nextActorId.toLowerCase() !== existing.workerActorId.toLowerCase()) {
+      throw new OpsApiError(
+        409,
+        'stale_binding',
+        `续租返回的 actor_id (${nextActorId}) 与原绑定 (${existing.workerActorId}) 不一致，必须走新绑定，禁止沿用旧授权`,
+        { expected_actor_id: existing.workerActorId, actual_actor_id: nextActorId },
+      )
+    }
     if (nextRunId && existing.runId && nextRunId !== existing.runId) {
       throw new OpsApiError(
         409,
@@ -916,51 +1442,97 @@ export class WorkerLeaseManager {
       )
     }
 
-    const nextExpires = String(leaseObj.expires_at ?? extended.expires_at ?? existing.expiresAt).trim() || existing.expiresAt
-    const rawLeaseRev = positiveIntOrUndefined(leaseObj.lease_revision ?? extended.lease_revision)
+    const nextExpires = firstNonEmpty(leaseObj.expires_at, extended.expires_at, dataObj?.expires_at) || existing.expiresAt
+    const rawLeaseRev = positiveIntOrUndefined(leaseObj.lease_revision ?? extended.lease_revision ?? dataObj?.lease_revision)
     const nextLeaseRev = rawLeaseRev !== undefined
       ? Math.max(rawLeaseRev, existing.leaseRevision ?? 0)
       : existing.leaseRevision
-    const rawBindingRev = positiveIntOrUndefined(leaseObj.binding_revision ?? bindingNested?.binding_revision ?? extended.binding_revision)
+    const rawBindingRev = positiveIntOrUndefined(leaseObj.binding_revision ?? bindingNested?.binding_revision ?? extended.binding_revision ?? dataObj?.binding_revision)
     const nextBindingRev = rawBindingRev !== undefined
       ? Math.max(rawBindingRev, existing.bindingRevision ?? 0)
       : existing.bindingRevision
-    const rawRunRev = positiveIntOrUndefined(leaseObj.run_revision ?? runNested?.run_revision ?? extended.run_revision)
+    const rawRunRev = positiveIntOrUndefined(leaseObj.run_revision ?? runNested?.run_revision ?? extended.run_revision ?? dataObj?.run_revision)
     const nextRunRev = rawRunRev !== undefined
       ? Math.max(rawRunRev, existing.runRevision ?? 0)
       : existing.runRevision
-    const rawPolicyRev = positiveIntOrUndefined(leaseObj.policy_revision ?? bindingNested?.policy_revision ?? extended.policy_revision)
+    const rawPolicyRev = positiveIntOrUndefined(leaseObj.policy_revision ?? bindingNested?.policy_revision ?? extended.policy_revision ?? dataObj?.policy_revision)
     const nextPolicyRev = rawPolicyRev !== undefined
       ? Math.max(rawPolicyRev, existing.policyRevision ?? 0)
       : existing.policyRevision
-    const nextAgentId = String(leaseObj.agent_id ?? bindingNested?.agent_id ?? extended.agent_id ?? existing.agentId ?? '').trim()
-    const nextControllerId = String(leaseObj.controller_id ?? bindingNested?.controller_id ?? extended.controller_id ?? existing.controllerId ?? '').trim()
+    const rawTemplateRev = positiveIntOrUndefined(leaseObj.template_revision ?? bindingNested?.template_revision ?? extended.template_revision ?? dataObj?.template_revision)
+    const nextTemplateRev = rawTemplateRev !== undefined
+      ? Math.max(rawTemplateRev, existing.templateRevision ?? 0)
+      : existing.templateRevision
+    const nextTemplateId = firstNonEmpty(leaseObj.template_id, bindingNested?.template_id, extended.template_id, dataObj?.template_id, existing.templateId)
+    const nextAgentId = firstNonEmpty(leaseObj.agent_id, bindingNested?.agent_id, extended.agent_id, dataObj?.agent_id, existing.agentId)
+    const nextControllerId = firstNonEmpty(leaseObj.controller_id, bindingNested?.controller_id, extended.controller_id, dataObj?.controller_id, existing.controllerId)
     const resolvedInstId = nextInstId || existing.instanceId || ''
+    const nextProtocolRaw = firstNonEmpty(leaseObj.protocol_version, bindingNested?.protocol_version, extended.protocol_version, dataObj?.protocol_version)
 
     // Explicit `center_bind_status` ALWAYS wins over residual `instance_id` (21-04 Step 3)!
-    const centerBindRaw = leaseObj.center_bind_status ?? bindingNested?.center_bind_status ?? extended.center_bind_status
-    const legacyBindRaw = leaseObj.binding_status ?? bindingNested?.status ?? extended.binding_status
-    const hasExplicitBindState = centerBindRaw !== undefined || legacyBindRaw !== undefined || leaseObj.binding_pending === true || extended.binding_pending === true
+    const centerBindRaw = leaseObj.center_bind_status ?? bindingNested?.center_bind_status ?? extended.center_bind_status ?? dataObj?.center_bind_status
+    const legacyBindRaw = leaseObj.binding_status ?? bindingNested?.status ?? extended.binding_status ?? dataObj?.binding_status
+    const bindingPendingFlag = leaseObj.binding_pending === true || extended.binding_pending === true || dataObj?.binding_pending === true
+    const hasExplicitBindState = centerBindRaw !== undefined || legacyBindRaw !== undefined || bindingPendingFlag
+    const hasServerV11Metadata = Boolean(
+      existing.protocolMode === 'v1.1'
+      || isUnifiedProtocolVersion(nextProtocolRaw)
+      || nextInstId
+      || nextAgentId
+      || nextTemplateId
+      || rawTemplateRev !== undefined
+      || rawBindingRev !== undefined
+      || rawRunRev !== undefined
+      || rawLeaseRev !== undefined
+      || rawPolicyRev !== undefined
+      || hasExplicitBindState,
+    )
+    const nextProtocolMode: 'v1.1' | 'legacy' = hasServerV11Metadata ? 'v1.1' : 'legacy'
     const resolvedBind = hasExplicitBindState
       ? resolveBindingStatus({
         centerBindStatusRaw: centerBindRaw,
         legacyBindingStatusRaw: legacyBindRaw,
-        bindingPendingFlag: leaseObj.binding_pending === true || extended.binding_pending === true,
+        bindingPendingFlag,
         instanceId: resolvedInstId,
-        hasV11Metadata: true,
+        hasV11Metadata: nextProtocolMode === 'v1.1',
       })
-      : {
-        centerBindStatus: existing.centerBindStatus ?? (resolvedInstId ? 'bound' as const : undefined),
-        bindingStatus: existing.bindingStatus ?? (resolvedInstId ? 'bound' as const : 'legacy' as const),
-      }
+      : resolveBindingStatus({
+        centerBindStatusRaw: existing.centerBindStatus,
+        legacyBindingStatusRaw: existing.bindingStatus === 'legacy' ? undefined : existing.bindingStatus,
+        instanceId: resolvedInstId,
+        hasV11Metadata: nextProtocolMode === 'v1.1',
+      })
 
-    return this.save({
+    const oldKey = leaseKeyOf(existing)
+    const canonicalKey = makeWorkerInstanceKey({
+      envScope,
+      woId: existing.woId,
+      actorId: existing.workerActorId || `worker:${existing.woId}:${existing.workerSuffix || 'W1'}`,
+      instanceId: resolvedInstId || undefined,
+      leaseId: existing.leaseId,
+      bindingStatus: resolvedBind.bindingStatus,
+    })
+    const canUpgradeLegacyRenewedPlaceholder = isPlaceholderInstanceKey(oldKey)
+      && Boolean(nextInstId)
+      && nextInstId === existing.instanceId
+      && resolvedBind.centerBindStatus === 'bound'
+      && resolvedBind.bindingStatus === 'bound'
+    const canRekey = (!existing.instanceId && (Boolean(resolvedInstId) || existing.bindingStatus !== resolvedBind.bindingStatus))
+      || canUpgradeLegacyRenewedPlaceholder
+    const targetKey = canRekey ? canonicalKey : oldKey
+
+    const updatedLease: PersistedWorkerLease = {
       ...existing,
+      envScope,
+      instanceKey: targetKey,
+      protocolMode: nextProtocolMode,
       ...(opts.ticketId ? { ticketId: opts.ticketId } : {}),
       ...(nextLeaseRev !== undefined ? { leaseRevision: nextLeaseRev } : {}),
       ...(nextBindingRev !== undefined ? { bindingRevision: nextBindingRev } : {}),
       ...(nextRunRev !== undefined ? { runRevision: nextRunRev } : {}),
       ...(nextPolicyRev !== undefined ? { policyRevision: nextPolicyRev } : {}),
+      ...(nextTemplateId ? { templateId: nextTemplateId } : {}),
+      ...(nextTemplateRev !== undefined ? { templateRevision: nextTemplateRev } : {}),
       ...(nextAgentId ? { agentId: nextAgentId } : {}),
       ...(nextControllerId ? { controllerId: nextControllerId } : {}),
       ...(resolvedInstId ? { instanceId: resolvedInstId } : {}),
@@ -968,7 +1540,11 @@ export class WorkerLeaseManager {
       bindingStatus: resolvedBind.bindingStatus,
       expiresAt: nextExpires,
       updatedAt: new Date().toISOString(),
-    })
+    }
+
+    return targetKey !== oldKey
+      ? this.rekeyAndSaveLease(oldKey, updatedLease)
+      : this.save(updatedLease)
   }
 
   private recordLeaseGuardErrorByKey(instanceKey: string, error: OpsApiError): void {

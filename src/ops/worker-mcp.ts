@@ -790,7 +790,59 @@ export class WorkerMcpSessionManager {
   constructor(
     private readonly store: Pick<Store, 'get' | 'set' | 'delete' | 'atomic'>,
     private readonly leases: WorkerLeaseManager,
-  ) {}
+  ) {
+    if (typeof leases.onInstanceRekeyed === 'function') {
+      leases.onInstanceRekeyed((oldKey, newKey) => this.rekeyInstance(oldKey, newKey))
+    }
+  }
+
+  /** Synchronizes in-memory MCP state when a placeholder/legacy `instanceKey` transitions to a server-bound key. */
+  rekeyInstance(oldKey: string, newKey: string): void {
+    if (!oldKey || !newKey || oldKey === newKey) return
+    // Always discard cached catalog & described schemas from the old placeholder key so fresh catalog is fetched under newKey
+    this.catalogByInstance.delete(oldKey)
+    this.describedByInstance.delete(oldKey)
+
+    const oldCursor = this.cursorByInstance.get(oldKey)
+    if (oldCursor !== undefined) {
+      if (!this.cursorByInstance.has(newKey)) this.cursorByInstance.set(newKey, oldCursor)
+      this.cursorByInstance.delete(oldKey)
+    }
+
+    const oldStarted = this.startedTasksByInstance.get(oldKey)
+    if (oldStarted) {
+      const target = this.startedTasksByInstance.get(newKey) ?? new Set<string>()
+      for (const taskKey of oldStarted) target.add(taskKey)
+      this.startedTasksByInstance.set(newKey, target)
+      this.startedTasksByInstance.delete(oldKey)
+    }
+
+    const oldFinished = this.finishedTasksByInstance.get(oldKey)
+    if (oldFinished) {
+      const target = this.finishedTasksByInstance.get(newKey) ?? new Map<string, FinishedTaskRecord>()
+      for (const [taskKey, rec] of oldFinished) {
+        if (!target.has(taskKey)) target.set(taskKey, rec)
+      }
+      this.finishedTasksByInstance.set(newKey, target)
+      this.finishedTasksByInstance.delete(oldKey)
+    }
+
+    const oldPrefix = `${oldKey}|`
+    for (const [k, p] of [...this.inFlightLookups.entries()]) {
+      if (k.startsWith(oldPrefix)) {
+        const nextK = `${newKey}|${k.slice(oldPrefix.length)}`
+        if (!this.inFlightLookups.has(nextK)) this.inFlightLookups.set(nextK, p)
+        this.inFlightLookups.delete(k)
+      }
+    }
+    for (const [k, p] of [...this.inFlightLocalProposals.entries()]) {
+      if (k.startsWith(oldPrefix)) {
+        const nextK = `${newKey}|${k.slice(oldPrefix.length)}`
+        if (!this.inFlightLocalProposals.has(nextK)) this.inFlightLocalProposals.set(nextK, p)
+        this.inFlightLocalProposals.delete(k)
+      }
+    }
+  }
 
   /** Filters raw Center catalog items per v1.1 security & role boundaries. */
   filterCatalogItems(
