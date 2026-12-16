@@ -16,6 +16,7 @@ import type { Store } from '../app/store.ts'
 import {
   KV,
   type LegacyMigrationConflict,
+  type PersistedLocalUploadProposal,
   type PersistedMachineHold,
   type PersistedWorkerLease,
 } from '../kv.ts'
@@ -1255,6 +1256,39 @@ export class WorkerLeaseManager {
 
   markCompleted(woId: string): PersistedWorkerLease | undefined {
     return this.updateControlState(woId, { status: 'completed' })
+  }
+
+  /** Persists and queries >4 GiB local file upload proposals scoped per Worker instance. */
+  getLocalUploadProposals(instanceKey: string): Record<string, PersistedLocalUploadProposal> {
+    return this.store.get(KV.ops.localUploadProposalsByInstance(instanceKey)) ?? {}
+  }
+
+  getLocalUploadProposal(instanceKey: string, proposalId: string): PersistedLocalUploadProposal | undefined {
+    const clean = proposalId.trim()
+    if (!clean) return undefined
+    return this.getLocalUploadProposals(instanceKey)[clean]
+  }
+
+  findPendingLocalUploadProposal(
+    instanceKey: string,
+    woId: string,
+    filePath: string,
+    totalBytes: number,
+    sha256: string,
+  ): PersistedLocalUploadProposal | undefined {
+    const wantSha = sha256.trim().toLowerCase()
+    return Object.values(this.getLocalUploadProposals(instanceKey)).find(
+      p => p.status === 'pending_approval'
+        && p.woId === woId
+        && p.filePath === filePath
+        && p.totalBytes === totalBytes
+        && p.sha256 === wantSha,
+    )
+  }
+
+  saveLocalUploadProposal(instanceKey: string, proposal: PersistedLocalUploadProposal): void {
+    const all = { ...this.getLocalUploadProposals(instanceKey), [proposal.proposalId]: proposal }
+    this.store.set(KV.ops.localUploadProposalsByInstance(instanceKey), all)
   }
 
   /** Returns a scoped `OpsApiClient` bound exclusively to ONE exact Worker instance's `opsworker_...` token. */

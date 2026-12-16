@@ -17,7 +17,15 @@ import { z } from 'zod'
 import type { Ticket } from '../../core/index.ts'
 import { workerSessionId } from '../../executor/dsh.ts'
 import type { PersistedWorkerLease } from '../../kv.ts'
-import { OpsApiError, type F2Action, type OpsApiClient, type OpsPastedImage } from '../../ops/client.ts'
+import {
+  AGENT_LARGE_FILE_APPROVAL_THRESHOLD_BYTES,
+  OpsApiError,
+  extractCompletedBatchId,
+  freezeAndHashLocalFile,
+  type F2Action,
+  type OpsApiClient,
+  type OpsPastedImage,
+} from '../../ops/client.ts'
 import type { ContextArchiver } from '../../ops/context-archive.ts'
 import { leaseKeyOf, type WorkerLeaseManager } from '../../ops/leases.ts'
 import type { WorkerMcpSessionManager } from '../../ops/worker-mcp.ts'
@@ -76,6 +84,7 @@ export interface OpsWorkerToolsHost {
   readonly workerMcp?: WorkerMcpSessionManager
   readonly stateDir: string
   cleanupWorkspaceOnClose(): boolean
+  largeFileThresholdBytes?: () => number
   onKnowledgeSummarySubmitted?: (woId: string, ticketId: string, cleanupDir?: string) => void | Promise<void>
 }
 
@@ -539,7 +548,7 @@ export function opsWorkerTools(host: OpsWorkerToolsHost, ticket: Ticket): Tool[]
 
     tool({
       name: 'ops_download_file',
-      description: '下载本工单中的附件文件到本单工作目录 attachments/ 下，返回本地路径；多文件批次请传 rel_path，图片可用本地读图工具检查。',
+      description: '下载本工单中的附件文件到本单工作目录 attachments/ 下，返回本地路径并核对摘要；若历史材料已归档正在后台调取（HTTP 202），绝不落盘为附件，明确返回 archive_recall_pending 等待态。',
       schema: z.object({
         batch_id: z.string().min(1).optional().describe('工单文件批次 ID（file_batches 中的 batch_id）'),
         file_id: z.string().min(1).optional().describe('兼容别名（等同 batch_id）'),
@@ -550,7 +559,32 @@ export function opsWorkerTools(host: OpsWorkerToolsHost, ticket: Ticket): Tool[]
         const lease = requireLease(host, ticketId, woId)
         const batchId = (args.batch_id ?? args.file_id ?? '').trim()
         const client = clientForLease(host, lease)
-        const { bytes, contentType, contentDisposition } = await client.downloadWorkOrderFile(woId, batchId, args.rel_path, signal)
+        let downloaded: Awaited<ReturnType<OpsApiClient['downloadWorkOrderFile']>>
+        try {
+          downloaded = await client.downloadWorkOrderFile(woId, batchId, args.rel_path, signal)
+        } catch (error) {
+          if (error instanceof OpsApiError && (error.status === 202 || error.code === 'archive_recall_pending')) {
+            const detail = error.detail && typeof error.detail === 'object' ? (error.detail as Record<string, unknown>) : {}
+            return {
+              ok: false,
+              ready: false,
+              status: 'archive_recall_pending',
+              code: error.code || 'archive_recall_pending',
+              http_status: 202,
+              batch_id: batchId,
+              rel_path: args.rel_path ?? '',
+              saved_path: null,
+              bytes: 0,
+              ...(detail.recall_id ? { recall_id: detail.recall_id } : {}),
+              ...(detail.recall ? { recall: detail.recall } : {}),
+              ...(detail.read_source ? { read_source: detail.read_source } : {}),
+              message: error.rawMessage || '历史材料已归档，正在后台调取准备中（HTTP 202 等待态，并非附件正文），请就绪后重试下载。',
+              next_action: '归档文件尚未就绪，未保存任何附件字节；请等待调取完成后再次调用 ops_download_file 获取正文。',
+            }
+          }
+          throw error
+        }
+        const { bytes, contentType, contentDisposition, sha256, expectedSha256 } = downloaded
         const cdMatch = /filename\*?=(?:UTF-8'')?["']?([^"';]+)["']?/i.exec(contentDisposition)
         const inferred = cdMatch?.[1] ? decodeURIComponent(cdMatch[1]) : (args.rel_path ? basename(args.rel_path) : `${batchId}.bin`)
         const fileName = sanitizeFilename(args.save_name || inferred)
@@ -561,10 +595,13 @@ export function opsWorkerTools(host: OpsWorkerToolsHost, ticket: Ticket): Tool[]
         const isImage = /^image\//i.test(contentType) || /\.(png|jpe?g|webp|gif|bmp|svg)$/i.test(fileName)
         return {
           ok: true,
+          ready: true,
           batch_id: batchId,
           rel_path: args.rel_path ?? '',
           saved_path: savedPath,
           bytes: bytes.length,
+          sha256,
+          sha256_verified: Boolean(expectedSha256),
           content_type: contentType,
           is_image: isImage,
         }
@@ -761,7 +798,7 @@ export function opsWorkerTools(host: OpsWorkerToolsHost, ticket: Ticket): Tool[]
 
     tool({
       name: 'ops_upload_artifact',
-      description: '上传任意类型、任意大小的本地文件或图片到本工单（无单文件上限，支持 1.3 GB+ 工业原图、.pyccdcase 现场包、日志、压缩包、报告与标注图；超过 8 MiB 自动按 100 MiB 流式分片上传并在工作台/机台端 Agent 卡片实时显示进度条，完成后默认直出工单聊天消息并归档到共享文件）。',
+      description: '上传任意类型、任意大小的本地文件或图片到本工单（超过 8 MiB 自动流式分片上传；单件超过 4 GiB 先冻结原件流式计算长度与 SHA-256 摘要并送审建卡，持久化 proposal_id，批准前零字节传输，批准后携同一 proposal_id 续传，跳过或过期则明确结束）。',
       schema: z.object({
         file_path: z.string().min(1).describe('本地文件绝对路径（任意类型、任意大小：图片、.pyccdcase、.tiff、.zip、.log、.pdf、.md、.json 等）'),
         artifact_role: z.enum(['compare_image', 'analysis_artifact', 'file', 'package', 'report', 'log', 'attachment', 'raw_input']).optional().describe('产物角色（省略时图片默认 compare_image，非图片默认 file）'),
@@ -769,12 +806,70 @@ export function opsWorkerTools(host: OpsWorkerToolsHost, ticket: Ticket): Tool[]
         compare_label: z.string().max(120).optional().describe('展示标签'),
         note: z.string().max(400).optional().describe('文件/产物说明'),
         post_to_chat: z.boolean().default(true).optional().describe('是否同步在工单会话中发出带附件/缩略图的消息（默认 true）'),
+        proposal_id: z.string().trim().min(1).max(120).optional().describe('可选：已提交 >4 GiB 大文件审批的 proposal_id，获批后携同一提案号初始化续传'),
       }).strict(),
       execute: async (args, signal) => {
         const lease = requireLease(host, ticketId, woId)
         assertActiveWorkRun(lease, '上传工单文件或产物')
+        const instKey = leaseKeyOf(lease)
+        const threshold = host.largeFileThresholdBytes?.() ?? AGENT_LARGE_FILE_APPROVAL_THRESHOLD_BYTES
+        let effectiveProposalId = args.proposal_id?.trim() || undefined
+        let expectedSha256: string | undefined
+        let expectedSizeBytes: number | undefined
+
+        if (effectiveProposalId) {
+          if (host.workerMcp?.isLocalProposalInFlight(instKey, effectiveProposalId)) {
+            return {
+              ok: false,
+              status: 'uploading',
+              proposal_id: effectiveProposalId,
+              stop_polling: false,
+              in_progress: true,
+              bytes_transferred: 0,
+              uploaded: false,
+              duplicate_suppressed: true,
+              message: `大文件审批提案 ${effectiveProposalId} 正在后台自动续传中，请勿重复发起上传。`,
+            }
+          }
+          const existing = host.leases.getLocalUploadProposal(instKey, effectiveProposalId)
+          if (existing) {
+            if (existing.status === 'rejected' || existing.status === 'expired' || existing.status === 'invalidated' || existing.status === 'consumed' || existing.status === 'succeeded') {
+              return {
+                ok: existing.status === 'succeeded',
+                status: existing.status === 'succeeded' ? 'succeeded' : 'failed',
+                reason: existing.reason ?? existing.status,
+                proposal_id: existing.proposalId,
+                ...(existing.batchId ? { batch_id: existing.batchId } : {}),
+                stop_polling: true,
+                in_progress: false,
+                bytes_transferred: 0,
+                uploaded: existing.status === 'succeeded',
+                from_persisted_terminal: true,
+                message: existing.status === 'succeeded'
+                  ? `该大文件审批提案 ${existing.proposalId} 已完成上传，无需重复提交。`
+                  : `大文件审批提案 ${existing.proposalId} 已处于终态（${existing.status}），已停止上传且不传输字节。`,
+              }
+            }
+            expectedSha256 = existing.sha256
+            expectedSizeBytes = existing.totalBytes
+          }
+        } else {
+          // If the local file exceeds 4 GiB, check whether an identical frozen pending_approval proposal already exists
+          // so retries/resumes automatically reuse the exact same `proposal_id` without creating duplicate cards!
+          const st = await stat(args.file_path)
+          if (st.size > threshold) {
+            const frozen = await freezeAndHashLocalFile(args.file_path)
+            const matched = host.leases.findPendingLocalUploadProposal(instKey, woId, args.file_path, frozen.size, frozen.sha256)
+            if (matched) {
+              effectiveProposalId = matched.proposalId
+              expectedSha256 = matched.sha256
+              expectedSizeBytes = matched.totalBytes
+            }
+          }
+        }
+
         try {
-          return await clientForLease(host, lease).uploadArtifact(
+          const res = await clientForLease(host, lease).uploadArtifact(
             lease.runId,
             args.file_path,
             {
@@ -785,10 +880,103 @@ export function opsWorkerTools(host: OpsWorkerToolsHost, ticket: Ticket): Tool[]
               note: args.note,
               postToChat: args.post_to_chat ?? true,
               divisionVersion: lease.divisionVersion,
+              ...(effectiveProposalId ? { proposalId: effectiveProposalId } : {}),
+              ...(expectedSha256 ? { expectedSha256 } : {}),
+              ...(expectedSizeBytes !== undefined ? { expectedSizeBytes } : {}),
+              largeFileThresholdBytes: threshold,
             },
             signal,
           )
+          const resStatus = String(res.status ?? '').trim().toLowerCase()
+          const resProposalId = String(res.proposal_id ?? effectiveProposalId ?? '').trim()
+          const nowIso = new Date().toISOString()
+
+          if (resStatus === 'pending_approval' && resProposalId) {
+            const prev = host.leases.getLocalUploadProposal(instKey, resProposalId)
+            host.leases.saveLocalUploadProposal(instKey, {
+              proposalId: resProposalId,
+              woId,
+              runId: lease.runId,
+              filePath: args.file_path,
+              filename: basename(args.file_path),
+              totalBytes: Number(res.total_bytes ?? expectedSizeBytes ?? prev?.totalBytes ?? 0),
+              sha256: String(res.expected_sha256 ?? expectedSha256 ?? prev?.sha256 ?? ''),
+              mtimeMs: Number(res.file_mtime_ms ?? prev?.mtimeMs ?? 0),
+              ...(args.artifact_role ?? prev?.artifactRole ? { artifactRole: args.artifact_role ?? prev?.artifactRole } : {}),
+              ...(args.source_batch_id ?? prev?.sourceBatchId ? { sourceBatchId: args.source_batch_id ?? prev?.sourceBatchId } : {}),
+              ...(args.compare_label ?? prev?.compareLabel ? { compareLabel: args.compare_label ?? prev?.compareLabel } : {}),
+              ...(args.note ?? prev?.note ? { note: args.note ?? prev?.note } : {}),
+              postToChat: args.post_to_chat ?? prev?.postToChat ?? true,
+              status: 'pending_approval',
+              reason: 'large_file_approval_required',
+              updatedAt: nowIso,
+            })
+          } else if (resStatus === 'failed' && resProposalId) {
+            const reason = String(res.reason ?? res.code ?? 'failed').trim().toLowerCase()
+            const mappedStatus = reason === 'proposal_rejected' || reason === 'engineer_rejected_large_file'
+              ? 'rejected'
+              : reason === 'proposal_expired'
+                ? 'expired'
+                : reason === 'proposal_already_consumed'
+                  ? 'consumed'
+                  : 'invalidated'
+            const prev = host.leases.getLocalUploadProposal(instKey, resProposalId)
+            host.leases.saveLocalUploadProposal(instKey, {
+              proposalId: resProposalId,
+              woId,
+              runId: lease.runId,
+              filePath: prev?.filePath ?? args.file_path,
+              filename: prev?.filename ?? basename(args.file_path),
+              totalBytes: prev?.totalBytes ?? Number(res.total_bytes ?? 0),
+              sha256: prev?.sha256 ?? String(res.expected_sha256 ?? ''),
+              mtimeMs: prev?.mtimeMs ?? 0,
+              ...(prev?.artifactRole ? { artifactRole: prev.artifactRole } : {}),
+              ...(prev?.sourceBatchId ? { sourceBatchId: prev.sourceBatchId } : {}),
+              ...(prev?.compareLabel ? { compareLabel: prev.compareLabel } : {}),
+              ...(prev?.note ? { note: prev.note } : {}),
+              ...(prev?.postToChat !== undefined ? { postToChat: prev.postToChat } : {}),
+              status: mappedStatus,
+              reason,
+              updatedAt: nowIso,
+            })
+          } else if (resProposalId && res.ok !== false && resStatus !== 'failed' && resStatus !== 'pending_approval') {
+            const prev = host.leases.getLocalUploadProposal(instKey, resProposalId)
+            const completedBatchId = extractCompletedBatchId(res)
+            const completedUploadId = String(res.upload_id ?? prev?.uploadId ?? '').trim() || undefined
+            host.leases.saveLocalUploadProposal(instKey, {
+              proposalId: resProposalId,
+              woId,
+              runId: lease.runId,
+              filePath: prev?.filePath ?? args.file_path,
+              filename: prev?.filename ?? basename(args.file_path),
+              totalBytes: prev?.totalBytes ?? Number(res.total_bytes ?? 0),
+              sha256: prev?.sha256 ?? String(res.sha256 ?? ''),
+              mtimeMs: prev?.mtimeMs ?? 0,
+              ...(prev?.artifactRole ? { artifactRole: prev.artifactRole } : {}),
+              ...(prev?.sourceBatchId ? { sourceBatchId: prev.sourceBatchId } : {}),
+              ...(prev?.compareLabel ? { compareLabel: prev.compareLabel } : {}),
+              ...(prev?.note ? { note: prev.note } : {}),
+              ...(prev?.postToChat !== undefined ? { postToChat: prev.postToChat } : {}),
+              status: completedBatchId ? 'succeeded' : 'unknown',
+              ...(!completedBatchId ? { reason: 'unconfirmed_upload_result' } : {}),
+              ...(completedUploadId ? { uploadId: completedUploadId } : {}),
+              ...(completedBatchId ? { batchId: completedBatchId } : {}),
+              updatedAt: nowIso,
+            })
+          }
+          return res
         } catch (error) {
+          if (error instanceof OpsApiError && error.code === 'source_changed' && effectiveProposalId) {
+            const prev = host.leases.getLocalUploadProposal(instKey, effectiveProposalId)
+            if (prev) {
+              host.leases.saveLocalUploadProposal(instKey, {
+                ...prev,
+                status: 'invalidated',
+                reason: 'source_changed',
+                updatedAt: new Date().toISOString(),
+              })
+            }
+          }
           return await handleToolControlError(host, lease, error, signal)
         }
       },

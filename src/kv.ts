@@ -165,10 +165,37 @@ export interface PersistedOperationRecord {
   resultRef?: string
   attachedItems?: Array<Record<string, unknown>>
   displayMessage?: string
+  approvalKind?: 'machine_auth' | 'upload_proposal'
+  proposalId?: string
+  f2ProposalId?: string
   requestId?: string
   errorCode?: string
   errorMessage?: string
   lastQueriedAt?: string
+  updatedAt: string
+}
+
+/** Persisted >4 GiB local file upload proposal so approvals resume with the exact frozen source & proposal_id. */
+export interface PersistedLocalUploadProposal {
+  proposalId: string
+  woId: string
+  runId: string
+  filePath: string
+  filename: string
+  totalBytes: number
+  sha256: string
+  mtimeMs: number
+  artifactRole?: string
+  sourceBatchId?: string
+  compareLabel?: string
+  note?: string
+  category?: string
+  postToChat?: boolean
+  status: 'pending_approval' | 'uploading' | 'unknown' | 'succeeded' | 'rejected' | 'expired' | 'invalidated' | 'consumed'
+  reason?: string
+  uploadId?: string
+  batchId?: string
+  lastError?: string
   updatedAt: string
 }
 
@@ -279,6 +306,7 @@ export const KV = {
     earlyTasksByWo: family<PersistedEarlyTaskEvent[], [woKey: string]>('ops-early-tasks:'),
     processedEventsByInstance: family<string[], [instanceKey: string]>('ops-inst-events:'),
     operationsByInstance: family<Record<string, PersistedOperationRecord>, [instanceKey: string]>('ops-inst-ops:'),
+    localUploadProposalsByInstance: family<Record<string, PersistedLocalUploadProposal>, [instanceKey: string]>('ops-inst-local-proposals:'),
     contextCursorByInstance: family<string, [instanceKey: string]>('ops-inst-ctx-cursor:'),
     pendingControlAcksByInstance: family<PersistedPendingControlAck[], [instanceKey: string]>('ops-inst-pending-acks:'),
     ackedCommandsByInstance: family<string[], [instanceKey: string]>('ops-inst-acked-cmds:'),

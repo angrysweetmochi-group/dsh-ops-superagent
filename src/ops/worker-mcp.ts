@@ -18,6 +18,7 @@ import {
   KV,
   type OperationStatus,
   type OperationTerminalReason,
+  type PersistedLocalUploadProposal,
   type PersistedMachineHold,
   type PersistedOperationRecord,
   type PersistedTaskQueueItem,
@@ -25,10 +26,13 @@ import {
 } from '../kv.ts'
 import {
   OpsApiError,
+  extractCompletedBatchId,
+  freezeAndHashLocalFile,
   type AgentMcpCatalogRelease,
   type AgentMcpDescribeResult,
   type AgentMcpExecuteResult,
   type AgentMcpLookupOperationResult,
+  type OpsArtifactRole,
 } from './client.ts'
 import { isLeaseBindingReady, leaseKeyOf, type WorkerLeaseManager } from './leases.ts'
 
@@ -45,22 +49,47 @@ const RESERVED_EXACT_NAMES = new Set([
   'hub_execute',
 ])
 
-export const F2_MACHINE_UPLOAD_TOOLS = new Set(['upload.files', 'upload.flow', 'result.upload'])
+export const F2_MACHINE_UPLOAD_TOOLS = new Set(['upload.files', 'upload.flow', 'result.upload', 'file.upload'])
+export const F2_READONLY_UPLOAD_STATUS_TOOLS = new Set(['upload.status'])
 export const UPLOAD_PROMPT_CONFIRM_REQUIRED = '请工程师确认本次上传材料（注意：确认材料仅代表允许本次上传，不代表文件已上传落单；确认后需再次执行上传并核对实际工单附件与回执）。'
 export const UPLOAD_PROMPT_VERIFYING = '正在核对原操作，请勿重复上传'
+export const UPLOAD_PROMPT_LARGE_FILE_PENDING = '待上传文件超过 4 GiB，已向工单提交只读审批清单等待工程师确认（保留同一操作号与提案号，批准后将按原号自动续办，请勿重复上传）。'
 
-const UPLOAD_PERMISSION_PATTERN = /(?:^|[._-])(upload|capture|commit_f2_asset)(?:$|[._-])/i
-const UPLOAD_RECEIPT_REQUIRED_PATTERN = /(?:^|[._-])(upload|commit_f2_asset)(?:$|[._-])/i
+const UPLOAD_RECEIPT_REQUIRED_PATTERN = /(?:^|[._-])(commit_f2_asset)(?:$|[._-])/i
 const CAPTURE_PROOF_REQUIRED_PATTERN = /(?:^|[._-])(capture)(?:$|[._-])/i
 const HALTED_STATUSES = new Set(['paused', 'stopped', 'revoked', 'completed'])
 const MAX_PROCESSED_EVENT_HISTORY = 5000
 const MAX_CONTEXT_PAGES = 20
 
-/** Returns true for machine upload tools that MUST produce an independent attached work-order `receipt_id` (A06). */
+/**
+ * Returns true strictly for side-effecting machine upload tools that transfer files/attachments and require
+ * an independent attached work-order `receipt_id` (A06 / 1.4.6 RC2).
+ * Read-only query tools such as `upload.status` MUST return `false` so they execute under `READ` holds
+ * without requiring upload receipts or triggering new upload approvals.
+ */
 export function isMachineUploadTool(toolName: string): boolean {
   const clean = toolName.trim().toLowerCase()
   if (!clean) return false
+  if (F2_READONLY_UPLOAD_STATUS_TOOLS.has(clean)) return false
+  if (clean.endsWith('.status') || clean.endsWith('.list') || clean.endsWith('.read') || clean.endsWith('.summary') || clean.endsWith('.search')) {
+    return false
+  }
   return F2_MACHINE_UPLOAD_TOOLS.has(clean) || UPLOAD_RECEIPT_REQUIRED_PATTERN.test(clean)
+}
+
+/** Returns true if a machine tool requires `UPLOAD` or `CAPTURE` hold permission (excludes read-only `upload.status`). */
+export function requiresMachineUploadOrCapturePermission(toolName: string): boolean {
+  return isMachineUploadTool(toolName) || CAPTURE_PROOF_REQUIRED_PATTERN.test(toolName.trim().toLowerCase())
+}
+
+/** Returns true for pollable file-upload `pending_approval` records carrying a `proposal_id` (distinct from machine-auth `request_id`). */
+export function isPollableUploadApproval(
+  rec: Pick<PersistedOperationRecord, 'status' | 'approvalKind' | 'proposalId' | 'f2ProposalId' | 'requestId' | 'stopPolling'>,
+): boolean {
+  if (rec.status !== 'pending_approval') return false
+  if (rec.approvalKind === 'upload_proposal') return true
+  if (Boolean(rec.proposalId || rec.f2ProposalId) && !rec.requestId) return true
+  return rec.stopPolling === false && !rec.requestId
 }
 
 /** Checks whether a Center task state matches the requested `finish_task` outcome (A05 §3/§4). */
@@ -433,6 +462,9 @@ export interface NormalizedOperationResult {
   attachedItems?: Array<Record<string, unknown>>
   displayMessage?: string
   needsMaterialConfirmation?: boolean
+  approvalKind?: 'machine_auth' | 'upload_proposal'
+  proposalId?: string
+  f2ProposalId?: string
   requestId?: string
   holdRevision?: number
   alreadyGrantedHold?: Record<string, unknown>
@@ -491,6 +523,14 @@ export function normalizeOperationStatus(
   const attachedItems = sanitizeAttachedItems(
     raw.attached_items ?? inner?.attached_items ?? receiptObj?.attached_items ?? raw.attachments ?? inner?.attachments ?? receiptObj?.attachments,
   )
+  const proposalObj = (raw.proposal && typeof raw.proposal === 'object' && !Array.isArray(raw.proposal)
+    ? (raw.proposal as Record<string, unknown>)
+    : undefined)
+    ?? (inner?.proposal && typeof inner.proposal === 'object' && !Array.isArray(inner.proposal)
+      ? (inner.proposal as Record<string, unknown>)
+      : undefined)
+  const proposalId = String(raw.proposal_id ?? inner?.proposal_id ?? proposalObj?.proposal_id ?? '').trim() || undefined
+  const f2ProposalId = String(raw.f2_proposal_id ?? inner?.f2_proposal_id ?? proposalObj?.f2_proposal_id ?? '').trim() || undefined
   const requestId = String(raw.request_id ?? inner?.request_id ?? '').trim() || undefined
   const holdObjCandidate = (inner?.hold && typeof inner.hold === 'object' ? (inner.hold as Record<string, unknown>) : undefined)
     ?? (raw.hold && typeof raw.hold === 'object' ? (raw.hold as Record<string, unknown>) : undefined)
@@ -501,6 +541,9 @@ export function normalizeOperationStatus(
   const isUploadTool = opts.source === 'machine' && isMachineUploadTool(opts.tool)
   const isMaterialConfirmRequired = (errorCode ?? '').toLowerCase() === 'material_confirmation_required'
     || (reasonStr ?? '').toLowerCase() === 'material_confirmation_required'
+  const isUploadProposalPending = Boolean(proposalId || f2ProposalId)
+    || (reasonStr ?? '').toLowerCase() === 'large_file_approval_required'
+    || (raw.stop_polling === false && !requestId && isUploadTool)
 
   const outerRaw = String(raw.status ?? '').trim().toLowerCase()
   const innerRaw = String(inner?.status ?? '').trim().toLowerCase()
@@ -520,6 +563,8 @@ export function normalizeOperationStatus(
     ...(receiptState ? { receiptState } : {}),
     ...(resultRef ? { resultRef } : {}),
     ...(attachedItems ? { attachedItems } : {}),
+    ...(proposalId ? { proposalId } : {}),
+    ...(f2ProposalId ? { f2ProposalId } : {}),
     ...(requestId ? { requestId } : {}),
     ...(holdRevision !== undefined ? { holdRevision } : {}),
     ...(alreadyGrantedHold ? { alreadyGrantedHold } : {}),
@@ -528,7 +573,28 @@ export function normalizeOperationStatus(
   }
 
   if (effectiveRaw === 'pending_approval') {
-    return { status: 'pending_approval', stopPolling: true, inProgress: false, ...(reasonStr ? { reason: reasonStr } : {}), ...base }
+    // 1.4.6 RC2 Item ③: Distinguish file-upload approval (`proposal_id`, pollable via original `operation_id`,
+    // `stopPolling=false, inProgress=true`) from machine-auth approval (`request_id`, `stopPolling=true, inProgress=false`).
+    if (isUploadProposalPending && !requestId) {
+      return {
+        status: 'pending_approval',
+        approvalKind: 'upload_proposal',
+        stopPolling: false,
+        inProgress: true,
+        retryAfterMs: retryAfterMs ?? 500,
+        reason: reasonStr ?? 'large_file_approval_required',
+        displayMessage: String(raw.message ?? '').trim() || UPLOAD_PROMPT_LARGE_FILE_PENDING,
+        ...base,
+      }
+    }
+    return {
+      status: 'pending_approval',
+      approvalKind: 'machine_auth',
+      stopPolling: true,
+      inProgress: false,
+      ...(reasonStr ? { reason: reasonStr } : {}),
+      ...base,
+    }
   }
   if (effectiveRaw === 'queued' || effectiveRaw === 'accepted') {
     return {
@@ -575,7 +641,7 @@ export function normalizeOperationStatus(
     }
     const tr: OperationTerminalReason = rawTerminalReason === 'cancelled' || rawTerminalReason === 'canceled'
       ? 'cancelled'
-      : rawTerminalReason === 'expired'
+      : rawTerminalReason === 'expired' || rawTerminalReason === 'proposal_expired' || rawTerminalReason === 'scope_expired'
         ? 'expired'
         : 'failed'
     return { status: 'failed', stopPolling: true, inProgress: false, terminalReason: tr, ...(reasonStr ? { reason: reasonStr } : {}), ...base }
@@ -719,6 +785,7 @@ export class WorkerMcpSessionManager {
   private readonly startedTasksByInstance = new Map<string, Set<string>>()
   private readonly finishedTasksByInstance = new Map<string, Map<string, FinishedTaskRecord>>()
   private readonly inFlightLookups = new Map<string, Promise<AgentMcpLookupOperationResult>>()
+  private readonly inFlightLocalProposals = new Map<string, Promise<PersistedLocalUploadProposal | undefined>>()
 
   constructor(
     private readonly store: Pick<Store, 'get' | 'set' | 'delete' | 'atomic'>,
@@ -923,17 +990,462 @@ export class WorkerMcpSessionManager {
         changed = true
       }
       next[opId] = updated
-      if (updated.status === 'queued' || updated.status === 'running' || updated.status === 'unknown') {
+      if (
+        updated.status === 'queued'
+        || updated.status === 'running'
+        || updated.status === 'unknown'
+        || isPollableUploadApproval(updated)
+      ) {
         pending.push(updated)
       }
     }
     if (changed) this.store.set(KV.ops.operationsByInstance(instanceKey), next)
+    // Also convert any interrupted `uploading` local >4 GiB proposals to `unknown` on startup!
+    this.recoverLocalUploadProposalsOnStartup(instanceKey)
+    return pending
+  }
+
+  /** Returns true while a background upload for `(instanceKey, proposalId)` is currently running. */
+  isLocalProposalInFlight(instanceKey: string, proposalId: string): boolean {
+    return this.inFlightLocalProposals.has(`${instanceKey}|${proposalId.trim()}`)
+  }
+
+  /**
+   * Startup / restart recovery for persisted local >4 GiB upload proposals:
+   * - Converts interrupted `uploading` records (process restarted mid-upload) to `unknown` so reconciliation
+   *   checks server proposal & attached batches BEFORE ever risking a duplicate upload.
+   * - Returns all non-terminal (`pending_approval` / `unknown`) local upload proposals for `instanceKey`.
+   */
+  recoverLocalUploadProposalsOnStartup(instanceKey: string): PersistedLocalUploadProposal[] {
+    const all = this.leases.getLocalUploadProposals(instanceKey)
+    const pending: PersistedLocalUploadProposal[] = []
+    for (const [pid, rec] of Object.entries(all)) {
+      let updated = rec
+      if (rec.status === 'uploading' && !this.isLocalProposalInFlight(instanceKey, pid)) {
+        updated = {
+          ...rec,
+          status: 'unknown',
+          reason: rec.reason ?? 'restarted_uploading_unknown',
+          updatedAt: new Date().toISOString(),
+        }
+        this.leases.saveLocalUploadProposal(instanceKey, updated)
+      }
+      if (updated.status === 'pending_approval' || updated.status === 'unknown') {
+        pending.push(updated)
+      }
+    }
     return pending
   }
 
   /**
-   * Pure host-side reconciliation of all `queued` / `running` / `unknown` operations on `instanceKey` (ZERO model wake!).
-   * Queries ONLY `lookup_operation` against original `(taskRef, taskRevision, operationId)`; stops once terminal.
+   * Pure host-side reconciliation for persisted local >4 GiB upload proposals (`ops_upload_artifact`):
+   * - Uses ONLY the current active scoped Worker token to query read-only `GET /v3/work-orders/{wo_id}/upload-proposals`.
+   * - `rejected` / `expired` / `invalidated`: converges locally immediately with 0 bytes transferred and stops waiting.
+   * - `approved`: verifies remote/local `(size, sha256)` against the frozen snapshot, then automatically uploads
+   *   with the SAME `proposal_id` and original upload options — deduplicated per `(instanceKey, proposalId)` with ZERO model wake.
+   * - Only marks `succeeded` after receiving a real attached `batch_id` (from `completeChunkUpload`, `consumed_batch_id`, or `work_order_files`).
+   * - Missing from recent-50 list: preserves `pending_approval` / `unknown` without guessing approved or rejected.
+   */
+  async reconcilePendingLocalUploadProposals(
+    instanceKey: string,
+    signal?: AbortSignal,
+  ): Promise<{ checked: number; uploaded: number; terminal: number; pending: number; records: PersistedLocalUploadProposal[] }> {
+    const pendingList = this.recoverLocalUploadProposalsOnStartup(instanceKey)
+    if (pendingList.length === 0) {
+      return { checked: 0, uploaded: 0, terminal: 0, pending: 0, records: [] }
+    }
+    const lease = this.leases.getByInstanceKey(instanceKey)
+    if (
+      !lease
+      || !lease.workerToken
+      || !lease.runId
+      || lease.workerRole !== 'worker'
+      || lease.status !== 'active'
+      || lease.adminOverrideStopped
+    ) {
+      return { checked: 0, uploaded: 0, terminal: 0, pending: pendingList.length, records: pendingList }
+    }
+
+    const client = this.leases.clientForInstance(instanceKey)
+    let rawProposals: Array<Record<string, unknown>> = []
+    try {
+      const listRes = await client.listUploadProposals(lease.woId, signal)
+      rawProposals = Array.isArray(listRes.proposals)
+        ? listRes.proposals
+        : (Array.isArray(listRes.data?.proposals) ? listRes.data.proposals : [])
+    } catch {
+      return { checked: pendingList.length, uploaded: 0, terminal: 0, pending: pendingList.length, records: pendingList }
+    }
+
+    const byId = new Map<string, Record<string, unknown>>()
+    for (const row of rawProposals) {
+      if (!row || typeof row !== 'object') continue
+      const pid = String(row.proposal_id ?? '').trim()
+      if (!pid) continue
+      const rowWo = String(row.work_order_id ?? '').trim()
+      if (rowWo && rowWo !== lease.woId) continue
+      const sourceKind = String(row.source_kind ?? '').trim().toLowerCase()
+      if (sourceKind && sourceKind !== 'agent_local') continue
+      const rowActor = String(row.actor_id ?? '').trim()
+      if (rowActor && rowActor !== lease.workerActorId) continue
+      byId.set(pid, row)
+    }
+
+    let cachedOrderBatches: Array<Record<string, unknown>> | undefined
+    const findAttachedBatch = async (rec: PersistedLocalUploadProposal): Promise<string | undefined> => {
+      if (cachedOrderBatches === undefined) {
+        try {
+          const detail = await client.getWorkOrder(lease.woId, 0, signal)
+          const woObj = detail.work_order && typeof detail.work_order === 'object'
+            ? (detail.work_order as Record<string, unknown>)
+            : undefined
+          const rawBatches = detail.file_batches ?? woObj?.file_batches ?? detail.files
+          cachedOrderBatches = Array.isArray(rawBatches)
+            ? rawBatches.filter((x): x is Record<string, unknown> => Boolean(x && typeof x === 'object'))
+            : []
+        } catch {
+          cachedOrderBatches = []
+        }
+      }
+      const wantSha = rec.sha256.trim().toLowerCase()
+      const matched = cachedOrderBatches.find(b => {
+        const bSha = String(b.sha256 ?? '').trim().toLowerCase()
+        const bBytes = Number(b.total_bytes ?? b.size_bytes ?? 0)
+        const bRun = String(b.source_run_id ?? '').trim()
+        if (!bSha || bSha !== wantSha) return false
+        if (bBytes !== rec.totalBytes) return false
+        if (bRun && rec.runId && bRun !== rec.runId) return false
+        return Boolean(String(b.batch_id ?? '').trim())
+      })
+      return matched ? String(matched.batch_id ?? '').trim() || undefined : undefined
+    }
+
+    let checked = 0
+    let uploaded = 0
+    let terminal = 0
+    let stillPending = 0
+    const updatedRecords: PersistedLocalUploadProposal[] = []
+
+    const isTerminal = (st: PersistedLocalUploadProposal['status']) =>
+      st === 'succeeded' || st === 'rejected' || st === 'expired' || st === 'invalidated' || st === 'consumed'
+
+    for (const rec of pendingList) {
+      checked++
+      const lockKey = `${instanceKey}|${rec.proposalId}`
+      const existingFlight = this.inFlightLocalProposals.get(lockKey)
+      if (existingFlight) {
+        const awaited = (await existingFlight.catch(() => undefined)) ?? this.leases.getLocalUploadProposal(instanceKey, rec.proposalId) ?? rec
+        updatedRecords.push(awaited)
+        if (isTerminal(awaited.status)) terminal++
+        else stillPending++
+        continue
+      }
+
+      let didUpload = false
+      const runOne = (async (): Promise<PersistedLocalUploadProposal | undefined> => {
+        const current = this.leases.getLocalUploadProposal(instanceKey, rec.proposalId) ?? rec
+        if (isTerminal(current.status)) return current
+
+        const remote = byId.get(current.proposalId)
+        const nowIso = new Date().toISOString()
+        if (!remote) {
+          // Proposal absent from recent-50 list: NEVER guess approved/rejected!
+          // If `unknown` after an interrupted upload, check attached work-order batches before staying `unknown`.
+          if (current.status === 'unknown') {
+            const attachedBatchId = await findAttachedBatch(current)
+            if (attachedBatchId) {
+              const doneRec: PersistedLocalUploadProposal = {
+                ...current,
+                status: 'succeeded',
+                batchId: attachedBatchId,
+                reason: undefined,
+                lastError: undefined,
+                updatedAt: nowIso,
+              }
+              this.leases.saveLocalUploadProposal(instanceKey, doneRec)
+              return doneRec
+            }
+          }
+          return current
+        }
+
+        const remoteStatus = String(remote.status ?? '').trim().toLowerCase()
+        const decisionNote = String(remote.decision_note ?? '').trim()
+        const consumedBatchId = String(remote.consumed_batch_id ?? '').trim()
+        const consumedUploadId = String(remote.consumed_upload_id ?? '').trim()
+        const remoteRunId = String(remote.run_id ?? '').trim()
+
+        if (remoteStatus === 'pending_approval') {
+          return current
+        }
+        if (remoteStatus === 'rejected') {
+          const nextRec: PersistedLocalUploadProposal = {
+            ...current,
+            status: 'rejected',
+            reason: decisionNote || 'engineer_rejected_large_file',
+            updatedAt: nowIso,
+          }
+          this.leases.saveLocalUploadProposal(instanceKey, nextRec)
+          return nextRec
+        }
+        if (remoteStatus === 'expired') {
+          const nextRec: PersistedLocalUploadProposal = {
+            ...current,
+            status: 'expired',
+            reason: decisionNote || 'proposal_expired',
+            updatedAt: nowIso,
+          }
+          this.leases.saveLocalUploadProposal(instanceKey, nextRec)
+          return nextRec
+        }
+        if (remoteStatus === 'invalidated') {
+          const nextRec: PersistedLocalUploadProposal = {
+            ...current,
+            status: 'invalidated',
+            reason: decisionNote || 'proposal_invalidated',
+            updatedAt: nowIso,
+          }
+          this.leases.saveLocalUploadProposal(instanceKey, nextRec)
+          return nextRec
+        }
+        if (remoteStatus === 'consumed') {
+          const attachedBatchId = consumedBatchId || await findAttachedBatch(current)
+          if (attachedBatchId) {
+            const doneRec: PersistedLocalUploadProposal = {
+              ...current,
+              status: 'succeeded',
+              batchId: attachedBatchId,
+              ...(consumedUploadId || current.uploadId ? { uploadId: consumedUploadId || current.uploadId } : {}),
+              reason: undefined,
+              lastError: undefined,
+              updatedAt: nowIso,
+            }
+            this.leases.saveLocalUploadProposal(instanceKey, doneRec)
+            return doneRec
+          }
+          const consumedRec: PersistedLocalUploadProposal = {
+            ...current,
+            status: 'consumed',
+            reason: 'proposal_already_consumed',
+            ...(consumedUploadId || current.uploadId ? { uploadId: consumedUploadId || current.uploadId } : {}),
+            updatedAt: nowIso,
+          }
+          this.leases.saveLocalUploadProposal(instanceKey, consumedRec)
+          return consumedRec
+        }
+        if (remoteStatus !== 'approved') {
+          return current
+        }
+
+        // Approved! Verify run ownership, remote proposal items, and frozen local file before uploading!
+        const freshLease = this.leases.getByInstanceKey(instanceKey)
+        if (!freshLease || freshLease.status !== 'active' || freshLease.adminOverrideStopped || !freshLease.workerToken) {
+          return current
+        }
+        if ((remoteRunId && remoteRunId !== freshLease.runId) || (current.runId && current.runId !== freshLease.runId)) {
+          const invRec: PersistedLocalUploadProposal = {
+            ...current,
+            status: 'invalidated',
+            reason: 'run_mismatch',
+            updatedAt: nowIso,
+          }
+          this.leases.saveLocalUploadProposal(instanceKey, invRec)
+          return invRec
+        }
+        if (current.status === 'unknown') {
+          const attachedBatchId = await findAttachedBatch(current)
+          if (attachedBatchId) {
+            const doneRec: PersistedLocalUploadProposal = {
+              ...current,
+              status: 'succeeded',
+              batchId: attachedBatchId,
+              reason: undefined,
+              lastError: undefined,
+              updatedAt: nowIso,
+            }
+            this.leases.saveLocalUploadProposal(instanceKey, doneRec)
+            return doneRec
+          }
+        }
+        const remoteItems = Array.isArray(remote.items) ? (remote.items as Array<Record<string, unknown>>) : []
+        const item0 = remoteItems[0]
+        if (item0 && typeof item0 === 'object') {
+          const rSha = String(item0.sha256 ?? '').trim().toLowerCase()
+          const rSize = Number(item0.size ?? item0.size_bytes ?? 0)
+          if ((rSha && rSha !== current.sha256.toLowerCase()) || (rSize > 0 && rSize !== current.totalBytes)) {
+            const invRec: PersistedLocalUploadProposal = {
+              ...current,
+              status: 'invalidated',
+              reason: 'material_mismatch',
+              updatedAt: nowIso,
+            }
+            this.leases.saveLocalUploadProposal(instanceKey, invRec)
+            return invRec
+          }
+        }
+
+        try {
+          const frozen = await freezeAndHashLocalFile(current.filePath)
+          if (frozen.size !== current.totalBytes || frozen.sha256 !== current.sha256.toLowerCase()) {
+            const invRec: PersistedLocalUploadProposal = {
+              ...current,
+              status: 'invalidated',
+              reason: 'source_changed',
+              updatedAt: new Date().toISOString(),
+            }
+            this.leases.saveLocalUploadProposal(instanceKey, invRec)
+            return invRec
+          }
+        } catch (err) {
+          const invRec: PersistedLocalUploadProposal = {
+            ...current,
+            status: 'invalidated',
+            reason: 'source_changed',
+            lastError: err instanceof Error ? err.message : String(err),
+            updatedAt: new Date().toISOString(),
+          }
+          this.leases.saveLocalUploadProposal(instanceKey, invRec)
+          return invRec
+        }
+
+        const uploadingRec: PersistedLocalUploadProposal = {
+          ...current,
+          status: 'uploading',
+          updatedAt: new Date().toISOString(),
+        }
+        this.leases.saveLocalUploadProposal(instanceKey, uploadingRec)
+
+        try {
+          const res = await client.uploadArtifact(
+            freshLease.runId,
+            current.filePath,
+            {
+              workOrderId: freshLease.woId,
+              proposalId: current.proposalId,
+              expectedSha256: current.sha256,
+              expectedSizeBytes: current.totalBytes,
+              artifactRole: current.artifactRole as OpsArtifactRole | undefined,
+              sourceBatchId: current.sourceBatchId,
+              compareLabel: current.compareLabel,
+              note: current.note,
+              category: current.category,
+              postToChat: current.postToChat ?? true,
+              divisionVersion: freshLease.divisionVersion,
+            },
+            signal,
+          )
+          const resStatus = String(res.status ?? '').trim().toLowerCase()
+          const completedBatchId = extractCompletedBatchId(res)
+          const uploadId = String(res.upload_id ?? '').trim() || current.uploadId
+          const doneAt = new Date().toISOString()
+
+          if (res.ok !== false && resStatus !== 'failed' && resStatus !== 'pending_approval' && completedBatchId) {
+            didUpload = true
+            const doneRec: PersistedLocalUploadProposal = {
+              ...current,
+              status: 'succeeded',
+              batchId: completedBatchId,
+              ...(uploadId ? { uploadId } : {}),
+              reason: undefined,
+              lastError: undefined,
+              updatedAt: doneAt,
+            }
+            this.leases.saveLocalUploadProposal(instanceKey, doneRec)
+            return doneRec
+          }
+          if (resStatus === 'failed') {
+            const reason = String(res.reason ?? res.code ?? 'failed').trim().toLowerCase()
+            const mapped: PersistedLocalUploadProposal['status'] = reason === 'proposal_rejected' || reason === 'engineer_rejected_large_file'
+              ? 'rejected'
+              : reason === 'proposal_expired'
+                ? 'expired'
+                : reason === 'proposal_already_consumed'
+                  ? 'consumed'
+                  : 'invalidated'
+            const failRec: PersistedLocalUploadProposal = {
+              ...current,
+              status: mapped,
+              reason,
+              updatedAt: doneAt,
+            }
+            this.leases.saveLocalUploadProposal(instanceKey, failRec)
+            return failRec
+          }
+          if (resStatus === 'pending_approval') {
+            const waitRec: PersistedLocalUploadProposal = { ...current, status: 'pending_approval', updatedAt: doneAt }
+            this.leases.saveLocalUploadProposal(instanceKey, waitRec)
+            return waitRec
+          }
+          // Missing real attached `batch_id`: mark `unknown` (NEVER fabricate `succeeded`!)
+          const unkRec: PersistedLocalUploadProposal = {
+            ...current,
+            status: 'unknown',
+            reason: 'unconfirmed_upload_result',
+            ...(uploadId ? { uploadId } : {}),
+            updatedAt: doneAt,
+          }
+          this.leases.saveLocalUploadProposal(instanceKey, unkRec)
+          return unkRec
+        } catch (err) {
+          const errAt = new Date().toISOString()
+          const msg = err instanceof Error ? err.message : String(err)
+          if (err instanceof OpsApiError) {
+            const code = err.code.toLowerCase()
+            if (code === 'source_changed' || code === 'empty_file' || code === 'material_mismatch') {
+              const invRec: PersistedLocalUploadProposal = {
+                ...current,
+                status: 'invalidated',
+                reason: code,
+                lastError: msg,
+                updatedAt: errAt,
+              }
+              this.leases.saveLocalUploadProposal(instanceKey, invRec)
+              return invRec
+            }
+            if (code === 'control_halted' || code === 'admin_override_stop') {
+              const haltedRec: PersistedLocalUploadProposal = {
+                ...current,
+                status: 'pending_approval',
+                lastError: msg,
+                updatedAt: errAt,
+              }
+              this.leases.saveLocalUploadProposal(instanceKey, haltedRec)
+              return haltedRec
+            }
+          }
+          const unkRec: PersistedLocalUploadProposal = {
+            ...current,
+            status: 'unknown',
+            reason: 'unconfirmed_upload_result',
+            lastError: msg,
+            updatedAt: errAt,
+          }
+          this.leases.saveLocalUploadProposal(instanceKey, unkRec)
+          return unkRec
+        }
+      })()
+
+      this.inFlightLocalProposals.set(lockKey, runOne)
+      try {
+        const after = (await runOne) ?? this.leases.getLocalUploadProposal(instanceKey, rec.proposalId) ?? rec
+        updatedRecords.push(after)
+        if (didUpload) uploaded++
+        if (isTerminal(after.status)) terminal++
+        else stillPending++
+      } finally {
+        if (this.inFlightLocalProposals.get(lockKey) === runOne) {
+          this.inFlightLocalProposals.delete(lockKey)
+        }
+      }
+    }
+
+    return { checked, uploaded, terminal, pending: stillPending, records: updatedRecords }
+  }
+
+  /**
+   * Pure host-side reconciliation of all `queued` / `running` / `unknown` / upload-`pending_approval` operations
+   * AND persisted local >4 GiB upload proposals on `instanceKey` (ZERO model wake!).
+   * Queries ONLY `lookup_operation` / `listUploadProposals` against original IDs; stops once terminal.
    */
   async reconcilePendingOperations(
     instanceKey: string,
@@ -954,14 +1466,20 @@ export class WorkerMcpSessionManager {
       try {
         await this.lookupOperation(instanceKey, rec.operationId, { signal, forceRemote: true })
       } catch {
-        // Keep current `unknown` / `queued` / `running` status intact on transient lookup failure
+        // Keep current `unknown` / `queued` / `running` / upload `pending_approval` status intact on transient lookup failure
       }
       const after = this.getOperationRecord(instanceKey, rec.operationId) ?? rec
       updatedRecords.push(after)
-      if (isTerminalOperationStatus(after.status) || after.status === 'pending_approval') terminal++
+      if (isTerminalOperationStatus(after.status) || (after.status === 'pending_approval' && !isPollableUploadApproval(after))) terminal++
       else stillPending++
     }
-    return { checked, terminal, pending: stillPending, records: updatedRecords }
+    const localRes = await this.reconcilePendingLocalUploadProposals(instanceKey, signal)
+    return {
+      checked: checked + localRes.checked,
+      terminal: terminal + localRes.terminal,
+      pending: stillPending + localRes.pending,
+      records: updatedRecords,
+    }
   }
 
   private saveOperation(instanceKey: string, record: PersistedOperationRecord): void {
@@ -1638,7 +2156,7 @@ export class WorkerMcpSessionManager {
         )
       }
       const perms = new Set((hold.permissions ?? []).map(p => p.toUpperCase()))
-      if (UPLOAD_PERMISSION_PATTERN.test(opts.toolName)) {
+      if (requiresMachineUploadOrCapturePermission(opts.toolName)) {
         if (!perms.has('UPLOAD') && !perms.has('CAPTURE')) {
           throw new OpsApiError(
             403,
@@ -1666,21 +2184,33 @@ export class WorkerMcpSessionManager {
     const opSource: 'order' | 'machine' | 'market' = release.source === 'machine' ? 'machine' : release.source === 'market' ? 'market' : 'order'
     const isUploadTool = opSource === 'machine' && isMachineUploadTool(opts.toolName)
 
-    // A06: Prevent duplicate machine upload submission while an earlier identical upload is still `in_flight`/`queued`/`running`/`unknown`!
-    // (Prior explicit rejections such as `403 material_confirmation_required` have `status === 'failed'`, so re-attempt after confirmation is allowed.)
+    // A06 / 1.4.6 RC2: Prevent duplicate machine upload submission while an earlier identical upload is still
+    // `in_flight`/`queued`/`running`/`unknown` OR `pending_approval` (preserving the same operation_id & proposal_id)!
+    // (Prior explicit rejections/expiries have `status === 'failed'`, so re-attempt after confirmation is allowed.)
     if (isUploadTool) {
       const activeSameUpload = Object.values(this.getOperations(instanceKey)).find(
         rec => rec.source === 'machine'
           && rec.tool === opts.toolName
           && rec.argsDigest === argsDigest
           && rec.operationId !== opId
-          && (rec.status === 'in_flight' || rec.status === 'queued' || rec.status === 'running' || rec.status === 'unknown'),
+          && (
+            rec.status === 'in_flight'
+            || rec.status === 'queued'
+            || rec.status === 'running'
+            || rec.status === 'unknown'
+            || isPollableUploadApproval(rec)
+          ),
       )
       if (activeSameUpload) {
         const effStatus = activeSameUpload.status === 'in_flight' ? 'unknown' : activeSameUpload.status
+        const isPendingProp = isPollableUploadApproval(activeSameUpload)
         return {
           status: effStatus,
+          ...(isPendingProp ? { approval_kind: 'upload_proposal' as const } : {}),
           operation_id: activeSameUpload.operationId,
+          ...(activeSameUpload.proposalId ? { proposal_id: activeSameUpload.proposalId } : {}),
+          ...(activeSameUpload.f2ProposalId ? { f2_proposal_id: activeSameUpload.f2ProposalId } : {}),
+          ...(activeSameUpload.holdRevision !== undefined ? { hold_revision: activeSameUpload.holdRevision } : {}),
           ...(activeSameUpload.jobId ? { job_id: activeSameUpload.jobId } : {}),
           ...(activeSameUpload.batchId ? { batch_id: activeSameUpload.batchId } : {}),
           stop_polling: false,
@@ -1688,9 +2218,13 @@ export class WorkerMcpSessionManager {
           uploaded: false,
           duplicate_suppressed: true,
           retry_after_ms: activeSameUpload.retryAfterMs ?? 500,
-          reason: activeSameUpload.reason ?? 'pending_original_upload',
-          display_message: UPLOAD_PROMPT_VERIFYING,
-          next_action: `${UPLOAD_PROMPT_VERIFYING}（原操作号 operation_id="${activeSameUpload.operationId}" 仍为 ${effStatus}，请调用 ops_lookup_operation(operation_id="${activeSameUpload.operationId}") 核对原操作，严禁重复上传）。`,
+          reason: activeSameUpload.reason ?? (isPendingProp ? 'large_file_approval_required' : 'pending_original_upload'),
+          display_message: isPendingProp
+            ? (activeSameUpload.displayMessage ?? UPLOAD_PROMPT_LARGE_FILE_PENDING)
+            : UPLOAD_PROMPT_VERIFYING,
+          next_action: isPendingProp
+            ? `原大文件审批提案（proposal_id="${activeSameUpload.proposalId ?? ''}"，operation_id="${activeSameUpload.operationId}"）仍在等待工程师审批，请通过 ops_lookup_operation(operation_id="${activeSameUpload.operationId}") 查账，严禁重复建卡或重复上传。`
+            : `${UPLOAD_PROMPT_VERIFYING}（原操作号 operation_id="${activeSameUpload.operationId}" 仍为 ${effStatus}，请调用 ops_lookup_operation(operation_id="${activeSameUpload.operationId}") 核对原操作，严禁重复上传）。`,
         }
       }
     }
@@ -1781,6 +2315,9 @@ export class WorkerMcpSessionManager {
           ...(normalized.resultRef ? { resultRef: normalized.resultRef } : {}),
           ...(normalized.attachedItems ? { attachedItems: normalized.attachedItems } : {}),
           ...(normalized.displayMessage ? { displayMessage: normalized.displayMessage } : {}),
+          ...(normalized.approvalKind ? { approvalKind: normalized.approvalKind } : {}),
+          ...(normalized.proposalId ? { proposalId: normalized.proposalId } : {}),
+          ...(normalized.f2ProposalId ? { f2ProposalId: normalized.f2ProposalId } : {}),
           ...(normalized.requestId ? { requestId: normalized.requestId } : {}),
           ...(normalized.errorCode ? { errorCode: normalized.errorCode } : {}),
           ...(normalized.errorMessage ? { errorMessage: normalized.errorMessage } : {}),
@@ -1808,6 +2345,25 @@ export class WorkerMcpSessionManager {
         this.invalidateInstance(instanceKey)
       }
 
+      if (normalized.status === 'pending_approval' && normalized.approvalKind === 'upload_proposal') {
+        return {
+          ...res,
+          status: 'pending_approval',
+          approval_kind: 'upload_proposal',
+          stop_polling: false,
+          in_progress: true,
+          uploaded: false,
+          retry_after_ms: normalized.retryAfterMs ?? 500,
+          reason: normalized.reason ?? 'large_file_approval_required',
+          ...(resOpId ? { operation_id: resOpId } : {}),
+          ...(normalized.proposalId ? { proposal_id: normalized.proposalId } : {}),
+          ...(normalized.f2ProposalId ? { f2_proposal_id: normalized.f2ProposalId } : {}),
+          ...(effectiveHoldRev !== undefined ? { hold_revision: effectiveHoldRev } : {}),
+          display_message: normalized.displayMessage ?? UPLOAD_PROMPT_LARGE_FILE_PENDING,
+          next_action: `大文件审批等待中（proposal_id="${normalized.proposalId ?? ''}"，operation_id="${resOpId ?? ''}"）。请保留原操作号并通过 ops_lookup_operation(operation_id="${resOpId ?? ''}") 跟踪审批与自动续办状态，批准后系统将按原号继续上传，切勿重复提交。`,
+        }
+      }
+
       if (normalized.status === 'queued' || normalized.status === 'running') {
         return {
           ...res,
@@ -1817,6 +2373,9 @@ export class WorkerMcpSessionManager {
           ...(isUploadTool ? { uploaded: false, display_message: UPLOAD_PROMPT_VERIFYING } : {}),
           retry_after_ms: normalized.retryAfterMs ?? 500,
           ...(resOpId ? { operation_id: resOpId } : {}),
+          ...(normalized.proposalId ? { proposal_id: normalized.proposalId } : {}),
+          ...(normalized.f2ProposalId ? { f2_proposal_id: normalized.f2ProposalId } : {}),
+          ...(effectiveHoldRev !== undefined ? { hold_revision: effectiveHoldRev } : {}),
           ...(normalized.jobId ? { job_id: normalized.jobId } : {}),
           ...(normalized.batchId ? { batch_id: normalized.batchId } : {}),
           pending_terminal: true,
@@ -1835,7 +2394,11 @@ export class WorkerMcpSessionManager {
           ...(normalized.needsMaterialConfirmation ? { needs_material_confirmation: true } : {}),
           ...(normalized.displayMessage ? { display_message: normalized.displayMessage, next_action: normalized.displayMessage } : {}),
           ...(normalized.terminalReason ? { terminal_reason: normalized.terminalReason } : {}),
+          ...(normalized.reason ? { reason: normalized.reason } : {}),
           ...(resOpId ? { operation_id: resOpId } : {}),
+          ...(normalized.proposalId ? { proposal_id: normalized.proposalId } : {}),
+          ...(normalized.f2ProposalId ? { f2_proposal_id: normalized.f2ProposalId } : {}),
+          ...(effectiveHoldRev !== undefined ? { hold_revision: effectiveHoldRev } : {}),
           ...(normalized.jobId ? { job_id: normalized.jobId } : {}),
         }
       }
@@ -1850,6 +2413,9 @@ export class WorkerMcpSessionManager {
           retry_after_ms: normalized.retryAfterMs ?? 500,
           reason: normalized.reason ?? 'unconfirmed_response',
           ...(resOpId ? { operation_id: resOpId } : {}),
+          ...(normalized.proposalId ? { proposal_id: normalized.proposalId } : {}),
+          ...(normalized.f2ProposalId ? { f2_proposal_id: normalized.f2ProposalId } : {}),
+          ...(effectiveHoldRev !== undefined ? { hold_revision: effectiveHoldRev } : {}),
           ...(normalized.jobId ? { job_id: normalized.jobId } : {}),
           ...(normalized.batchId ? { batch_id: normalized.batchId } : {}),
           next_action: isUploadTool
@@ -1863,6 +2429,9 @@ export class WorkerMcpSessionManager {
         stop_polling: normalized.stopPolling,
         in_progress: normalized.inProgress,
         ...(isUploadTool && normalized.status === 'succeeded' ? { uploaded: true } : {}),
+        ...(normalized.approvalKind ? { approval_kind: normalized.approvalKind } : {}),
+        ...(normalized.proposalId && !res.proposal_id ? { proposal_id: normalized.proposalId } : {}),
+        ...(normalized.f2ProposalId && !res.f2_proposal_id ? { f2_proposal_id: normalized.f2ProposalId } : {}),
         ...(normalized.receiptId && !res.receipt_id ? { receipt_id: normalized.receiptId } : {}),
         ...(normalized.batchId && !res.batch_id ? { batch_id: normalized.batchId } : {}),
         ...(normalized.attachedItems && !res.attached_items ? { attached_items: normalized.attachedItems } : {}),
@@ -2062,14 +2631,22 @@ export class WorkerMcpSessionManager {
     }
     const existingOp = this.getOperationRecord(instanceKey, operationId)
     const isUploadOp = Boolean(existingOp && existingOp.source === 'machine' && isMachineUploadTool(existingOp.tool))
-    // Stop remote polling once terminal (21-05) unless caller explicitly forces a remote check
-    if (existingOp && !opts.forceRemote && (isTerminalOperationStatus(existingOp.status) || existingOp.status === 'pending_approval')) {
+    // Stop remote polling once terminal (`succeeded`/`failed`) or machine-auth `pending_approval` (NOT pollable upload proposals!)
+    if (
+      existingOp
+      && !opts.forceRemote
+      && (isTerminalOperationStatus(existingOp.status) || (existingOp.status === 'pending_approval' && !isPollableUploadApproval(existingOp)))
+    ) {
       return {
         operation_id: operationId,
         status: existingOp.status,
         stop_polling: true,
         in_progress: false,
         ...(isUploadOp ? { uploaded: existingOp.status === 'succeeded' } : {}),
+        ...(existingOp.approvalKind ? { approval_kind: existingOp.approvalKind } : {}),
+        ...(existingOp.proposalId ? { proposal_id: existingOp.proposalId } : {}),
+        ...(existingOp.f2ProposalId ? { f2_proposal_id: existingOp.f2ProposalId } : {}),
+        ...(existingOp.reason ? { reason: existingOp.reason } : {}),
         ...(existingOp.errorCode === 'material_confirmation_required' ? { needs_material_confirmation: true } : {}),
         ...(existingOp.terminalReason ? { terminal_reason: existingOp.terminalReason } : {}),
         ...(existingOp.jobId ? { job_id: existingOp.jobId } : {}),
@@ -2135,6 +2712,10 @@ export class WorkerMcpSessionManager {
           stop_polling: true,
           in_progress: false,
           ...(isUploadOp ? { uploaded: existingOp.status === 'succeeded' } : {}),
+          ...(existingOp.approvalKind ? { approval_kind: existingOp.approvalKind } : {}),
+          ...(existingOp.proposalId ? { proposal_id: existingOp.proposalId } : {}),
+          ...(existingOp.f2ProposalId ? { f2_proposal_id: existingOp.f2ProposalId } : {}),
+          ...(existingOp.reason ? { reason: existingOp.reason } : {}),
           ...(existingOp.errorCode === 'material_confirmation_required' ? { needs_material_confirmation: true } : {}),
           ...(existingOp.terminalReason ? { terminal_reason: existingOp.terminalReason } : {}),
           ...(existingOp.jobId ? { job_id: existingOp.jobId } : {}),
@@ -2152,6 +2733,10 @@ export class WorkerMcpSessionManager {
       const nowIso = new Date().toISOString()
       const effectiveHoldRev = normalized.holdRevision ?? existingOp?.holdRevision
       const effectiveReqId = normalized.requestId ?? existingOp?.requestId
+      const effectiveProposalId = normalized.proposalId ?? existingOp?.proposalId
+      const effectiveF2ProposalId = normalized.f2ProposalId ?? existingOp?.f2ProposalId
+      const effectiveApprovalKind = normalized.approvalKind
+        ?? (effectiveProposalId && !effectiveReqId ? 'upload_proposal' : existingOp?.approvalKind)
       if (existingOp) {
         this.saveOperation(instanceKey, {
           ...existingOp,
@@ -2168,6 +2753,9 @@ export class WorkerMcpSessionManager {
           ...(normalized.resultRef ? { resultRef: normalized.resultRef } : {}),
           ...(normalized.attachedItems ? { attachedItems: normalized.attachedItems } : {}),
           ...(normalized.displayMessage ? { displayMessage: normalized.displayMessage } : {}),
+          ...(effectiveApprovalKind ? { approvalKind: effectiveApprovalKind } : {}),
+          ...(effectiveProposalId ? { proposalId: effectiveProposalId } : {}),
+          ...(effectiveF2ProposalId ? { f2ProposalId: effectiveF2ProposalId } : {}),
           ...(effectiveReqId ? { requestId: effectiveReqId } : {}),
           ...(effectiveHoldRev !== undefined ? { holdRevision: effectiveHoldRev } : {}),
           ...(normalized.errorCode ? { errorCode: normalized.errorCode } : {}),
@@ -2177,9 +2765,8 @@ export class WorkerMcpSessionManager {
         })
       }
 
-      // Step 7 (21-03 / 21-05): When lookup recovers `pending_approval` (with `request_id, hold_revision`) after a lost
-      // initial response, sync pending approval back to the lease so D can seal with `waiting_approval` and refuse duplicates!
-      if (normalized.status === 'pending_approval' && effectiveReqId) {
+      // Step 7 (21-03 / 21-05): Sync machine-auth `pending_approval` (`request_id`) back to lease (NOT upload `proposal_id`!).
+      if (normalized.status === 'pending_approval' && effectiveReqId && effectiveApprovalKind !== 'upload_proposal') {
         const freshLease = this.leases.getByInstanceKey(instanceKey)
         if (freshLease && freshLease.status === 'active' && (!freshLease.activeTaskRef || freshLease.activeTaskRef === taskRef)) {
           this.leases.updateControlStateByKey(instanceKey, {
@@ -2203,6 +2790,9 @@ export class WorkerMcpSessionManager {
         stop_polling: normalized.stopPolling,
         in_progress: normalized.inProgress,
         ...(isUploadOp ? { uploaded: normalized.status === 'succeeded' } : {}),
+        ...(effectiveApprovalKind ? { approval_kind: effectiveApprovalKind } : {}),
+        ...(effectiveProposalId ? { proposal_id: effectiveProposalId } : {}),
+        ...(effectiveF2ProposalId ? { f2_proposal_id: effectiveF2ProposalId } : {}),
         ...(normalized.needsMaterialConfirmation ? { needs_material_confirmation: true } : {}),
         ...(!normalized.stopPolling ? { retry_after_ms: normalized.retryAfterMs ?? 500 } : {}),
         ...(normalized.reason ? { reason: normalized.reason } : {}),

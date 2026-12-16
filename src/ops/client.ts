@@ -4,7 +4,7 @@
  */
 import { createHash } from 'node:crypto'
 import { createReadStream } from 'node:fs'
-import { readFile, stat } from 'node:fs/promises'
+import { open, readFile, stat } from 'node:fs/promises'
 import { basename, extname } from 'node:path'
 import { Readable } from 'node:stream'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -27,6 +27,8 @@ export interface OpsUploadProgress {
 
 const SMALL_BASE64_UPLOAD_LIMIT = 8 * 1024 * 1024
 const DEFAULT_CHUNK_UPLOAD_BYTES = 100 * 1024 * 1024
+/** M RC2 Agent single-file approval threshold (strictly `> 4 GiB` triggers engineer approval). */
+export const AGENT_LARGE_FILE_APPROVAL_THRESHOLD_BYTES = 4 * 1024 * 1024 * 1024
 const STANDARD_IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp', '.svg'])
 const MIME_BY_EXT: Record<string, string> = {
   '.png': 'image/png',
@@ -68,6 +70,72 @@ async function computeFileSha256Streaming(filePath: string): Promise<string> {
     hash.update(chunk as Buffer)
   }
   return hash.digest('hex')
+}
+
+export interface FrozenLocalFileDigest {
+  size: number
+  mtimeMs: number
+  sha256: string
+}
+
+/**
+ * Freezes a local file snapshot via a single open handle, computes exact byte length and
+ * streaming SHA-256 (constant ~4 MiB memory), and verifies the file did not mutate during hashing.
+ */
+export async function freezeAndHashLocalFile(filePath: string): Promise<FrozenLocalFileDigest> {
+  const fh = await open(filePath, 'r')
+  try {
+    const stBefore = await fh.stat()
+    if (stBefore.size <= 0) {
+      throw new OpsApiError(422, 'empty_file', `待上传文件为空：${basename(filePath)}`)
+    }
+    const hash = createHash('sha256')
+    let hashedBytes = 0
+    const stream = fh.createReadStream({ start: 0, highWaterMark: 4 * 1024 * 1024, autoClose: false })
+    for await (const chunk of stream) {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array)
+      hashedBytes += buf.length
+      hash.update(buf)
+    }
+    const stAfter = await fh.stat()
+    const stPath = await stat(filePath)
+    if (
+      hashedBytes !== stBefore.size
+      || stAfter.size !== stBefore.size
+      || stAfter.mtimeMs !== stBefore.mtimeMs
+      || stPath.size !== stBefore.size
+      || stPath.mtimeMs !== stBefore.mtimeMs
+    ) {
+      throw new OpsApiError(
+        409,
+        'source_changed',
+        `待上传本地文件 ${basename(filePath)} 在准备摘要期间发生变化，已中止送审，请确认文件落盘稳定后重试`,
+      )
+    }
+    return {
+      size: stBefore.size,
+      mtimeMs: stBefore.mtimeMs,
+      sha256: hash.digest('hex'),
+    }
+  } finally {
+    await fh.close().catch(() => {})
+  }
+}
+
+/** Extracts the real attached `batch_id` from M's chunk-upload completion payload (`batch_id`, `batch.batch_id`, or `artifact.batch_id`). */
+export function extractCompletedBatchId(res: Record<string, unknown> | null | undefined): string {
+  if (!res || typeof res !== 'object') return ''
+  const direct = String(res.batch_id ?? '').trim()
+  if (direct) return direct
+  const batchObj = res.batch && typeof res.batch === 'object' && !Array.isArray(res.batch)
+    ? (res.batch as Record<string, unknown>)
+    : undefined
+  const fromBatch = String(batchObj?.batch_id ?? '').trim()
+  if (fromBatch) return fromBatch
+  const artObj = res.artifact && typeof res.artifact === 'object' && !Array.isArray(res.artifact)
+    ? (res.artifact as Record<string, unknown>)
+    : undefined
+  return String(artObj?.batch_id ?? '').trim()
 }
 
 export interface OpsItemAttachmentRef {
@@ -309,6 +377,9 @@ export interface AgentMcpExecuteResult {
   receipt?: Record<string, unknown> | null
   attached_items?: Array<Record<string, unknown>>
   display_message?: string
+  approval_kind?: 'machine_auth' | 'upload_proposal'
+  proposal_id?: string | null
+  f2_proposal_id?: string | null
   needs_material_confirmation?: boolean
   uploaded?: boolean
   duplicate_suppressed?: boolean
@@ -336,6 +407,9 @@ export interface AgentMcpLookupOperationResult {
   receipt?: Record<string, unknown> | null
   attached_items?: Array<Record<string, unknown>>
   display_message?: string
+  approval_kind?: 'machine_auth' | 'upload_proposal'
+  proposal_id?: string | null
+  f2_proposal_id?: string | null
   needs_material_confirmation?: boolean
   uploaded?: boolean
   terminal_reason?: string
@@ -352,13 +426,20 @@ export function mapMcpErrorCodeToStatus(code: string): number {
     case 'auth_expired':
     case 'unauthorized':
       return 401
+    case 'archive_recall_pending':
+      return 202
     case 'denied':
     case 'machine_access_not_held':
     case 'material_confirmation_required':
+    case 'large_file_approval_required':
+    case 'proposal_rejected':
+    case 'engineer_rejected_large_file':
     case 'forbidden':
     case 'agent_membership_revoked':
     case 'agent_must_reinvite':
       return 403
+    case 'proposal_not_found':
+      return 404
     case 'stale_binding':
     case 'stale_run':
     case 'stale_hold':
@@ -369,6 +450,13 @@ export function mapMcpErrorCodeToStatus(code: string): number {
     case 'ambiguous_app':
     case 'control_halted':
     case 'admin_override_stop':
+    case 'material_not_prepared':
+    case 'proposal_invalidated':
+    case 'proposal_expired':
+    case 'proposal_already_consumed':
+    case 'source_changed':
+    case 'machine_switched':
+    case 'machine_access_revoked':
       return 409
     case 'task_expired':
       return 410
@@ -715,7 +803,15 @@ export class OpsApiClient {
   async downloadBytes(
     path: string,
     options: { query?: Record<string, string | number | boolean | undefined | null>; signal?: AbortSignal } = {},
-  ): Promise<{ bytes: Buffer; contentType: string; contentDisposition: string }> {
+  ): Promise<{
+    bytes: Buffer
+    contentType: string
+    contentDisposition: string
+    sha256: string
+    expectedSha256?: string
+    fileSource?: string
+    readSource?: string
+  }> {
     const url = this.buildUrl(path, options.query)
     const timeout = AbortSignal.timeout(60_000)
     const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout
@@ -724,15 +820,62 @@ export class OpsApiClient {
       headers: this.headers({ Accept: '*/*' }),
       signal,
     })
+    // 1.4.6 RC2 Item ①: HTTP 202 (e.g. `archive_recall_pending`) is a wait signal, NEVER attachment file bytes!
+    if (resp.status === 202) {
+      const raw = await resp.text().catch(() => '')
+      let parsed: Record<string, unknown> = {}
+      if (raw.trim()) {
+        try {
+          const json = JSON.parse(raw)
+          parsed = json && typeof json === 'object' ? (json as Record<string, unknown>) : { raw }
+        } catch {
+          parsed = { raw }
+        }
+      }
+      const recallObj = parsed.recall && typeof parsed.recall === 'object' && !Array.isArray(parsed.recall)
+        ? (parsed.recall as Record<string, unknown>)
+        : undefined
+      const code = String(parsed.code ?? parsed.status ?? 'archive_recall_pending').trim() || 'archive_recall_pending'
+      const recallId = String(parsed.recall_id ?? recallObj?.recall_id ?? '').trim() || undefined
+      const message = String(parsed.message ?? '').trim()
+        || '历史材料已归档，正在后台调取准备中（HTTP 202 等待态，并非附件正文），请就绪后重试下载'
+      throw new OpsApiError(202, code, message, {
+        ...parsed,
+        pending_recall: true,
+        ready: false,
+        ...(recallId ? { recall_id: recallId } : {}),
+      })
+    }
     if (!resp.ok) {
       const raw = await resp.text()
       throw new OpsApiError(resp.status, 'download_failed', raw || `HTTP ${resp.status}`)
     }
+    if (resp.status !== 200 && resp.status !== 206) {
+      const raw = await resp.text().catch(() => '')
+      throw new OpsApiError(resp.status, 'download_not_ready', raw || `Unexpected download HTTP ${resp.status}`)
+    }
     const buf = Buffer.from(await resp.arrayBuffer())
+    const sha256 = createHash('sha256').update(buf).digest('hex')
+    const expectedRaw = (resp.headers.get('x-file-sha256') ?? '').trim().toLowerCase()
+    const expectedSha256 = /^[0-9a-f]{64}$/.test(expectedRaw) ? expectedRaw : undefined
+    if (expectedSha256 && sha256 !== expectedSha256) {
+      throw new OpsApiError(
+        502,
+        'download_integrity_mismatch',
+        `下载文件 SHA-256 校验不一致（expected=${expectedSha256.slice(0, 12)}..., actual=${sha256.slice(0, 12)}...），已拒绝保存`,
+        { expected_sha256: expectedSha256, actual_sha256: sha256, bytes: buf.length },
+      )
+    }
+    const fileSource = (resp.headers.get('x-ops-file-source') ?? '').trim() || undefined
+    const readSource = (resp.headers.get('x-ops-read-source') ?? '').trim() || undefined
     return {
       bytes: buf,
       contentType: resp.headers.get('content-type') ?? 'application/octet-stream',
       contentDisposition: resp.headers.get('content-disposition') ?? '',
+      sha256,
+      ...(expectedSha256 ? { expectedSha256 } : {}),
+      ...(fileSource ? { fileSource } : {}),
+      ...(readSource ? { readSource } : {}),
     }
   }
 
@@ -920,6 +1063,7 @@ export class OpsApiClient {
       source_batch_id?: string
       run_id?: string
       expected_sha256?: string
+      proposal_id?: string
       chunk_bytes?: number
     },
     signal?: AbortSignal,
@@ -1001,6 +1145,15 @@ export class OpsApiClient {
     )
   }
 
+  /** Read-only query of upload approval proposals visible to the current scoped Worker (recent 50). */
+  listUploadProposals(woId: string, signal?: AbortSignal) {
+    return this.request<{
+      ok?: boolean
+      proposals?: Array<Record<string, unknown>>
+      data?: { proposals?: Array<Record<string, unknown>> }
+    }>('GET', `/v3/work-orders/${encodeURIComponent(woId)}/upload-proposals`, { signal })
+  }
+
   /** Channel B: streaming multipart upload (`POST /v3/work-orders/{wo_id}/files`) for small/medium files. */
   async uploadWorkOrderFileMultipart(
     woId: string,
@@ -1061,8 +1214,16 @@ export class OpsApiClient {
       category?: string
       postToChat?: boolean
       divisionVersion?: number
+      /** Existing >4 GiB approval proposal_id to resume with once approved. */
+      proposalId?: string
+      /** Optional pre-frozen expected SHA-256 to verify source stability before resuming a proposal. */
+      expectedSha256?: string
+      /** Optional pre-frozen expected byte length to verify source stability before resuming a proposal. */
+      expectedSizeBytes?: number
       /** Override 8 MiB threshold (primarily for tests). */
       smallBase64LimitBytes?: number
+      /** Override 4 GiB large-file approval threshold (primarily for tests). */
+      largeFileThresholdBytes?: number
       /** Override 100 MiB chunk size (primarily for tests). */
       chunkBytes?: number
       /** Retries per failed part (default 3). */
@@ -1071,8 +1232,8 @@ export class OpsApiClient {
     signal?: AbortSignal,
   ) {
     const info = await stat(filePath)
-    const totalBytes = info.size
-    if (totalBytes <= 0) {
+    const initialSize = info.size
+    if (initialSize <= 0) {
       throw new OpsApiError(422, 'empty_file', `待上传文件为空：${basename(filePath)}`)
     }
     const name = basename(filePath)
@@ -1081,27 +1242,112 @@ export class OpsApiClient {
     const role: OpsArtifactRole = opts.artifactRole ?? (isStandardImageFile(name) ? 'compare_image' : 'file')
     const postToChat = opts.postToChat ?? true
     const smallLimit = opts.smallBase64LimitBytes ?? SMALL_BASE64_UPLOAD_LIMIT
+    const largeFileThreshold = opts.largeFileThresholdBytes ?? AGENT_LARGE_FILE_APPROVAL_THRESHOLD_BYTES
+    const cleanProposalId = opts.proposalId?.trim() || undefined
+    const exceedsLargeThreshold = initialSize > largeFileThreshold
+    const requiresProposalPreHash = exceedsLargeThreshold || Boolean(cleanProposalId)
 
-    if (opts.workOrderId && totalBytes > smallLimit) {
+    if (opts.workOrderId && (initialSize > smallLimit || requiresProposalPreHash)) {
       const woId = opts.workOrderId
       const requestedChunk = Math.max(256 * 1024, Math.min(256 * 1024 * 1024, opts.chunkBytes ?? DEFAULT_CHUNK_UPLOAD_BYTES))
-      const initRes = await this.initChunkUpload(
-        woId,
-        {
-          filename: name,
-          total_bytes: totalBytes,
-          mime_type: mime,
-          note: opts.note ?? '',
-          category: opts.category ?? '',
-          post_to_chat: postToChat,
-          artifact_role: role,
-          compare_label: opts.compareLabel ?? stem,
-          source_batch_id: opts.sourceBatchId ?? '',
-          run_id: runId,
-          chunk_bytes: requestedChunk,
-        },
-        signal,
-      )
+      let totalBytes = initialSize
+      let precomputedSha256: string | undefined
+      let frozenMtimeMs: number | undefined
+
+      // 1.4.6 RC2 Item ②: For files > 4 GiB (or resuming an existing proposal_id), freeze snapshot & stream-compute exact size + SHA-256 BEFORE initChunkUpload!
+      if (requiresProposalPreHash) {
+        const frozen = await freezeAndHashLocalFile(filePath)
+        totalBytes = frozen.size
+        precomputedSha256 = frozen.sha256
+        frozenMtimeMs = frozen.mtimeMs
+        if (opts.expectedSizeBytes !== undefined && frozen.size !== opts.expectedSizeBytes) {
+          throw new OpsApiError(
+            409,
+            'source_changed',
+            `原审批文件大小已变化（原 ${opts.expectedSizeBytes} 字节，现 ${frozen.size} 字节），已停止上传，请重新发起审批`,
+            { proposal_id: cleanProposalId ?? null, expected_size: opts.expectedSizeBytes, actual_size: frozen.size },
+          )
+        }
+        if (opts.expectedSha256 && frozen.sha256 !== opts.expectedSha256.trim().toLowerCase()) {
+          throw new OpsApiError(
+            409,
+            'source_changed',
+            `原审批文件摘要已变化，已停止上传，请确认原件未改动或重新发起审批`,
+            { proposal_id: cleanProposalId ?? null, expected_sha256: opts.expectedSha256.trim().toLowerCase(), actual_sha256: frozen.sha256 },
+          )
+        }
+      }
+
+      let initRes: Record<string, unknown>
+      try {
+        initRes = await this.initChunkUpload(
+          woId,
+          {
+            filename: name,
+            total_bytes: totalBytes,
+            mime_type: mime,
+            note: opts.note ?? '',
+            category: opts.category ?? '',
+            post_to_chat: postToChat,
+            artifact_role: role,
+            compare_label: opts.compareLabel ?? stem,
+            source_batch_id: opts.sourceBatchId ?? '',
+            run_id: runId,
+            ...(precomputedSha256 ? { expected_sha256: precomputedSha256 } : {}),
+            ...(cleanProposalId ? { proposal_id: cleanProposalId } : {}),
+            chunk_bytes: requestedChunk,
+          },
+          signal,
+        )
+      } catch (error) {
+        if (error instanceof OpsApiError) {
+          const detail = error.detail && typeof error.detail === 'object' ? (error.detail as Record<string, unknown>) : {}
+          const code = error.code.toLowerCase()
+          const pid = String(detail.proposal_id ?? cleanProposalId ?? '').trim() || null
+          if (error.status === 403 && code === 'large_file_approval_required') {
+            return {
+              ok: false,
+              status: 'pending_approval',
+              code: 'large_file_approval_required',
+              approval_kind: 'upload_proposal',
+              proposal_id: pid,
+              expected_sha256: precomputedSha256 ?? null,
+              total_bytes: totalBytes,
+              ...(frozenMtimeMs !== undefined ? { file_mtime_ms: frozenMtimeMs } : {}),
+              threshold_bytes: Number(detail.threshold_bytes ?? largeFileThreshold),
+              upload_id: null,
+              bytes_transferred: 0,
+              uploaded: false,
+              stop_polling: false,
+              in_progress: true,
+              message: error.rawMessage || '文件超过 4 GiB，已准备完整摘要并向工单提交审批卡片，批准前零字节传输',
+            }
+          }
+          if (
+            (error.status === 403 && (code === 'proposal_rejected' || code === 'engineer_rejected_large_file'))
+            || (error.status === 409 && (code === 'proposal_invalidated' || code === 'proposal_expired' || code === 'proposal_already_consumed'))
+          ) {
+            return {
+              ok: false,
+              status: 'failed',
+              code,
+              reason: code,
+              approval_kind: 'upload_proposal',
+              proposal_id: pid,
+              expected_sha256: precomputedSha256 ?? null,
+              total_bytes: totalBytes,
+              upload_id: null,
+              bytes_transferred: 0,
+              uploaded: false,
+              stop_polling: true,
+              in_progress: false,
+              message: error.rawMessage,
+            }
+          }
+        }
+        throw error
+      }
+
       const uploadId = String(initRes.upload_id ?? '').trim()
       if (!uploadId) {
         throw new OpsApiError(502, 'missing_upload_id', `uploads/init for ${woId} returned no upload_id`)
@@ -1140,6 +1386,14 @@ export class OpsApiClient {
           offset += partLen
         }
         const sha256 = await computeFileSha256Streaming(filePath)
+        if (precomputedSha256 && sha256 !== precomputedSha256) {
+          throw new OpsApiError(
+            409,
+            'source_changed',
+            `文件 ${name} 在分片上传期间发生变化（摘要与审批提案不一致），已取消本次上传会话`,
+            { proposal_id: cleanProposalId ?? null, expected_sha256: precomputedSha256, actual_sha256: sha256 },
+          )
+        }
         const completed = await this.completeChunkUpload(
           woId,
           uploadId,
@@ -1151,7 +1405,13 @@ export class OpsApiClient {
           },
           signal,
         )
-        return { ...completed, upload_channel: 'chunked', total_bytes: totalBytes, sha256 }
+        return {
+          ...completed,
+          upload_channel: 'chunked',
+          total_bytes: totalBytes,
+          sha256,
+          ...(cleanProposalId ? { proposal_id: cleanProposalId } : {}),
+        }
       } catch (error) {
         await this.cancelChunkUpload(woId, uploadId).catch(() => {})
         throw error

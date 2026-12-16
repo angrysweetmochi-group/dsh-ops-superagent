@@ -1603,9 +1603,11 @@ export class OpsWorkOrderController {
         await this.retryPendingControlAcks(instKey, signal).catch(() => {})
         // R2-11: Reconcile authoritative machine hold version so offline manual revokes immediately clear stale tools
         await this.reconcileInstanceMachineHold(instKey, signal).catch(() => {})
-        // P0-04 / 21-05: Pure host-side recovery of queued/running/unknown operations (ZERO model wake!)
+        // P0-04 / 21-05 / 1.4.6 P1: Pure host-side recovery of MCP operations & local >4 GiB upload proposals (ZERO model wake!)
         await this.workerMcp.reconcilePendingOperations(instKey, signal).catch(() => {})
         await this.drainEarlyTasksForInstance(instKey, signal).catch(() => {})
+      } else if (after.status === 'active') {
+        await this.workerMcp.reconcilePendingLocalUploadProposals(instKey, signal).catch(() => {})
       }
     }
     // 21-01 Step 2: Coalesced master catch-up starting from tasks_after_id=0 on every new connection/reconnect
@@ -1674,6 +1676,8 @@ export class OpsWorkOrderController {
         await this.retryPendingControlAcks(instKey, signal).catch(() => {})
         await this.workerMcp.reconcilePendingOperations(instKey, signal).catch(() => {})
         await this.drainEarlyTasksForInstance(instKey, signal)
+      } else {
+        await this.workerMcp.reconcilePendingLocalUploadProposals(instKey, signal).catch(() => {})
       }
       messages += await this.syncWorkOrderMessagesAndHold(lease, signal)
     }
