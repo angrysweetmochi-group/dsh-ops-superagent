@@ -199,6 +199,14 @@ export interface PersistedLocalUploadProposal {
   updatedAt: string
 }
 
+/** Durable per-instance minimal `@`-mention fallback tracker (3rd unanswered `@` bypasses stuck rules & resets strategy). */
+export interface PersistedMentionFallbackState {
+  unansweredKeys: string[]
+  lastFallbackSeq: number
+  fallbackReplyOnce?: boolean
+  updatedAt: string
+}
+
 /** Recorded when legacy `ops-wo-lease:<woId>` cache cannot be unambiguously mapped to one `(actor, run, lease)`. */
 export interface LegacyMigrationConflict {
   woId: string
@@ -310,6 +318,7 @@ export const KV = {
     contextCursorByInstance: family<string, [instanceKey: string]>('ops-inst-ctx-cursor:'),
     pendingControlAcksByInstance: family<PersistedPendingControlAck[], [instanceKey: string]>('ops-inst-pending-acks:'),
     ackedCommandsByInstance: family<string[], [instanceKey: string]>('ops-inst-acked-cmds:'),
+    mentionFallbackByInstance: family<PersistedMentionFallbackState, [instanceKey: string]>('ops-inst-mention-fb:'),
     masterTasksCursorByEnv: family<number, [scopeKey: string]>('ops-master-tasks-cursor:'),
     operationIdByAction: family<string, [actionKey: string]>('ops-action-opid:'),
     legacyMigrationConflictByWo: family<LegacyMigrationConflict, [woId: string]>('ops-legacy-conflict:'),

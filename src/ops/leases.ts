@@ -18,6 +18,7 @@ import {
   type LegacyMigrationConflict,
   type PersistedLocalUploadProposal,
   type PersistedMachineHold,
+  type PersistedMentionFallbackState,
   type PersistedWorkerLease,
 } from '../kv.ts'
 import { OpsApiError, type EnvScope, type OpsApiClient } from './client.ts'
@@ -828,6 +829,19 @@ export class WorkerLeaseManager {
         this.store.delete(KV.ops.ackedCommandsByInstance(oldKey))
       }
 
+      // 9b. Minimal `@`-mention fallback state
+      const oldFb = this.store.get(KV.ops.mentionFallbackByInstance(oldKey))
+      if (oldFb) {
+        const curFb = this.store.get(KV.ops.mentionFallbackByInstance(newKey))
+        this.store.set(KV.ops.mentionFallbackByInstance(newKey), {
+          unansweredKeys: [...new Set([...(oldFb.unansweredKeys ?? []), ...(curFb?.unansweredKeys ?? [])])].slice(-20),
+          lastFallbackSeq: Math.max(oldFb.lastFallbackSeq ?? 0, curFb?.lastFallbackSeq ?? 0),
+          ...(oldFb.fallbackReplyOnce || curFb?.fallbackReplyOnce ? { fallbackReplyOnce: true } : {}),
+          updatedAt: new Date().toISOString(),
+        })
+        this.store.delete(KV.ops.mentionFallbackByInstance(oldKey))
+      }
+
       // 10. Reverse ticket -> instanceKey pointers
       for (const tk of this.store.keys(KV.ops.instanceKeyByTicket)) {
         if (this.store.get(tk) === oldKey) {
@@ -1076,6 +1090,76 @@ export class WorkerLeaseManager {
     return this.store.get(KV.ops.modeByTicket(ticketId)) ?? 'work'
   }
 
+  /** Reads durable `@`-mention fallback state for one Worker instance. */
+  getMentionFallbackState(instanceKey: string): PersistedMentionFallbackState {
+    const existing = this.store.get(KV.ops.mentionFallbackByInstance(instanceKey))
+    return existing ?? { unansweredKeys: [], lastFallbackSeq: 0, updatedAt: '' }
+  }
+
+  /**
+   * Records one distinct unanswered human `@` mention for this Worker instance (deduplicated by `mentionKey`,
+   * ignoring messages at or before `lastFallbackSeq` so handled turns never double-count).
+   */
+  recordUnansweredMention(
+    instanceKey: string,
+    mentionKey: string,
+    seq = 0,
+  ): { count: number; state: PersistedMentionFallbackState } {
+    const prev = this.getMentionFallbackState(instanceKey)
+    if (Number.isFinite(seq) && seq > 0 && seq <= prev.lastFallbackSeq) {
+      return { count: prev.unansweredKeys.length, state: prev }
+    }
+    const cleanKey = mentionKey.trim()
+    if (!cleanKey) return { count: prev.unansweredKeys.length, state: prev }
+    const keys = prev.unansweredKeys.includes(cleanKey)
+      ? prev.unansweredKeys
+      : [...prev.unansweredKeys, cleanKey].slice(-20)
+    const next: PersistedMentionFallbackState = {
+      unansweredKeys: keys,
+      lastFallbackSeq: prev.lastFallbackSeq,
+      ...(prev.fallbackReplyOnce ? { fallbackReplyOnce: true } : {}),
+      updatedAt: new Date().toISOString(),
+    }
+    this.store.set(KV.ops.mentionFallbackByInstance(instanceKey), next)
+    return { count: next.unansweredKeys.length, state: next }
+  }
+
+  /** Resets unanswered `@` counter (and optionally anchors `lastFallbackSeq` / toggles one-shot fallback reply grant). */
+  resetMentionFallbackState(
+    instanceKey: string,
+    opts: { lastFallbackSeq?: number; grantReplyOnce?: boolean } = {},
+  ): void {
+    const prev = this.getMentionFallbackState(instanceKey)
+    const nextSeq = typeof opts.lastFallbackSeq === 'number' && Number.isFinite(opts.lastFallbackSeq)
+      ? Math.max(prev.lastFallbackSeq, Math.trunc(opts.lastFallbackSeq))
+      : prev.lastFallbackSeq
+    const nextGrant = opts.grantReplyOnce !== undefined ? opts.grantReplyOnce : Boolean(prev.fallbackReplyOnce)
+    this.store.set(KV.ops.mentionFallbackByInstance(instanceKey), {
+      unansweredKeys: [],
+      lastFallbackSeq: nextSeq,
+      ...(nextGrant ? { fallbackReplyOnce: true } : {}),
+      updatedAt: new Date().toISOString(),
+    })
+  }
+
+  /** True while this Worker instance holds a one-shot plain-text reply grant from a 3rd-`@` fallback wake. */
+  hasFallbackReplyGrant(instanceKey: string): boolean {
+    return this.store.get(KV.ops.mentionFallbackByInstance(instanceKey))?.fallbackReplyOnce === true
+  }
+
+  /** Consumes the one-shot fallback reply grant and clears any unanswered `@` strikes (back to healthy `@` mode). */
+  consumeFallbackReplyGrant(instanceKey: string): void {
+    const prev = this.store.get(KV.ops.mentionFallbackByInstance(instanceKey))
+    if (!prev) return
+    if (!prev.fallbackReplyOnce && prev.unansweredKeys.length === 0) return
+    this.store.set(KV.ops.mentionFallbackByInstance(instanceKey), {
+      unansweredKeys: [],
+      lastFallbackSeq: prev.lastFallbackSeq,
+      updatedAt: new Date().toISOString(),
+    })
+  }
+
+  /** Lists all active or paused Worker instances (across `envScope` if specified). */
   listActive(envScope?: EnvScope): PersistedWorkerLease[] {
     return this.listAll(envScope).filter(row => row.status === 'active' || row.status === 'paused')
   }

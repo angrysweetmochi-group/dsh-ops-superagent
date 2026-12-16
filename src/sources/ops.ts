@@ -76,6 +76,57 @@ function buildMentionTriggerPrompt(senderName: string, senderType: string, seq: 
   ].join('\n')
 }
 
+const MENTION_FALLBACK_THRESHOLD = 3
+
+function buildMentionFallbackPrompt(senderName: string, senderType: string, seq: number, text: string): string {
+  return [
+    `[连续 3 次 @ 无果触发最小兜底拉起 | 发送人：${senderName}(${senderType || 'human'}) | seq=${seq}]`,
+    text,
+    '（系统已自动清理原本地 @ 策略的去重、卡滞任务队列与挂起状态，并重新进入健康 @ 策略。请先调用 ops_get_work_order(after_seq=0)（必要时调用 ops_get_run_state）核对最新上下文，然后用 ops_post_message 简洁回复工程师并回到待命状态；未获机台授权前切勿操作现场机台工具。）',
+  ].join('\n')
+}
+
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+/**
+ * Hard safety gate for minimal 3rd-`@` fallback (ONLY 4 checks; human-paused Workers ARE allowed to resume on 3rd `@`):
+ * 1. Online with valid scoped worker token and Ticket
+ * 2. Not permanently stopped / revoked / completed
+ * 3. Not admin-override-stopped and not removed from the work order
+ * 4. Interactive work-order Worker (never read-only `kb_summary`)
+ */
+function isFallbackEligibleLease(lease: PersistedWorkerLease | undefined): lease is PersistedWorkerLease {
+  if (!lease) return false
+  if (!lease.workerToken || !lease.ticketId) return false
+  if (lease.status === 'stopped' || lease.status === 'revoked' || lease.status === 'completed') return false
+  if (lease.adminOverrideStopped || lease.removedFromOrder) return false
+  if (lease.workerRole !== 'worker') return false
+  return true
+}
+
+/** Lightweight text fallback when structured `mentions[]` is missing, preserving `#W1` vs `#W2` isolation. */
+function isFallbackTextMention(
+  text: string,
+  lease: Pick<PersistedWorkerLease, 'workerSuffix' | 'workerDisplayName'>,
+  hasSiblingWorkers = false,
+): boolean {
+  if (!text || !text.includes('@')) return false
+  const suffix = String(lease.workerSuffix || 'W1').trim()
+  if (suffix && new RegExp(`#${escapeRegExp(suffix)}(?![A-Za-z0-9_])`, 'i').test(text)) {
+    return true
+  }
+  const display = String(lease.workerDisplayName || '').trim()
+  if (display && text.toLowerCase().includes(`@${display.toLowerCase()}`)) {
+    return true
+  }
+  if (!hasSiblingWorkers && /@(?:dsh\s*superagent|resolver-bot)/i.test(text)) {
+    return true
+  }
+  return false
+}
+
 function buildStructuredTaskPrompt(opts: {
   woId: string
   taskRef: string
@@ -806,6 +857,162 @@ export class OpsWorkOrderController {
     if (this.host.leases.listByWo(woId, this.envScope()).length <= 1) {
       this.host.store.set(KV.ops.lastSeqByWo(woId), seq)
     }
+  }
+
+  /**
+   * Resolves a target Worker lease WITHOUT rejecting stale revisions (used strictly to count
+   * unanswered `@` strikes for the minimal 3rd-`@` fallback when normal `resolveTargetLease` dropped an event).
+   */
+  private findLeaseIgnoringRevisions(ev: ControlEventEnvelope): PersistedWorkerLease | undefined {
+    const woId = ev.workOrderId || String(ev.data.work_order_id ?? '').trim()
+    if (!woId) return undefined
+    const cfgEnv = this.envScope()
+    const evEnv = ev.envScope ? (ev.envScope === 'demo' ? 'demo' : 'prod') : cfgEnv
+    if (ev.envScope && evEnv !== cfgEnv) return undefined
+    const actorCandidate = (
+      ev.actorId
+      || ev.targetWorkerId
+      || String(ev.data.target_worker_id ?? ev.data.actor_id ?? ev.data.agent_actor_id ?? ev.data.mentioned_id ?? '').trim()
+    ) || undefined
+    const explicitActor = actorCandidate && actorCandidate !== 'bot:resolver' ? actorCandidate : undefined
+    const workerSuffix = String(ev.data.worker_suffix ?? '').trim() || undefined
+    const matched = this.host.leases.findInstance({
+      envScope: evEnv,
+      woId,
+      instanceId: ev.instanceId || undefined,
+      actorId: explicitActor,
+      runId: ev.runId || undefined,
+      workerSuffix,
+    })
+    if (matched) return matched
+    if (!ev.instanceId && !explicitActor && !ev.runId && !workerSuffix) {
+      const allOnWo = this.host.leases.listByWo(woId, evEnv)
+      if (allOnWo.length === 1) return allOnWo[0]
+    }
+    return undefined
+  }
+
+  /**
+   * Minimal 3rd-`@` fallback wake:
+   * 1) Clears ALL old local `@` strategy state (dedup sets, processed events, stuck taskInbox/earlyTasks,
+   *    stale approval/task state, MCP cache, and local `paused` state) and anchors `lastFallbackSeq` / `lastSeq`.
+   * 2) Runs one best-effort authoritative `control-state` sync so healthy `v1.1` tasks can resume cleanly.
+   * 3) If still not woken, directly wakes the Worker Ticket with a one-shot plain-text reply grant (`fallbackReplyOnce`)
+   *    that clears automatically after replying or finishing the turn — returning to healthy normal `@` mode.
+   */
+  private async executeMentionFallbackWake(
+    params: {
+      instanceKey: string
+      woId: string
+      ticketId: string
+      seq: number
+      senderId: string
+      senderName: string
+      senderType: string
+      text: string
+      createdAt: string
+      msgId?: string
+    },
+    signal?: AbortSignal,
+  ): Promise<boolean> {
+    let activeKey = params.instanceKey
+    let cleared = false
+    await this.withInstanceLock(activeKey, async () => {
+      const fresh = this.host.leases.getByInstanceKey(activeKey) ?? this.host.leases.getByTicket(params.ticketId)
+      if (!isFallbackEligibleLease(fresh)) return
+      if (this.host.isTurnRunning(fresh.ticketId)) return
+      activeKey = leaseKeyOf(fresh)
+
+      // 1. Wipe old `@` strategy state so the Worker cleanly re-enters healthy `@` mode
+      const prefix = `${activeKey}:`
+      for (const k of [...this.deliveredMentionKeys]) {
+        if (k.startsWith(prefix)) this.deliveredMentionKeys.delete(k)
+      }
+      this.host.store.delete(KV.ops.processedEventsByInstance(activeKey))
+      this.host.store.delete(KV.ops.taskInboxByInstance(activeKey))
+      this.purgeEarlyTasksForLease(fresh)
+      this.workerMcp.invalidateInstance(activeKey)
+
+      this.host.leases.updateControlStateByKey(activeKey, {
+        ...(fresh.status === 'paused' ? { status: 'active' } : {}),
+        activeTaskState: 'idle',
+        pendingApprovalRequestId: undefined,
+        pendingApprovalTaskRef: undefined,
+      })
+
+      this.host.leases.resetMentionFallbackState(activeKey, {
+        lastFallbackSeq: params.seq > 0 ? params.seq : undefined,
+        grantReplyOnce: true,
+      })
+      if (params.seq > 0 && params.seq > this.lastSeqOf(activeKey, params.woId)) {
+        this.setLastSeq(activeKey, params.woId, params.seq)
+      }
+      cleared = true
+    })
+    if (!cleared) return false
+
+    // 2. One best-effort authoritative sync (outside instance lock to avoid deadlock)
+    await this.reconcileMasterPendingTasks(signal, { fromZero: true }).catch(() => ({ pages: 0, fetched: 0, merged: 0, dispatched: 0 }))
+
+    // 3. Re-resolve latest key (in case sync rekeyed it) and wake directly if not already started by sync
+    const latestLease = this.host.leases.getByTicket(params.ticketId) ?? this.host.leases.getByInstanceKey(activeKey)
+    if (!isFallbackEligibleLease(latestLease)) return false
+    const finalKey = leaseKeyOf(latestLease)
+    let woken = false
+    await this.withInstanceLock(finalKey, async () => {
+      const current = this.host.leases.getByInstanceKey(finalKey)
+      if (!isFallbackEligibleLease(current)) return
+      // If authoritative sync ALREADY woke a healthy v1.1 task, keep that wake and mark done!
+      if (this.host.isTurnRunning(current.ticketId) || !this.host.leases.hasFallbackReplyGrant(finalKey)) {
+        woken = true
+        return
+      }
+      const ticket = this.host.store.tickets.get(current.ticketId)
+      if (!ticket) return
+      const trigKey = key(
+        'ops',
+        'mention-fallback',
+        finalKey,
+        params.seq > 0 ? String(params.seq) : (params.msgId || String(Date.now())),
+      )
+      const trig = this.buildTrigger(
+        trigKey,
+        params.woId,
+        params.senderId || params.senderName,
+        true,
+        buildMentionFallbackPrompt(params.senderName, params.senderType, params.seq > 0 ? params.seq : 0, params.text),
+        params.createdAt || new Date().toISOString(),
+        {
+          seq: params.seq > 0 ? params.seq : 0,
+          ...(params.msgId ? { msgId: params.msgId } : {}),
+          senderType: params.senderType,
+          senderName: params.senderName,
+          mentioned: true,
+          mentionFallback: true,
+          instanceKey: finalKey,
+        },
+      )
+      if (liveTicket(ticket) || ticket.ended?.by !== 'human') {
+        this.host.engine.deliverDirect(current.ticketId, trig, 'mention_fallback_3rd')
+      } else {
+        this.host.engine.wakeForSummary(current.ticketId, trig, 'mention_fallback_3rd')
+      }
+      if (params.seq > 0 && params.seq > this.lastSeqOf(finalKey, params.woId)) {
+        this.setLastSeq(finalKey, params.woId, params.seq)
+      }
+      woken = true
+      this.host.logger?.info(
+        '[ops-mention-fallback] Triggered 3rd-mention fallback wake for %s (%s) on seq=%d; cleared old @ strategy and re-entered healthy mode',
+        params.woId,
+        current.workerActorId || finalKey,
+        params.seq,
+      )
+      await this.sendHeartbeatByKey(finalKey, '收到连续第 3 次 @ 兜底指令，已清理旧 @ 策略并恢复响应', 'DSH-Worker', params.woId, signal, {
+        activityState: 'working',
+        waitingFor: '',
+      })
+    })
+    return woken
   }
 
   /**
@@ -1852,16 +2059,21 @@ export class OpsWorkOrderController {
 
     for (const lease of this.host.leases.listActive(cfg.envScope)) {
       if (lease.workerRole === 'kb_summary') continue
-      if (!isLeaseBindingReady(lease) && lease.protocolMode === 'v1.1') continue
       const instKey = leaseKeyOf(lease)
-      if (lease.protocolMode === 'v1.1') {
+      const bindingReady = isLeaseBindingReady(lease)
+      if (lease.protocolMode === 'v1.1' && bindingReady) {
         await this.retryPendingControlAcks(instKey, signal).catch(() => {})
         await this.workerMcp.reconcilePendingOperations(instKey, signal).catch(() => {})
         await this.drainEarlyTasksForInstance(instKey, signal)
-      } else {
+      } else if (lease.protocolMode !== 'v1.1') {
         await this.workerMcp.reconcilePendingLocalUploadProposals(instKey, signal).catch(() => {})
       }
-      messages += await this.syncWorkOrderMessagesAndHold(lease, signal)
+      if (lease.protocolMode === 'v1.1' && !bindingReady) {
+        // Still poll messages read-only so 3 consecutive unanswered `@`s can trigger minimal fallback wake
+        messages += await this.syncWorkOrderMessagesAndHold(lease, signal).catch(() => 0)
+      } else {
+        messages += await this.syncWorkOrderMessagesAndHold(lease, signal)
+      }
     }
 
     await this.reconcileMasterPendingTasks(signal, { fromZero: false }).catch(() => {})
@@ -2084,9 +2296,11 @@ export class OpsWorkOrderController {
         : []
     const hasSiblings = this.host.leases.listByWo(woId, this.envScope()).filter(r => r.status === 'active' || r.status === 'paused').length > 1
 
-    return this.withInstanceLock(instKey, async () => {
+    let pendingFallback: Parameters<OpsWorkOrderController['executeMentionFallbackWake']>[0] | undefined
+    const deliveredFromPoll = await this.withInstanceLock(instKey, async () => {
       const freshLease = this.host.leases.getByInstanceKey(instKey)
       const effectiveWorkerId = freshLease?.workerActorId || workerActorId
+      const canonicalWorkerId = `worker:${woId}:${freshLease?.workerSuffix || lease.workerSuffix || 'W1'}`
       const canTrigger = Boolean(
         freshLease
         && freshLease.status === 'active'
@@ -2095,6 +2309,7 @@ export class OpsWorkOrderController {
         && !freshLease.adminOverrideStopped
         && !freshLease.removedFromOrder,
       )
+      const fallbackEligible = isFallbackEligibleLease(freshLease)
       let maxSeq = this.lastSeqOf(instKey, woId)
       let deliveredCount = 0
       for (const msg of rawMessages) {
@@ -2105,7 +2320,23 @@ export class OpsWorkOrderController {
         const rawText = String(msg.text ?? msg.content ?? '').trim()
         const hasAttachments = Array.isArray(msg.attachments) && msg.attachments.length > 0
         const text = rawText || (hasAttachments ? '[附图消息，请查看共享区最新附件]' : '')
-        if (!text || senderType === 'bot' || senderType === 'system' || senderId === effectiveWorkerId || senderId === 'bot:resolver' || senderId.startsWith(`worker:${woId}:`)) {
+
+        // Worker replied in the work order -> clear unanswered `@` strikes & advance fallback anchor
+        const isFromThisWorker = Boolean(
+          senderId
+          && (
+            senderId.toLowerCase() === effectiveWorkerId.toLowerCase()
+            || senderId.toLowerCase() === canonicalWorkerId.toLowerCase()
+            || senderId.toLowerCase() === `sim:${canonicalWorkerId}`.toLowerCase()
+          ),
+        )
+        if (isFromThisWorker) {
+          this.host.leases.resetMentionFallbackState(instKey, { lastFallbackSeq: seq, grantReplyOnce: false })
+          maxSeq = seq
+          continue
+        }
+
+        if (!text || senderType === 'bot' || senderType === 'system' || senderId === 'bot:resolver' || senderId.startsWith(`worker:${woId}:`)) {
           maxSeq = seq
           continue
         }
@@ -2121,18 +2352,48 @@ export class OpsWorkOrderController {
           continue
         }
         const mentions = parseMessageMentions(msg)
-        const isMentionedMe = freshLease ? isMentionTargetingLease(mentions, woId, freshLease, hasSiblings) : false
+        const isMentionedMe = freshLease
+          ? (
+            isMentionTargetingLease(mentions, woId, freshLease, hasSiblings)
+            || (mentions.length === 0 && isFallbackTextMention(text, freshLease, hasSiblings))
+          )
+          : false
         if (!isMentionedMe) {
           maxSeq = seq
           continue
         }
+
+        const senderName = String(msg.sender_name ?? senderId ?? '用户').trim()
+        const recordStrikeAndCheckFallback = (): boolean => {
+          if (!fallbackEligible || !freshLease) return false
+          const strike = this.host.leases.recordUnansweredMention(instKey, `seq:${seq}`, seq)
+          if (strike.count >= MENTION_FALLBACK_THRESHOLD && !this.host.isTurnRunning(freshLease.ticketId)) {
+            pendingFallback = {
+              instanceKey: instKey,
+              woId,
+              ticketId: freshLease.ticketId,
+              seq,
+              senderId,
+              senderName,
+              senderType,
+              text,
+              createdAt: String(msg.created_at ?? new Date().toISOString()),
+              msgId: String(msg.msg_id ?? ''),
+            }
+            return true
+          }
+          return false
+        }
+
         if (!canTrigger) {
           maxSeq = seq
+          if (recordStrikeAndCheckFallback()) break
           continue
         }
         const dedupKey = `${instKey}:${seq}`
         if (this.deliveredMentionKeys.has(dedupKey)) {
           maxSeq = seq
+          if (recordStrikeAndCheckFallback()) break
           continue
         }
         // P0-02: v1.1 instances MUST NEVER start/wake the model from polled chat text lacking a valid Center task_ref!
@@ -2158,13 +2419,17 @@ export class OpsWorkOrderController {
               data: msg,
             }, { signal })
             this.deliveredMentionKeys.add(dedupKey)
+            this.host.leases.resetMentionFallbackState(instKey, { lastFallbackSeq: seq, grantReplyOnce: false })
             deliveredCount++
+          } else {
+            maxSeq = seq
+            if (recordStrikeAndCheckFallback()) break
+            continue
           }
           maxSeq = seq
           continue
         }
 
-        const senderName = String(msg.sender_name ?? senderId ?? '用户').trim()
         const trig = this.buildTrigger(
           key('ops', 'mention', instKey, String(seq)),
           woId,
@@ -2177,12 +2442,15 @@ export class OpsWorkOrderController {
         const ticket = this.host.store.tickets.get(ticketId)
         if (ticket && (liveTicket(ticket) || ticket.ended?.by !== 'human')) {
           this.deliveredMentionKeys.add(dedupKey)
+          this.host.leases.resetMentionFallbackState(instKey, { lastFallbackSeq: seq, grantReplyOnce: false })
           this.host.engine.deliverDirect(ticketId, trig, 'mention_only')
           deliveredCount++
           maxSeq = seq
           this.host.logger?.info('[ops-poll] Woke %s (%s) on @mention seq=%d from %s', woId, effectiveWorkerId, seq, senderName)
         } else {
           this.host.logger?.warn('[ops-poll] Could not wake %s on @mention seq=%d (ticket=%s endedBy=%s)', woId, seq, ticket ? ticket.id : 'missing', ticket?.ended?.by ?? 'none')
+          maxSeq = seq
+          if (recordStrikeAndCheckFallback()) break
         }
       }
       if (maxSeq > this.lastSeqOf(instKey, woId)) {
@@ -2196,6 +2464,11 @@ export class OpsWorkOrderController {
       }
       return deliveredCount
     })
+    if (pendingFallback) {
+      const woke = await this.executeMentionFallbackWake(pendingFallback, signal)
+      return deliveredFromPoll + (woke ? 1 : 0)
+    }
+    return deliveredFromPoll
   }
 
   /**
@@ -2220,6 +2493,9 @@ export class OpsWorkOrderController {
         await this.checkpointNegotiatedHoldInner(instKey, woId, ticketId, holdSig, signal)
       }
       const fresh = this.host.leases.getByTicket(ticketId)
+      if (fresh && !this.host.isTurnRunning(ticketId)) {
+        this.host.leases.consumeFallbackReplyGrant(leaseKeyOf(fresh))
+      }
       if (fresh && fresh.workerRole === 'worker' && fresh.status === 'active' && !this.host.isTurnRunning(ticketId)) {
         // R2-05 / 21-01: If any inbox tasks waited while this instance was busy, process next pending task now
         if (fresh.protocolMode === 'v1.1' && isLeaseBindingReady(fresh)) {
@@ -2811,6 +3087,10 @@ export class OpsWorkOrderController {
         executorTriggerId: trigId,
         pendingContextCursor: undefined,
       })
+      this.host.leases.resetMentionFallbackState(instanceKey, {
+        lastFallbackSeq: item.seq ?? 0,
+        grantReplyOnce: false,
+      })
       dispatchedCount++
       this.host.logger?.info('[ops-v11] Dispatched task %s (rev=%d reason=%s) to %s (%s)', item.taskRef, item.taskRevision, item.triggerReason, postLease.woId, instanceKey)
       await this.sendHeartbeatByKey(instanceKey, `正在执行任务 ${item.taskRef} (${item.triggerReason})`, 'DSH-Worker', postLease.woId, signal, {
@@ -2933,7 +3213,9 @@ export class OpsWorkOrderController {
     }
 
     if (eventName === 'agent.mentioned') {
-      const targetLease = this.resolveTargetLease(ev)
+      const resolvedTarget = this.resolveTargetLease(ev)
+      const fallbackOnlyTarget = !resolvedTarget ? this.findLeaseIgnoringRevisions(ev) : undefined
+      const targetLease = resolvedTarget ?? fallbackOnlyTarget
       if (!targetLease || !targetLease.ticketId) {
         // P0-02 / 21-01: If a structured Center task arrives BEFORE workspace/Ticket creation finishes, buffer it durably
         // BEFORE advancing the SSE cursor so both orderings (workspace-first vs SSE-first) recover cleanly!
@@ -2944,6 +3226,7 @@ export class OpsWorkOrderController {
         return
       }
       const instKey = leaseKeyOf(targetLease)
+      let pendingFallback: Parameters<OpsWorkOrderController['executeMentionFallbackWake']>[0] | undefined
       await this.withInstanceLock(instKey, async () => {
         const lease = this.host.leases.getByInstanceKey(instKey)
         if (!lease || !lease.ticketId) {
@@ -2951,32 +3234,7 @@ export class OpsWorkOrderController {
           return
         }
         if (lease.workerRole !== 'worker' || lease.adminOverrideStopped || lease.removedFromOrder) return
-        if (lease.status === 'stopped' || lease.status === 'revoked' || lease.status === 'completed') return
-
-        // v1.1/v1.2 structured task delivery (`task_ref` present):
-        // Step 5: ALWAYS durably persist into inbox BEFORE returning (even when paused, busy, or workspace not ready yet!)
-        if (ev.taskRef) {
-          await this.receiveStructuredTaskEvent(lease, ev, { signal })
-          return
-        }
-
-        if (lease.status !== 'active') return
-
-        // P0-02: v1.1 instances MUST NEVER start/wake the model from SSE text events lacking a valid Center task_ref!
-        if (lease.protocolMode === 'v1.1') {
-          if (isLeaseBindingReady(lease)) {
-            const seq = Number(ev.data.seq ?? 0)
-            if (Number.isFinite(seq) && seq > this.lastSeqOf(instKey, woId)) {
-              this.setLastSeq(instKey, woId, seq)
-            }
-          }
-          return
-        }
-
-        // Legacy text-based mention path — NEVER execute approval card text or duplicate v1.1 approval decisions!
-        if (isApprovalCardMessage(ev.data)) return
-        const reqId = ev.machineAuth?.request_id || String(ev.data.request_id ?? '').trim()
-        if (reqId && this.workerMcp.hasProcessedApproval(instKey, reqId)) return
+        if (lease.status === 'stopped' || lease.status === 'revoked' || lease.status === 'completed' || !lease.workerToken) return
 
         const senderId = String(ev.data.sender_id ?? ev.data.sender_actor_id ?? '').trim()
         const senderType = String(ev.data.sender_type ?? '').trim().toLowerCase()
@@ -2986,30 +3244,111 @@ export class OpsWorkOrderController {
         const text = rawText || (hasAttachments ? '[附图消息，请查看共享区最新附件]' : '')
         const seq = Number(ev.data.seq ?? 0)
         const targetWorkerId = String(ev.targetWorkerId ?? ev.actorId ?? ev.data.target_worker_id ?? ev.data.mentioned_id ?? '').trim()
-
-        if (!text) return
-        if (senderType === 'bot' || senderType === 'system') return
-        if (senderId === lease.workerActorId || senderId === 'bot:resolver' || senderId.startsWith(`worker:${woId}:`)) return
         const canonicalWorkerId = `worker:${woId}:${lease.workerSuffix || 'W1'}`
-        if (
-          targetWorkerId
-          && targetWorkerId !== 'bot:resolver'
-          && targetWorkerId.toLowerCase() !== lease.workerActorId.toLowerCase()
-          && targetWorkerId.toLowerCase() !== canonicalWorkerId.toLowerCase()
-          && targetWorkerId.toLowerCase() !== `sim:${canonicalWorkerId}`.toLowerCase()
-        ) {
+        const isHumanTargetMention = Boolean(
+          text
+          && !isApprovalCardMessage(ev.data)
+          && senderType !== 'bot'
+          && senderType !== 'system'
+          && senderId !== lease.workerActorId
+          && senderId !== 'bot:resolver'
+          && !senderId.startsWith(`worker:${woId}:`)
+          && (
+            !targetWorkerId
+            || targetWorkerId === 'bot:resolver'
+            || targetWorkerId.toLowerCase() === lease.workerActorId.toLowerCase()
+            || targetWorkerId.toLowerCase() === canonicalWorkerId.toLowerCase()
+            || targetWorkerId.toLowerCase() === `sim:${canonicalWorkerId}`.toLowerCase()
+          ),
+        )
+        const mentionStrikeKey = Number.isFinite(seq) && seq > 0
+          ? `seq:${seq}`
+          : `ev:${String(ev.eventId ?? ev.data.msg_id ?? ev.seqId ?? Date.now())}`
+
+        const recordSseStrike = (): void => {
+          if (!isHumanTargetMention || !isFallbackEligibleLease(lease)) return
+          const strike = this.host.leases.recordUnansweredMention(instKey, mentionStrikeKey, Number.isFinite(seq) ? seq : 0)
+          if (strike.count >= MENTION_FALLBACK_THRESHOLD && !this.host.isTurnRunning(lease.ticketId)) {
+            pendingFallback = {
+              instanceKey: instKey,
+              woId,
+              ticketId: lease.ticketId,
+              seq: Number.isFinite(seq) ? seq : 0,
+              senderId,
+              senderName,
+              senderType,
+              text,
+              createdAt: String(ev.data.created_at ?? new Date().toISOString()),
+              msgId: String(ev.data.msg_id ?? ''),
+            }
+          }
+        }
+
+        // Normal revision check rejected this `@` event -> do NOT wake on 1st/2nd, only count strike for 3rd fallback
+        if (!resolvedTarget) {
+          recordSseStrike()
           return
         }
+
+        // v1.1/v1.2 structured task delivery (`task_ref` present):
+        // Step 5: ALWAYS durably persist into inbox BEFORE returning (even when paused, busy, or workspace not ready yet!)
+        if (ev.taskRef) {
+          const taskRef = ev.taskRef
+          const taskRev = ev.taskRevision ?? (Number(ev.data.revision ?? ev.data.task_revision ?? 1) || 1)
+          await this.receiveStructuredTaskEvent(lease, ev, { signal })
+          const inboxItem = (this.host.store.get(KV.ops.taskInboxByInstance(instKey)) ?? [])
+            .find(t => t.taskRef === taskRef && t.taskRevision === taskRev)
+          if (inboxItem?.state === 'dispatched') {
+            this.host.leases.resetMentionFallbackState(instKey, {
+              lastFallbackSeq: Number.isFinite(seq) && seq > 0 ? seq : undefined,
+              grantReplyOnce: false,
+            })
+          } else {
+            recordSseStrike()
+          }
+          return
+        }
+
+        if (lease.status !== 'active') {
+          recordSseStrike()
+          return
+        }
+
+        // P0-02: v1.1 instances MUST NEVER start/wake the model from SSE text events lacking a valid Center task_ref!
+        if (lease.protocolMode === 'v1.1') {
+          if (isLeaseBindingReady(lease)) {
+            if (Number.isFinite(seq) && seq > this.lastSeqOf(instKey, woId)) {
+              this.setLastSeq(instKey, woId, seq)
+            }
+          }
+          recordSseStrike()
+          return
+        }
+
+        // Legacy text-based mention path — NEVER execute approval card text or duplicate v1.1 approval decisions!
+        if (isApprovalCardMessage(ev.data)) return
+        const reqId = ev.machineAuth?.request_id || String(ev.data.request_id ?? '').trim()
+        if (reqId && this.workerMcp.hasProcessedApproval(instKey, reqId)) return
+        if (!isHumanTargetMention) return
 
         const prevSeq = this.lastSeqOf(instKey, woId)
         const dedupKey = seq > 0
           ? `${instKey}:${seq}`
           : `${instKey}:msg:${String(ev.eventId ?? ev.data.msg_id ?? ev.seqId ?? Date.now())}`
-        if (this.deliveredMentionKeys.has(dedupKey)) return
-        if (Number.isFinite(seq) && seq > 0 && seq <= prevSeq) return
+        if (this.deliveredMentionKeys.has(dedupKey)) {
+          recordSseStrike()
+          return
+        }
+        if (Number.isFinite(seq) && seq > 0 && seq <= prevSeq) {
+          recordSseStrike()
+          return
+        }
 
         const ticket = this.host.store.tickets.get(lease.ticketId)
-        if (!ticket || (!liveTicket(ticket) && ticket.ended?.by === 'human')) return
+        if (!ticket || (!liveTicket(ticket) && ticket.ended?.by === 'human')) {
+          recordSseStrike()
+          return
+        }
 
         const trig = this.buildTrigger(
           key('ops', 'mention', instKey, seq > 0 ? String(seq) : String(ev.eventId ?? ev.data.msg_id ?? ev.seqId ?? Date.now())),
@@ -3031,6 +3370,10 @@ export class OpsWorkOrderController {
         if (Number.isFinite(seq) && seq > prevSeq) {
           this.setLastSeq(instKey, woId, seq)
         }
+        this.host.leases.resetMentionFallbackState(instKey, {
+          lastFallbackSeq: Number.isFinite(seq) && seq > 0 ? seq : undefined,
+          grantReplyOnce: false,
+        })
         this.host.engine.deliverDirect(lease.ticketId, trig, 'mention_only')
         this.host.logger?.info('[ops-sse] Woke %s (%s) on agent.mentioned seq=%d from %s', woId, lease.workerActorId || canonicalWorkerId, seq, senderName)
         await this.sendHeartbeatByKey(instKey, '收到 @ 指令，正在读取最新上下文并响应', 'DSH-Worker', woId, signal, {
@@ -3038,6 +3381,9 @@ export class OpsWorkOrderController {
           waitingFor: '',
         })
       })
+      if (pendingFallback) {
+        await this.executeMentionFallbackWake(pendingFallback, signal)
+      }
       return
     }
 

@@ -27,7 +27,7 @@ import {
   type OpsPastedImage,
 } from '../../ops/client.ts'
 import type { ContextArchiver } from '../../ops/context-archive.ts'
-import { leaseKeyOf, type WorkerLeaseManager } from '../../ops/leases.ts'
+import { isLeaseBindingReady, leaseKeyOf, type WorkerLeaseManager } from '../../ops/leases.ts'
 import type { WorkerMcpSessionManager } from '../../ops/worker-mcp.ts'
 import { tool, type Tool } from './tool.ts'
 
@@ -753,9 +753,18 @@ export function opsWorkerTools(host: OpsWorkerToolsHost, ticket: Ticket): Tool[]
       execute: async (args, signal) => {
         const lease = requireLease(host, ticketId, woId)
         assertWritableWorkMode(lease)
-        assertBindingReady(lease, '发送工单消息')
+        const instKey = leaseKeyOf(lease)
+        const hasFallbackReply = host.leases.hasFallbackReplyGrant?.(instKey) === true
+        if (!hasFallbackReply) {
+          assertBindingReady(lease, '发送工单消息')
+        }
         try {
-          return await executeOrderActionSinglePath(
+          if (hasFallbackReply && lease.protocolMode === 'v1.1' && (!isLeaseBindingReady(lease) || !lease.activeTaskRef || !host.workerMcp)) {
+            const res = await clientForLease(host, lease).postMessage(woId, args.text, args.request_id, signal)
+            host.leases.consumeFallbackReplyGrant?.(instKey)
+            return res
+          }
+          const res = await executeOrderActionSinglePath(
             host,
             lease,
             'ops_post_message',
@@ -764,6 +773,10 @@ export function opsWorkerTools(host: OpsWorkerToolsHost, ticket: Ticket): Tool[]
             signal,
             { strictUnified: true },
           )
+          if (hasFallbackReply) {
+            host.leases.consumeFallbackReplyGrant?.(instKey)
+          }
+          return res
         } catch (error) {
           return await handleToolControlError(host, lease, error, signal)
         }
