@@ -1345,7 +1345,7 @@ export class OpsWorkOrderController {
               leaseRevision: snapLeaseRev,
               protocolVersion: String(wh.protocol_version ?? '').trim() || undefined,
               centerBindStatusRaw: wh.center_bind_status,
-            })
+            }, { fromControlStateSnapshot: true })
           } catch (error) {
             if (error instanceof OpsApiError && error.code === 'stale_binding') return
             throw error
@@ -2964,9 +2964,11 @@ export class OpsWorkOrderController {
 
         // P0-02: v1.1 instances MUST NEVER start/wake the model from SSE text events lacking a valid Center task_ref!
         if (lease.protocolMode === 'v1.1') {
-          const seq = Number(ev.data.seq ?? 0)
-          if (Number.isFinite(seq) && seq > this.lastSeqOf(instKey, woId)) {
-            this.setLastSeq(instKey, woId, seq)
+          if (isLeaseBindingReady(lease)) {
+            const seq = Number(ev.data.seq ?? 0)
+            if (Number.isFinite(seq) && seq > this.lastSeqOf(instKey, woId)) {
+              this.setLastSeq(instKey, woId, seq)
+            }
           }
           return
         }

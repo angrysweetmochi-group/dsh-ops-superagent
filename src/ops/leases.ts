@@ -52,6 +52,55 @@ export function isUnifiedProtocolVersion(raw: unknown): boolean {
   return /^v1\.\d+$/i.test(String(raw ?? '').trim())
 }
 
+/**
+ * Returns true ONLY when a server payload carries a genuine Agent Center unified-protocol signal:
+ * - non-empty `instance_id`, `agent_id`, or `template_id`
+ * - `binding_pending === true`
+ * - explicit non-unbound Center bind state (`bound | pending_bind | pending_binding | waiting_binding | bind_failed | template_required`)
+ *
+ * Does NOT treat M's SQL fallback defaults (`protocol_version='v1.1'`, `center_bind_status='unbound'`,
+ * `lease_revision/run_revision/binding_revision=1`, `template_revision/policy_revision=0`) on legacy unbound rows
+ * as an upgrade into unified Center mode.
+ */
+export function hasAuthoritativeCenterSignal(params: {
+  centerBindStatusRaw?: unknown
+  legacyBindingStatusRaw?: unknown
+  bindingPendingFlag?: unknown
+  instanceId?: string
+  agentId?: string
+  templateId?: string
+}): boolean {
+  if (params.bindingPendingFlag === true) return true
+  if (String(params.instanceId ?? '').trim()) return true
+  if (String(params.agentId ?? '').trim()) return true
+  if (String(params.templateId ?? '').trim()) return true
+  const canonical = String(params.centerBindStatusRaw ?? '').trim().toLowerCase()
+  const legacy = String(params.legacyBindingStatusRaw ?? '').trim().toLowerCase()
+  const raw = canonical || legacy
+  return (
+    raw === 'bound'
+    || raw === 'pending_bind'
+    || raw === 'pending_binding'
+    || raw === 'waiting_binding'
+    || raw === 'bind_failed'
+    || raw === 'template_required'
+  )
+}
+
+function isExplicitUnboundWithoutCenterMeta(params: {
+  centerBindStatusRaw?: unknown
+  legacyBindingStatusRaw?: unknown
+  bindingPendingFlag?: unknown
+  instanceId?: string
+  agentId?: string
+  templateId?: string
+}): boolean {
+  if (hasAuthoritativeCenterSignal(params)) return false
+  const canonical = String(params.centerBindStatusRaw ?? '').trim().toLowerCase()
+  const legacy = String(params.legacyBindingStatusRaw ?? '').trim().toLowerCase()
+  return canonical === 'unbound' || (!canonical && legacy === 'unbound')
+}
+
 function firstNonEmpty(...values: unknown[]): string {
   for (const v of values) {
     if (typeof v === 'string' && v.trim()) return v.trim()
@@ -270,26 +319,36 @@ export function parseDispatchLease(
   const bindingPendingFlag = resp.binding_pending === true || dataObj?.binding_pending === true || worker?.binding_pending === true || lease.binding_pending === true
   const protocolVersionRaw = firstNonEmpty(resp.protocol_version, dataObj?.protocol_version, worker?.protocol_version, lease.protocol_version, binding.protocol_version)
 
-  const hasV11Metadata = Boolean(
-    isUnifiedProtocolVersion(protocolVersionRaw)
-    || instanceId
-    || agentId
+  const isSqlDefaultUnboundLegacy = isExplicitUnboundWithoutCenterMeta({
+    centerBindStatusRaw: centerBindRaw,
+    legacyBindingStatusRaw: legacyBindRaw,
+    bindingPendingFlag,
+    instanceId,
+    agentId,
+    templateId,
+  })
+  const hasV11Metadata = !isSqlDefaultUnboundLegacy && Boolean(
+    hasAuthoritativeCenterSignal({
+      centerBindStatusRaw: centerBindRaw,
+      legacyBindingStatusRaw: legacyBindRaw,
+      bindingPendingFlag,
+      instanceId,
+      agentId,
+      templateId,
+    })
+    || isUnifiedProtocolVersion(protocolVersionRaw)
     || controllerId
-    || templateId
     || templateRevision !== undefined
     || bindingRevision !== undefined
     || policyRevision !== undefined
     || runRevision !== undefined
-    || leaseRevision !== undefined
-    || centerBindRaw !== undefined
-    || legacyBindRaw !== undefined
-    || bindingPendingFlag,
+    || leaseRevision !== undefined,
   )
 
   const protocolMode: 'v1.1' | 'legacy' = hasV11Metadata ? 'v1.1' : 'legacy'
   const { centerBindStatus, bindingStatus } = resolveBindingStatus({
-    centerBindStatusRaw: centerBindRaw,
-    legacyBindingStatusRaw: legacyBindRaw,
+    centerBindStatusRaw: isSqlDefaultUnboundLegacy ? undefined : centerBindRaw,
+    legacyBindingStatusRaw: isSqlDefaultUnboundLegacy ? undefined : legacyBindRaw,
     bindingPendingFlag,
     instanceId,
     hasV11Metadata,
@@ -824,7 +883,7 @@ export class WorkerLeaseManager {
   applyAuthoritativeBinding(
     currentKey: string,
     snap: AuthoritativeBindingSnapshot,
-    opts: { allowReplaceInstance?: boolean; directBindingRevision?: boolean } = {},
+    opts: { allowReplaceInstance?: boolean; directBindingRevision?: boolean; fromControlStateSnapshot?: boolean } = {},
   ): AuthoritativeBindingApplyResult | undefined {
     const current = this.getByInstanceKey(currentKey)
     if (!current) return undefined
@@ -839,8 +898,37 @@ export class WorkerLeaseManager {
     const nextControllerId = String(snap.controllerId ?? '').trim() || current.controllerId || ''
     const nextTemplateId = String(snap.templateId ?? '').trim() || current.templateId || ''
 
-    const hasServerV11Metadata = Boolean(
+    const incomingCenterSignal = hasAuthoritativeCenterSignal({
+      centerBindStatusRaw: snap.centerBindStatusRaw,
+      legacyBindingStatusRaw: snap.legacyBindingStatusRaw,
+      bindingPendingFlag: snap.bindingPendingFlag,
+      instanceId: incomingInst,
+      agentId: String(snap.agentId ?? '').trim(),
+      templateId: String(snap.templateId ?? '').trim(),
+    })
+    const currentHasCenterIdentity = Boolean(
+      current.instanceId?.trim()
+      || current.agentId?.trim()
+      || current.templateId?.trim()
+      || current.centerBindStatus === 'bound'
+      || current.centerBindStatus === 'bind_failed'
+      || current.bindingStatus === 'bound'
+      || current.bindingStatus === 'bind_failed',
+    )
+    const isUnboundControlStateFallback = Boolean(
+      opts.fromControlStateSnapshot
+      && !incomingCenterSignal
+      && !currentHasCenterIdentity
+      && (
+        current.protocolMode !== 'v1.1'
+        || current.bindingStatus === 'unbound'
+        || (current.bindingStatus === 'pending_binding' && Boolean(current.ticketId))
+      ),
+    )
+
+    const hasServerV11Metadata = !isUnboundControlStateFallback && Boolean(
       current.protocolMode === 'v1.1'
+      || incomingCenterSignal
       || isUnifiedProtocolVersion(snap.protocolVersion)
       || nextInstId
       || nextAgentId
@@ -856,23 +944,27 @@ export class WorkerLeaseManager {
     )
     const nextProtocolMode: 'v1.1' | 'legacy' = hasServerV11Metadata ? 'v1.1' : 'legacy'
 
-    const hasExplicitBindState = snap.centerBindStatusRaw !== undefined
+    const hasExplicitBindState = !isUnboundControlStateFallback && (
+      snap.centerBindStatusRaw !== undefined
       || snap.legacyBindingStatusRaw !== undefined
       || snap.bindingPendingFlag === true
-    const resolvedBind = hasExplicitBindState
-      ? resolveBindingStatus({
-        centerBindStatusRaw: snap.centerBindStatusRaw,
-        legacyBindingStatusRaw: snap.legacyBindingStatusRaw,
-        bindingPendingFlag: snap.bindingPendingFlag,
-        instanceId: nextInstId,
-        hasV11Metadata: nextProtocolMode === 'v1.1',
-      })
-      : resolveBindingStatus({
-        centerBindStatusRaw: current.centerBindStatus,
-        legacyBindingStatusRaw: current.bindingStatus === 'legacy' ? undefined : current.bindingStatus,
-        instanceId: nextInstId,
-        hasV11Metadata: nextProtocolMode === 'v1.1',
-      })
+    )
+    const resolvedBind = isUnboundControlStateFallback
+      ? { bindingStatus: 'legacy' as InternalBindingStatus }
+      : hasExplicitBindState
+        ? resolveBindingStatus({
+          centerBindStatusRaw: snap.centerBindStatusRaw,
+          legacyBindingStatusRaw: snap.legacyBindingStatusRaw,
+          bindingPendingFlag: snap.bindingPendingFlag,
+          instanceId: nextInstId,
+          hasV11Metadata: nextProtocolMode === 'v1.1',
+        })
+        : resolveBindingStatus({
+          centerBindStatusRaw: current.centerBindStatus,
+          legacyBindingStatusRaw: current.bindingStatus === 'legacy' ? undefined : current.bindingStatus,
+          instanceId: nextInstId,
+          hasV11Metadata: nextProtocolMode === 'v1.1',
+        })
 
     const nextRunRev = snap.runRevision !== undefined
       ? Math.max(snap.runRevision, current.runRevision ?? 0)
@@ -909,8 +1001,9 @@ export class WorkerLeaseManager {
       || (Boolean(opts.allowReplaceInstance) && Boolean(nextInstId) && nextInstId !== current.instanceId)
     const targetKey = canRekey ? canonicalKey : currentKey
 
+    const { centerBindStatus: _dropPrevCenterBind, ...restCurrent } = current
     const nextLease: PersistedWorkerLease = {
-      ...current,
+      ...restCurrent,
       envScope,
       instanceKey: targetKey,
       protocolMode: nextProtocolMode,
@@ -1156,23 +1249,23 @@ export class WorkerLeaseManager {
       }
 
       const hasV11Meta = Boolean(
-        legacy.protocolMode === 'v1.1'
-        || legacy.instanceId
-        || legacy.agentId
-        || legacy.controllerId
-        || legacy.templateId
-        || legacy.templateRevision !== undefined
-        || legacy.bindingRevision !== undefined
-        || legacy.policyRevision !== undefined
-        || legacy.runRevision !== undefined
-        || legacy.leaseRevision !== undefined
-        || legacy.centerBindStatus !== undefined
-        || (legacy.bindingStatus !== undefined && legacy.bindingStatus !== 'legacy'),
+        hasAuthoritativeCenterSignal({
+          centerBindStatusRaw: legacy.centerBindStatus,
+          legacyBindingStatusRaw: legacy.bindingStatus === 'legacy' ? undefined : legacy.bindingStatus,
+          instanceId: legacy.instanceId,
+          agentId: legacy.agentId,
+          templateId: legacy.templateId,
+        })
+        || (
+          legacy.protocolMode === 'v1.1'
+          && legacy.centerBindStatus !== 'unbound'
+          && legacy.bindingStatus !== 'unbound'
+        ),
       )
       const protocolMode: 'v1.1' | 'legacy' = hasV11Meta ? 'v1.1' : 'legacy'
       const { centerBindStatus, bindingStatus } = resolveBindingStatus({
-        centerBindStatusRaw: legacy.centerBindStatus,
-        legacyBindingStatusRaw: legacy.bindingStatus === 'legacy' ? undefined : legacy.bindingStatus,
+        centerBindStatusRaw: hasV11Meta ? legacy.centerBindStatus : undefined,
+        legacyBindingStatusRaw: hasV11Meta && legacy.bindingStatus !== 'legacy' ? legacy.bindingStatus : undefined,
         instanceId: legacy.instanceId,
         hasV11Metadata: hasV11Meta,
       })
@@ -1184,8 +1277,9 @@ export class WorkerLeaseManager {
         leaseId,
         bindingStatus,
       })
+      const { centerBindStatus: _dropLegacyCenterBind, ...restLegacy } = legacy
       const migratedLease: PersistedWorkerLease = {
-        ...legacy,
+        ...restLegacy,
         envScope: legacyEnv,
         instanceKey: instKey,
         protocolMode,
@@ -1473,9 +1567,37 @@ export class WorkerLeaseManager {
     const centerBindRaw = leaseObj.center_bind_status ?? bindingNested?.center_bind_status ?? extended.center_bind_status ?? dataObj?.center_bind_status
     const legacyBindRaw = leaseObj.binding_status ?? bindingNested?.status ?? extended.binding_status ?? dataObj?.binding_status
     const bindingPendingFlag = leaseObj.binding_pending === true || extended.binding_pending === true || dataObj?.binding_pending === true
-    const hasExplicitBindState = centerBindRaw !== undefined || legacyBindRaw !== undefined || bindingPendingFlag
-    const hasServerV11Metadata = Boolean(
+    const incomingCenterSignal = hasAuthoritativeCenterSignal({
+      centerBindStatusRaw: centerBindRaw,
+      legacyBindingStatusRaw: legacyBindRaw,
+      bindingPendingFlag,
+      instanceId: nextInstId,
+      agentId: firstNonEmpty(leaseObj.agent_id, bindingNested?.agent_id, extended.agent_id, dataObj?.agent_id),
+      templateId: firstNonEmpty(leaseObj.template_id, bindingNested?.template_id, extended.template_id, dataObj?.template_id),
+    })
+    const existingHasCenterIdentity = Boolean(
+      existing.instanceId?.trim()
+      || existing.agentId?.trim()
+      || existing.templateId?.trim()
+      || existing.centerBindStatus === 'bound'
+      || existing.centerBindStatus === 'bind_failed'
+      || existing.bindingStatus === 'bound'
+      || existing.bindingStatus === 'bind_failed',
+    )
+    const isUnboundRenewFallback = !incomingCenterSignal
+      && !existingHasCenterIdentity
+      && (
+        existing.protocolMode !== 'v1.1'
+        || existing.bindingStatus === 'unbound'
+        || (existing.bindingStatus === 'pending_binding' && Boolean(existing.ticketId))
+      )
+
+    const hasExplicitBindState = !isUnboundRenewFallback && (
+      centerBindRaw !== undefined || legacyBindRaw !== undefined || bindingPendingFlag
+    )
+    const hasServerV11Metadata = !isUnboundRenewFallback && Boolean(
       existing.protocolMode === 'v1.1'
+      || incomingCenterSignal
       || isUnifiedProtocolVersion(nextProtocolRaw)
       || nextInstId
       || nextAgentId
@@ -1488,20 +1610,22 @@ export class WorkerLeaseManager {
       || hasExplicitBindState,
     )
     const nextProtocolMode: 'v1.1' | 'legacy' = hasServerV11Metadata ? 'v1.1' : 'legacy'
-    const resolvedBind = hasExplicitBindState
-      ? resolveBindingStatus({
-        centerBindStatusRaw: centerBindRaw,
-        legacyBindingStatusRaw: legacyBindRaw,
-        bindingPendingFlag,
-        instanceId: resolvedInstId,
-        hasV11Metadata: nextProtocolMode === 'v1.1',
-      })
-      : resolveBindingStatus({
-        centerBindStatusRaw: existing.centerBindStatus,
-        legacyBindingStatusRaw: existing.bindingStatus === 'legacy' ? undefined : existing.bindingStatus,
-        instanceId: resolvedInstId,
-        hasV11Metadata: nextProtocolMode === 'v1.1',
-      })
+    const resolvedBind = isUnboundRenewFallback
+      ? { bindingStatus: 'legacy' as InternalBindingStatus }
+      : hasExplicitBindState
+        ? resolveBindingStatus({
+          centerBindStatusRaw: centerBindRaw,
+          legacyBindingStatusRaw: legacyBindRaw,
+          bindingPendingFlag,
+          instanceId: resolvedInstId,
+          hasV11Metadata: nextProtocolMode === 'v1.1',
+        })
+        : resolveBindingStatus({
+          centerBindStatusRaw: existing.centerBindStatus,
+          legacyBindingStatusRaw: existing.bindingStatus === 'legacy' ? undefined : existing.bindingStatus,
+          instanceId: resolvedInstId,
+          hasV11Metadata: nextProtocolMode === 'v1.1',
+        })
 
     const oldKey = leaseKeyOf(existing)
     const canonicalKey = makeWorkerInstanceKey({
@@ -1521,8 +1645,9 @@ export class WorkerLeaseManager {
       || canUpgradeLegacyRenewedPlaceholder
     const targetKey = canRekey ? canonicalKey : oldKey
 
+    const { centerBindStatus: _dropExistingCenterBind, ...restExisting } = existing
     const updatedLease: PersistedWorkerLease = {
-      ...existing,
+      ...restExisting,
       envScope,
       instanceKey: targetKey,
       protocolMode: nextProtocolMode,

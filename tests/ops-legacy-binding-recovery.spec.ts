@@ -1588,4 +1588,392 @@ describe('F2-1216-03-D — Legacy Migration, Async Binding Recovery & Renewal In
     expect(h.store.get(KV.ops.lastSeqByInstance(canonRenPendKey))).toBe(92)
     expect(h.workerMcp.getContextCursor(canonRenPendKey)).toBe('92')
   })
+
+  it('6. preserves & self-heals unbound legacy workers against M SQL defaults (protocol_version=v1.1 + center_bind_status=unbound) so @-mentions keep waking W1 without weakening real pending_bind or explicit unbind', async () => {
+    const legacyPosted: string[] = []
+    let pollMessagesForLegacy: Array<Record<string, unknown>> = []
+    let pollMessagesForHealed: Array<Record<string, unknown>> = []
+
+    const h = await createIsolatedHarness(({ method, url, body, res }) => {
+      if (url.pathname.endsWith('/v3/agent/control-state')) {
+        return sendJson(res, 200, {
+          ok: true,
+          env_scope: 'demo',
+          controller_id: 'bot:resolver',
+          hub_instance_id: 'hub_live_unbound_1',
+          pending_commands: [],
+          pending_worker_tasks: [],
+          pending_worker_tasks_has_more: false,
+          worker_holds: [
+            // M SQL defaults on an existing unbound legacy lease (v3_routes.py:5055-5124)
+            {
+              env_scope: 'demo',
+              work_order_id: 'WO-LIVE-LEG-1',
+              actor_id: 'worker:WO-LIVE-LEG-1:W1',
+              controller_id: 'bot:resolver',
+              agent_id: '',
+              instance_id: '',
+              template_id: '',
+              template_revision: 0,
+              policy_revision: 0,
+              lease_id: 'wl-live-leg-1',
+              lease_revision: 1,
+              run_id: 'run-live-leg-1',
+              run_revision: 1,
+              binding_revision: 1,
+              protocol_version: 'v1.1',
+              center_bind_status: 'unbound',
+              run_status: 'running',
+              hold_revision: 0,
+              hold_id: null,
+            },
+            // M SQL defaults on an already-corrupted live lease (previously flipped to pending: by 2bb2fb5)
+            {
+              env_scope: 'demo',
+              work_order_id: 'WO-LIVE-HEAL-1',
+              actor_id: 'worker:WO-LIVE-HEAL-1:W1',
+              controller_id: 'bot:resolver',
+              agent_id: '',
+              instance_id: '',
+              template_id: '',
+              template_revision: 0,
+              policy_revision: 0,
+              lease_id: 'wl-live-heal-1',
+              lease_revision: 1,
+              run_id: 'run-live-heal-1',
+              run_revision: 1,
+              binding_revision: 1,
+              protocol_version: 'v1.1',
+              center_bind_status: 'unbound',
+              run_status: 'running',
+              hold_revision: 0,
+              hold_id: null,
+            },
+            // Genuine HTTP 202 pending_bind lease — MUST stay v1.1 pending_binding!
+            {
+              env_scope: 'demo',
+              work_order_id: 'WO-REAL-PEND-1',
+              actor_id: 'worker:WO-REAL-PEND-1:W1',
+              controller_id: 'bot:resolver',
+              agent_id: '',
+              instance_id: '',
+              template_id: 'tpl_worker_std',
+              template_revision: 1,
+              policy_revision: 0,
+              lease_id: 'wl-real-pend-1',
+              lease_revision: 1,
+              run_id: 'run-real-pend-1',
+              run_revision: 1,
+              binding_revision: 1,
+              protocol_version: 'v1.1',
+              center_bind_status: 'pending_bind',
+              run_status: 'running',
+              hold_revision: 0,
+              hold_id: null,
+            },
+          ],
+        })
+      }
+      if (url.pathname.includes('/v3/agent/runs/') && url.pathname.endsWith('/heartbeat')) {
+        return sendJson(res, 200, { ok: true, env_scope: 'demo' })
+      }
+      if (url.pathname.includes('/v3/agent/runs/')) {
+        return sendJson(res, 200, { ok: true, env_scope: 'demo', run: { status: 'running', admin_override_stop: 0 } })
+      }
+      if (url.pathname.endsWith('/v3/work-orders/WO-LIVE-LEG-1')) {
+        return sendJson(res, 200, {
+          ok: true,
+          work_order: { work_order_id: 'WO-LIVE-LEG-1', status: 'in_progress', messages: pollMessagesForLegacy },
+          messages: pollMessagesForLegacy,
+        })
+      }
+      if (url.pathname.endsWith('/v3/work-orders/WO-LIVE-HEAL-1')) {
+        return sendJson(res, 200, {
+          ok: true,
+          work_order: { work_order_id: 'WO-LIVE-HEAL-1', status: 'in_progress', messages: pollMessagesForHealed },
+          messages: pollMessagesForHealed,
+        })
+      }
+      if (method === 'POST' && url.pathname.endsWith('/messages')) {
+        legacyPosted.push(String(body.text ?? ''))
+        return sendJson(res, 200, { ok: true, msg_id: `msg_${legacyPosted.length}` })
+      }
+      if (url.pathname.includes('/workers/wl-live-leg-1/renew')) {
+        return sendJson(res, 200, {
+          ok: true,
+          env_scope: 'demo',
+          lease_id: 'wl-live-leg-1',
+          lease_revision: 2,
+          run_id: 'run-live-leg-1',
+          run_revision: 1,
+          binding_revision: 1,
+          actor_id: 'worker:WO-LIVE-LEG-1:W1',
+          protocol_version: 'v1.1',
+          center_bind_status: 'unbound',
+          instance_id: '',
+          agent_id: '',
+          template_id: '',
+          expires_at: '2026-12-17T00:00:00Z',
+        })
+      }
+      return sendJson(res, 200, { ok: true, env_scope: 'demo' })
+    })
+
+    const mkTicket = (woId: string) => h.engine.dispatchDirect({
+      id: `trig-init-${woId}`,
+      source: 'ops',
+      threads: [{ source: 'ops', id: woId }],
+      actor: { source: 'ops', id: 'ops-platform' },
+      human: true,
+      addressed: 'direct',
+      at: new Date().toISOString(),
+      text: 'standby init',
+      channel: { source: 'ops', thread: `ops:${woId}`, address: { workOrderId: woId } },
+      meta: { workOrderId: woId },
+    }, { title: woId, scope: woId, worktreeName: woId, exactDirectory: true, standby: true })
+
+    // A. Existing clean legacy lease (never bound to Center)
+    const tkLeg = mkTicket('WO-LIVE-LEG-1')
+    const legKey = 'demo|WO-LIVE-LEG-1|worker:WO-LIVE-LEG-1:W1|legacy:wl-live-leg-1'
+    h.leases.save({
+      instanceKey: legKey,
+      envScope: 'demo',
+      woId: 'WO-LIVE-LEG-1',
+      ticketId: tkLeg.id,
+      leaseId: 'wl-live-leg-1',
+      workerActorId: 'worker:WO-LIVE-LEG-1:W1',
+      workerSuffix: 'W1',
+      workerDisplayName: 'DSH SuperAgent (主控智能体) #W1',
+      runId: 'run-live-leg-1',
+      workerToken: 'opsworker_live_leg_tok',
+      workerRole: 'worker',
+      divisionVersion: 1,
+      protocolMode: 'legacy',
+      bindingStatus: 'legacy',
+      activeHold: null,
+      status: 'active',
+      expiresAt: '2026-12-16T21:30:58Z',
+      updatedAt: '2026-12-16T10:30:58Z',
+    })
+    h.store.set(KV.ops.lastSeqByInstance(legKey), 109)
+
+    // B. Already-corrupted live lease (previously mis-promoted by 2bb2fb5 to v1.1 + unbound + pending: key)
+    const tkHeal = mkTicket('WO-LIVE-HEAL-1')
+    const corruptedPendingKey = 'demo|WO-LIVE-HEAL-1|worker:WO-LIVE-HEAL-1:W1|pending:wl-live-heal-1'
+    const healedLegKey = 'demo|WO-LIVE-HEAL-1|worker:WO-LIVE-HEAL-1:W1|legacy:wl-live-heal-1'
+    h.leases.save({
+      instanceKey: corruptedPendingKey,
+      envScope: 'demo',
+      woId: 'WO-LIVE-HEAL-1',
+      ticketId: tkHeal.id,
+      leaseId: 'wl-live-heal-1',
+      leaseRevision: 1,
+      runRevision: 1,
+      bindingRevision: 1,
+      workerActorId: 'worker:WO-LIVE-HEAL-1:W1',
+      workerSuffix: 'W1',
+      workerDisplayName: 'DSH SuperAgent (主控智能体) #W1',
+      runId: 'run-live-heal-1',
+      workerToken: 'opsworker_live_heal_tok',
+      workerRole: 'worker',
+      divisionVersion: 1,
+      protocolMode: 'v1.1',
+      centerBindStatus: 'unbound',
+      bindingStatus: 'unbound',
+      activeHold: null,
+      status: 'active',
+      expiresAt: '2026-12-16T21:30:58Z',
+      updatedAt: '2026-12-16T10:30:58Z',
+    })
+    h.store.set(KV.ops.lastSeqByInstance(corruptedPendingKey), 109)
+
+    // C. Genuine HTTP 202 pending_bind lease (control — must remain blocked in v1.1 pending_binding!)
+    const realPendKey = 'demo|WO-REAL-PEND-1|worker:WO-REAL-PEND-1:W1|pending:wl-real-pend-1'
+    h.leases.save({
+      instanceKey: realPendKey,
+      envScope: 'demo',
+      woId: 'WO-REAL-PEND-1',
+      ticketId: '',
+      leaseId: 'wl-real-pend-1',
+      workerActorId: 'worker:WO-REAL-PEND-1:W1',
+      workerSuffix: 'W1',
+      workerDisplayName: 'DSH SuperAgent (主控智能体) #W1',
+      runId: 'run-real-pend-1',
+      workerToken: 'opsworker_real_pend_tok',
+      workerRole: 'worker',
+      divisionVersion: 1,
+      protocolMode: 'v1.1',
+      templateId: 'tpl_worker_std',
+      centerBindStatus: 'pending_bind',
+      bindingStatus: 'pending_binding',
+      activeHold: null,
+      status: 'active',
+      expiresAt: '2026-12-16T21:30:58Z',
+      updatedAt: '2026-12-16T10:30:58Z',
+    })
+
+    // D. Genuine bound v1.1 lease that later receives explicit `work.binding_changed` -> `unbound` (must NOT downgrade to legacy!)
+    const tkExplicitUnbind = mkTicket('WO-EXPLICIT-UNBIND')
+    const boundKey = 'demo|WO-EXPLICIT-UNBIND|worker:WO-EXPLICIT-UNBIND:W1|ins_exp_1'
+    h.leases.save({
+      instanceKey: boundKey,
+      envScope: 'demo',
+      woId: 'WO-EXPLICIT-UNBIND',
+      ticketId: tkExplicitUnbind.id,
+      leaseId: 'wl-exp-1',
+      leaseRevision: 1,
+      runRevision: 1,
+      bindingRevision: 1,
+      workerActorId: 'worker:WO-EXPLICIT-UNBIND:W1',
+      workerSuffix: 'W1',
+      workerDisplayName: 'DSH SuperAgent (主控智能体) #W1',
+      runId: 'run-exp-1',
+      workerToken: 'opsworker_exp_tok',
+      workerRole: 'worker',
+      divisionVersion: 1,
+      protocolMode: 'v1.1',
+      agentId: 'ag_exp_1',
+      instanceId: 'ins_exp_1',
+      templateId: 'tpl_worker_std',
+      centerBindStatus: 'bound',
+      bindingStatus: 'bound',
+      activeHold: null,
+      status: 'active',
+      expiresAt: '2026-12-16T21:30:58Z',
+      updatedAt: '2026-12-16T10:30:58Z',
+    })
+
+    // Run reconnect against M's `worker_holds[]` carrying SQL defaults
+    await h.controller.reconcileAfterReconnect()
+
+    // A: Clean legacy lease MUST stay legacy (NOT flipped to v1.1/unbound or rekeyed to pending:)
+    const legAfter = h.leases.getByInstanceKey(legKey)
+    expect(legAfter?.protocolMode).toBe('legacy')
+    expect(legAfter?.bindingStatus).toBe('legacy')
+    expect(legAfter?.centerBindStatus).toBeUndefined()
+    expect(h.leases.listByWo('WO-LIVE-LEG-1', 'demo')).toHaveLength(1)
+
+    // B: Already-corrupted lease MUST self-heal back to legacy: key with centerBindStatus cleared & seq=109 preserved
+    expect(h.leases.getByInstanceKey(corruptedPendingKey)).toBeUndefined()
+    const healedAfter = h.leases.getByInstanceKey(healedLegKey)
+    expect(healedAfter?.protocolMode).toBe('legacy')
+    expect(healedAfter?.bindingStatus).toBe('legacy')
+    expect(healedAfter?.centerBindStatus).toBeUndefined()
+    expect(h.leases.getByTicket(tkHeal.id)?.instanceKey).toBe(healedLegKey)
+    expect(h.store.get(KV.ops.lastSeqByInstance(healedLegKey))).toBe(109)
+
+    // C: Genuine pending_bind lease MUST remain v1.1 + pending_binding
+    const realPendAfter = h.leases.getByInstanceKey(realPendKey)
+    expect(realPendAfter?.protocolMode).toBe('v1.1')
+    expect(realPendAfter?.centerBindStatus).toBe('pending_bind')
+    expect(realPendAfter?.bindingStatus).toBe('pending_binding')
+
+    // Verify SSE `agent.mentioned` (without task_ref) wakes BOTH A and self-healed B from standby!
+    h.started.length = 0
+    h.delivered.length = 0
+    await h.controller.handleControlEvent({
+      seqId: 501,
+      event: 'agent.mentioned',
+      hubInstanceId: 'hub_live_unbound_1',
+      envScope: 'demo',
+      runId: 'run-live-leg-1',
+      workOrderId: 'WO-LIVE-LEG-1',
+      commandId: '',
+      action: 'mentioned',
+      actorId: 'worker:WO-LIVE-LEG-1:W1',
+      targetWorkerId: 'worker:WO-LIVE-LEG-1:W1',
+      data: {
+        seq: 110,
+        msg_id: 'msg-110-leg',
+        sender_id: 'user:cheng',
+        sender_type: 'engineer',
+        sender_name: '程庆宇',
+        text: '@DSH SuperAgent (主控智能体) #W1 重新执行一次 ops_get_run_state',
+      },
+    })
+    await h.controller.handleControlEvent({
+      seqId: 502,
+      event: 'agent.mentioned',
+      hubInstanceId: 'hub_live_unbound_1',
+      envScope: 'demo',
+      runId: 'run-live-heal-1',
+      workOrderId: 'WO-LIVE-HEAL-1',
+      commandId: '',
+      action: 'mentioned',
+      actorId: 'worker:WO-LIVE-HEAL-1:W1',
+      targetWorkerId: 'worker:WO-LIVE-HEAL-1:W1',
+      data: {
+        seq: 110,
+        msg_id: 'msg-110-heal',
+        sender_id: 'user:cheng',
+        sender_type: 'engineer',
+        sender_name: '程庆宇',
+        text: '@DSH SuperAgent (主控智能体) #W1 重新执行一次 ops_get_run_state',
+      },
+    })
+    expect([...h.started, ...h.delivered]).toEqual([tkLeg.id, tkHeal.id])
+
+    // Verify 16s polling `syncOnce()` ALSO wakes BOTH A and self-healed B on seq=111!
+    pollMessagesForLegacy = [{
+      seq: 111,
+      sender_id: 'user:cheng',
+      sender_type: 'engineer',
+      sender_name: '程庆宇',
+      text: '@DSH SuperAgent (主控智能体) #W1 轮询兜底验证',
+      mentions: [{ kind: 'worker', id: 'worker:WO-LIVE-LEG-1:W1', display_name: 'DSH SuperAgent (主控智能体) #W1' }],
+    }]
+    pollMessagesForHealed = [{
+      seq: 111,
+      sender_id: 'user:cheng',
+      sender_type: 'engineer',
+      sender_name: '程庆宇',
+      text: '@DSH SuperAgent (主控智能体) #W1 自愈后轮询兜底验证',
+      mentions: [{ kind: 'worker', id: 'worker:WO-LIVE-HEAL-1:W1', display_name: 'DSH SuperAgent (主控智能体) #W1' }],
+    }]
+    const pollRes = await h.controller.syncOnce()
+    expect(pollRes.messages).toBe(2)
+    expect(h.store.get(KV.ops.lastSeqByInstance(legKey))).toBe(111)
+    expect(h.store.get(KV.ops.lastSeqByInstance(healedLegKey))).toBe(111)
+    expect(h.store.tickets.get(tkLeg.id)?.inputs.length).toBeGreaterThanOrEqual(2)
+    expect(h.store.tickets.get(tkHeal.id)?.inputs.length).toBeGreaterThanOrEqual(2)
+
+    // Verify `ops_post_message` works on BOTH A and self-healed B (not blocked by pending_binding!)
+    const legTools = h.makeTools(tkLeg.id)
+    const healTools = h.makeTools(tkHeal.id)
+    await legTools.get('ops_post_message')!.execute({ text: 'legacy reply ok' }, new AbortController().signal)
+    await healTools.get('ops_post_message')!.execute({ text: 'healed reply ok' }, new AbortController().signal)
+    expect(legacyPosted).toEqual(['legacy reply ok', 'healed reply ok'])
+
+    // Verify renewal returning M SQL defaults (`protocol_version=v1.1`, `center_bind_status=unbound`, empty instance_id) keeps legacy mode!
+    const renewedLeg = await h.leases.renewLeaseInPlace(legKey, { ttlMinutes: 120 })
+    expect(renewedLeg.instanceKey).toBe(legKey)
+    expect(renewedLeg.protocolMode).toBe('legacy')
+    expect(renewedLeg.bindingStatus).toBe('legacy')
+    expect(renewedLeg.centerBindStatus).toBeUndefined()
+    expect(renewedLeg.leaseRevision).toBe(2)
+
+    // Verify explicit `work.binding_changed` -> `unbound` on previously bound v1.1 lease stays v1.1 + unbound (NEVER downgrades to legacy!)
+    await h.controller.handleControlEvent({
+      seqId: 503,
+      event: 'work.binding_changed',
+      hubInstanceId: 'hub_live_unbound_1',
+      envScope: 'demo',
+      runId: 'run-exp-1',
+      workOrderId: 'WO-EXPLICIT-UNBIND',
+      commandId: '',
+      action: 'binding_changed',
+      actorId: 'worker:WO-EXPLICIT-UNBIND:W1',
+      instanceId: 'ins_exp_1',
+      bindingRevision: 2,
+      data: {
+        lease_id: 'wl-exp-1',
+        center_bind_status: 'unbound',
+        protocol_version: 'v1.1',
+      },
+    })
+    const explicitUnbound = h.leases.getByInstanceKey(boundKey)
+    expect(explicitUnbound?.protocolMode).toBe('v1.1')
+    expect(explicitUnbound?.centerBindStatus).toBe('unbound')
+    expect(explicitUnbound?.bindingStatus).toBe('unbound')
+  })
 })
