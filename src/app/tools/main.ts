@@ -304,15 +304,17 @@ export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
     }),
     tool({
       name: 'ops_list_pool',
-      description: '查询工单平台开放池中的待处理工单列表（仅主控可用）。',
+      description: '分页查询工单平台开放池中的待处理工单列表（仅主控可用）。',
       schema: z.object({
         q: z.string().default('').describe('可选搜索关键词'),
         stage: z.string().default('all').describe('可选阶段筛选'),
+        limit: z.number().int().min(1).max(50).default(20).describe('每页条数（1~50，默认 20）'),
+        offset: z.number().int().min(0).default(0).describe('分页偏移量，默认 0'),
       }).strict(),
       execute: async (args, signal) => {
         const client = host.opsClient?.()
         if (!client) throw new Error('工单平台尚未完成连接配置')
-        return client.listPool({ q: args.q, stage: args.stage }, signal)
+        return client.listPool({ q: args.q, stage: args.stage, limit: args.limit, offset: args.offset }, signal)
       },
     }),
     tool({

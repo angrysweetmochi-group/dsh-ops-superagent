@@ -2540,7 +2540,7 @@ export class WorkerMcpSessionManager {
           in_progress: false,
           ...(isUploadTool ? { uploaded: false } : {}),
           ...(normalized.needsMaterialConfirmation ? { needs_material_confirmation: true } : {}),
-          ...(normalized.displayMessage ? { display_message: normalized.displayMessage, next_action: normalized.displayMessage } : {}),
+          ...(normalized.displayMessage ? { display_message: normalized.displayMessage } : {}),
           ...(normalized.terminalReason ? { terminal_reason: normalized.terminalReason } : {}),
           ...(normalized.reason ? { reason: normalized.reason } : {}),
           ...(resOpId ? { operation_id: resOpId } : {}),

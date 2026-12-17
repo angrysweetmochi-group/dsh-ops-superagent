@@ -297,23 +297,25 @@ describe('Real Sessions + ToolRuntime output contract for ops_get_run_state and 
       const res = await h.executeTool('ops_get_run_state', {})
       expect(res.isError, `${c.label} should not fail ToolRuntime`).toBe(false)
       expect(res.content[0]?.type).toBe('text')
-      const rendered = JSON.parse(res.content[0]!.text!) as { local_lease: Record<string, unknown>; remote: Record<string, unknown> }
+      const rendered = JSON.parse(res.content[0]!.text!) as Record<string, unknown>
       expect(rendered).toEqual(res.value)
-      expect(rendered.local_lease.protocol_mode).toBe(c.expectProtocol)
-      expect(rendered.local_lease.center_bind_status).toBe(c.expectCenterBind)
-      expect(rendered.local_lease.binding_status).toBe(c.expectBinding)
-      expect(rendered.local_lease.hold_revision).toBe(c.expectHoldRev)
-      expect(rendered.local_lease.lease_revision).toBe(c.expectLeaseRev)
-      expect(rendered.local_lease.division_version).toBe(1)
-      expect(rendered.local_lease.current_hold).toBeNull()
-      expect(rendered.remote.ok).toBe(true)
-      expect((rendered.remote.run as Record<string, unknown>).admin_override_stop).toBe(false)
+      expect(rendered.local_lease).toBeUndefined()
+      expect(rendered.remote).toBeUndefined()
+      expect(rendered.ok).toBe(true)
+      expect(rendered.protocol_mode).toBe(c.expectProtocol)
+      expect(rendered.center_bind_status).toBe(c.expectCenterBind || undefined)
+      expect(rendered.binding_status).toBe(c.expectBinding)
+      expect(rendered.hold_revision).toBe(c.expectHoldRev === null ? undefined : c.expectHoldRev)
+      expect(rendered.lease_revision).toBe(c.expectLeaseRev === null ? undefined : c.expectLeaseRev)
+      expect(rendered.division_version).toBe(1)
+      expect(rendered.current_hold).toBeUndefined()
+      expect(rendered.admin_override_stop).toBe(false)
       // Never leak worker token
       expect(res.content[0]!.text!).not.toContain('opsworker_secret_never_leak_token_999')
     }
   })
 
-  it('2. 持有中 (active hold): projects nested current_hold losslessly through ToolRuntime, preserving 0, empty permissions[], and stripping undefined/unprojected props', async () => {
+  it('2. 持有中 (active hold): projects nested current_hold losslessly through ToolRuntime, preserving 0, omitting empty fields, and stripping undefined/unprojected props', async () => {
     const h = await createRealToolRuntimeHarness(
       (_req, url, res) => {
         if (url.pathname.includes('/org/runs/')) {
@@ -379,21 +381,14 @@ describe('Real Sessions + ToolRuntime output contract for ops_get_run_state and 
     const res1 = await h.executeTool('ops_get_run_state', {})
     spy.mockRestore()
     expect(res1.isError).toBe(false)
-    const out1 = JSON.parse(res1.content[0]!.text!) as { local_lease: Record<string, unknown> }
-    expect(out1.local_lease.hold_revision).toBe(0)
-    expect(out1.local_lease.current_hold).toEqual({
+    const out1 = JSON.parse(res1.content[0]!.text!) as Record<string, unknown>
+    expect(out1.hold_revision).toBe(0)
+    expect(out1.current_hold).toEqual({
       holdId: 'hold_zero_1',
       holdRevision: 0,
-      requestId: null,
       machineKey: 'demo_A',
       machine: 'demo_A',
-      machineLabel: null,
-      appId: null,
-      permissions: [],
       status: 'active',
-      activationState: null,
-      machineInstanceRevision: null,
-      machineCatalogRevision: null,
     })
     expect(res1.content[0]!.text!).not.toContain('DO_NOT_EXPOSURE_TOKEN')
     expect(res1.content[0]!.text!).not.toContain('opsworker_secret_never_leak_token_999')
@@ -417,9 +412,9 @@ describe('Real Sessions + ToolRuntime output contract for ops_get_run_state and 
 
     const res2 = await h.executeTool('ops_get_run_state', {})
     expect(res2.isError).toBe(false)
-    const out2 = JSON.parse(res2.content[0]!.text!) as { local_lease: Record<string, unknown> }
-    expect(out2.local_lease.hold_revision).toBe(3)
-    expect(out2.local_lease.current_hold).toEqual({
+    const out2 = JSON.parse(res2.content[0]!.text!) as Record<string, unknown>
+    expect(out2.hold_revision).toBe(3)
+    expect(out2.current_hold).toEqual({
       holdId: 'hold_active_3',
       holdRevision: 3,
       requestId: 'req_99',
@@ -435,7 +430,7 @@ describe('Real Sessions + ToolRuntime output contract for ops_get_run_state and 
     })
   })
 
-  it('3. 撤权后 (after machine hold revoked & after worker lease revoked): returns clean null hold or structured error without lossless JSON crash or token leak', async () => {
+  it('3. 撤权后 (after machine hold revoked & after worker lease revoked): returns compact state without current_hold or structured error without lossless JSON crash or token leak', async () => {
     const h = await createRealToolRuntimeHarness(
       (_req, url, res) => {
         if (url.pathname.includes('/org/runs/')) {
@@ -470,10 +465,10 @@ describe('Real Sessions + ToolRuntime output contract for ops_get_run_state and 
 
     const afterHoldRevoke = await h.executeTool('ops_get_run_state', {})
     expect(afterHoldRevoke.isError).toBe(false)
-    const parsed = JSON.parse(afterHoldRevoke.content[0]!.text!) as { local_lease: Record<string, unknown> }
-    expect(parsed.local_lease.current_hold).toBeNull()
-    expect(parsed.local_lease.hold_revision).toBe(4)
-    expect(parsed.local_lease.binding_status).toBe('bound')
+    const parsed = JSON.parse(afterHoldRevoke.content[0]!.text!) as Record<string, unknown>
+    expect(parsed.current_hold).toBeUndefined()
+    expect(parsed.hold_revision).toBe(4)
+    expect(parsed.binding_status).toBe('bound')
     expect(afterHoldRevoke.content[0]!.text!).not.toContain('opsworker_secret_never_leak_token_999')
 
     // Now revoke the Worker lease itself (token cleared + status revoked)
@@ -485,7 +480,7 @@ describe('Real Sessions + ToolRuntime output contract for ops_get_run_state and 
     expect(afterLeaseRevoke.content[0]!.text!).not.toContain('opsworker_secret_never_leak_token_999')
   })
 
-  it('4. 远端明确失败 (explicit remote failure): preserves ok=false payload and surfaces HTTP 503 error cleanly without masking or mutating local lease', async () => {
+  it('4. 远端明确失败 (explicit remote failure): preserves ok=false error and surfaces HTTP 503 cleanly without masking or mutating local lease', async () => {
     let remoteMode: 'json_false' | 'http_503' = 'json_false'
     const h = await createRealToolRuntimeHarness(
       (_req, url, res) => {
@@ -514,21 +509,14 @@ describe('Real Sessions + ToolRuntime output contract for ops_get_run_state and 
       },
     )
 
-    // 4a. Remote returns HTTP 200 with explicit `ok: false` -> lossless JSON preserved (false, 0, [])
+    // 4a. Remote returns HTTP 200 with explicit `ok: false` -> lossless JSON preserves ok=false & error cleanly
     const resFalse = await h.executeTool('ops_get_run_state', {})
     expect(resFalse.isError).toBe(false)
-    const parsedFalse = JSON.parse(resFalse.content[0]!.text!) as { local_lease: Record<string, unknown>; remote: Record<string, unknown> }
-    expect(parsedFalse.remote).toEqual({
-      ok: false,
-      env_scope: 'demo',
-      error: 'run_state_unavailable',
-      run: null,
-      retry_count: 0,
-      pending_commands: [],
-    })
-    expect(parsedFalse.local_lease.binding_status).toBe('pending_binding')
-    expect(parsedFalse.local_lease.center_bind_status).toBe('pending_bind')
-    expect(parsedFalse.local_lease.template_revision).toBeNull()
+    const parsedFalse = JSON.parse(resFalse.content[0]!.text!) as Record<string, unknown>
+    expect(parsedFalse.ok).toBe(false)
+    expect(parsedFalse.error).toBe('run_state_unavailable')
+    expect(parsedFalse.binding_status).toBe('pending_binding')
+    expect(parsedFalse.center_bind_status).toBe('pending_bind')
     expect(resFalse.content[0]!.text!).not.toContain('opsworker_secret_never_leak_token_999')
 
     // 4b. Remote returns HTTP 503 -> ToolRuntime surfaces explicit isError=true, does NOT mutate lease, does NOT leak token

@@ -1388,12 +1388,17 @@ describe('Unified Agent & L2 MCP v1.1 Worker Protocol Acceptance (D01–D06)', (
     const names = kbTools.map(t => t.name)
     expect(names).toEqual([
       'ops_get_work_order',
+      'ops_list_messages',
+      'ops_list_files',
+      'ops_checklist_items_list',
+      'ops_plan_items_list',
+      'ops_get_worker_context',
       'ops_download_file',
       'ops_get_run_state',
       'ops_archive_context',
       'ops_submit_knowledge_summary',
     ])
-    expect(names.some(n => n.startsWith('f2_machine_') || n.startsWith('ops_hub_') || n.includes('machine_access') || n.includes('form'))).toBe(false)
+    expect(names.some(n => n.startsWith('f2_machine_') || n.startsWith('ops_hub_') || n.includes('machine_access') || n.includes('form') || n === 'ops_post_message' || n.includes('_create') || n.includes('_update') || n.includes('_delete'))).toBe(false)
 
     // Catalog filter also strips machine, market, and forms from kb_summary
     const filteredKbCat = h.workerMcp.filterCatalogItems(kbLease, kbState.catalogItems)

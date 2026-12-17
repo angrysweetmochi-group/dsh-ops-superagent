@@ -60,14 +60,34 @@ f2_secret = b"f2_prod_secret_0123456789abcdef0"
 m_to_t_secret = b"in_prod_secret_0123456789abcdef0"
 peers = FakeMAndF2Peers(m_secret=m_secret, f2_secret=f2_secret, m_to_t_secret=m_to_t_secret)
 
-state = {"outage": False}
+state = {"outage": False, "slim_extra": None}
+
+_orig_m_transport = peers.m_transport
+def _wrapped_m_transport(method, url, headers, body):
+    st, raw = _orig_m_transport(method, url, headers, body)
+    extra = state.get("slim_extra")
+    if extra and st == 200:
+        try:
+            obj = json.loads(raw.decode("utf-8"))
+        except Exception:
+            return st, raw
+        if isinstance(obj, dict) and isinstance(obj.get("data"), dict):
+            path = url.split("?", 1)[0]
+            cap = path.rsplit("/", 1)[-1]
+            if cap == "work.detail" and extra.get("detail"):
+                obj["data"].update(extra["detail"])
+                return st, json.dumps(obj, ensure_ascii=False).encode("utf-8")
+            if cap == "work.archive_overview" and extra.get("archive_jobs"):
+                obj["data"]["jobs"] = list(extra["archive_jobs"])
+                return st, json.dumps(obj, ensure_ascii=False).encode("utf-8")
+    return st, raw
 
 m_cli = MServiceClient(
     base_url="http://127.0.0.1:8791",
     kid="m_prod_v1",
     secret=m_secret,
     env_scope="prod",
-    transport=peers.m_transport,
+    transport=_wrapped_m_transport,
     stream_transport=peers.m_stream_transport,
 )
 mb_cli = McpBoundaryHttpClient(
@@ -156,6 +176,82 @@ def app(environ, start_response):
         elif act == "set_outage":
             state["outage"] = bool(body.get("outage", False))
             out = {"ok": True, "outage": state["outage"]}
+        elif act == "seed_slim_fixture":
+            wo = body.get("work_order_id", "WO-100")
+            if body.get("reset"):
+                state["slim_extra"] = None
+                out = {"ok": True, "reset": True}
+            else:
+                peers.messages = [
+                    {
+                        "msg_id": f"m_slim_{i}",
+                        "seq": i,
+                        "sender_name": "程庆宇" if i % 2 else "机台A",
+                        "sender_actor_id": "human:eng1" if i % 2 else "machine:A",
+                        "sender_type": "human" if i % 2 else "machine",
+                        "avatar_url": f"https://example.invalid/avatar_{i}.png",
+                        "mentions": [{"actor_id": "worker:WO-100:W1", "avatar_url": "https://example.invalid/bot.png"}],
+                        "mentions_json": json.dumps([{"actor_id": "worker:WO-100:W1"}]),
+                        "text": f"历史消息 #{i}" + (" 极耳偏移关键词" if i in (7, 19) else ""),
+                        "created_at": f"2026-12-16T10:{i:02d}:00Z",
+                    }
+                    for i in range(1, 26)
+                ]
+                peers.checklist = {
+                    f"chk_s{i}": {
+                        "item_id": f"chk_s{i}",
+                        "title": f"排查项 #{i}" + (" 真空滤芯" if i == 3 else ""),
+                        "status": "passed" if i <= 2 else "pending",
+                        "checker_name": "程庆宇",
+                        "avatar_url": "https://example.invalid/u.png",
+                        "result_note": f"备注 {i}",
+                    }
+                    for i in range(1, 6)
+                }
+                peers.plans = {
+                    f"pln_s{i}": {
+                        "item_id": f"pln_s{i}",
+                        "title": f"行动计划 #{i}" + (" 标定复测" if i == 4 else ""),
+                        "status": "done" if i == 1 else "pending",
+                        "owner_name": "程庆宇",
+                        "avatar_url": "https://example.invalid/u.png",
+                        "note": f"计划说明 {i}",
+                    }
+                    for i in range(1, 6)
+                }
+                long_md = "".join(f"第{i:03d}段：卷绕机定位偏差复盘记录与相机标定日志正文。\n" for i in range(1, 130))
+                peers.contexts[wo] = {
+                    "context_summary": "阶段交接摘要：已定位极耳偏移 0.8mm",
+                    "worker_context_markdown": long_md,
+                    "worker_context_json": {"entry_count": 129, "entries": [{"seq": i} for i in range(1, 30)]},
+                    "checkpoint_reason": "hold",
+                }
+                file_batches = [
+                    {
+                        "batch_id": f"fb_slim_{i}",
+                        "kind": "raw_image" if i % 2 else "package",
+                        "note": f"共享批次 {i}" + (" 相机原图" if i == 3 else ""),
+                        "sender_name": "程庆宇",
+                        "files": [{"rel_path": f"cam_{i}/img_{i}.png", "size_bytes": 1024 * i, "mime_type": "image/png"}],
+                    }
+                    for i in range(1, 7)
+                ]
+                state["slim_extra"] = {
+                    "detail": {
+                        "events": [{"id": f"ev_{i}", "type": "audit_noise"} for i in range(1, 30)],
+                        "dispatched_workers": [{"lease_id": "noise_l1", "avatar_url": "https://example.invalid/x.png"}],
+                        "files": file_batches,
+                        "checklist_items": list(peers.checklist.values()),
+                        "checklist_summary": {"total": 5, "passed": 2, "pending": 3},
+                        "plan_items": list(peers.plans.values()),
+                        "plan_summary": {"total": 5, "done": 1, "pending": 4},
+                    },
+                    "archive_jobs": [
+                        {"job_id": f"arc-pg-{i:02d}", "work_order_id": f"WO-ARC-{i:02d}", "status": "pending_summary"}
+                        for i in range(1, 36)
+                    ],
+                }
+                out = {"ok": True, "md_chars": len(long_md), "messages": len(peers.messages), "files": len(file_batches)}
         elif act == "stats":
             out = {
                 "direct_d_to_m_calls": peers.direct_d_to_m_calls,
@@ -563,9 +659,11 @@ describe('D -> T Full Work-Order Migration End-to-End against REAL Python Agent 
     // ops_get_work_order & ops_get_run_state
     const woDetail = (await tools.get('ops_get_work_order')!.execute({ after_seq: 0, include_worker_context: false }, sig)) as Record<string, unknown>
     expect(woDetail.work_order_id).toBe('WO-100')
-    const runState = (await tools.get('ops_get_run_state')!.execute({}, sig)) as { local_lease: Record<string, unknown>; remote: Record<string, unknown> }
-    expect(runState.remote.ok).toBe(true)
-    expect(runState.remote.instance_id).toBe(lease.instanceId)
+    const runState = (await tools.get('ops_get_run_state')!.execute({}, sig)) as Record<string, unknown>
+    expect(runState.ok).toBe(true)
+    expect(runState.instance_id).toBe(lease.instanceId)
+    expect(runState.local_lease).toBeUndefined()
+    expect(runState.remote).toBeUndefined()
 
     // ops_post_message (via REAL T MCP `ops_report_work`!) & ops_report_progress (via REAL T REST/MCP)
     await tools.get('ops_post_message')!.execute({ text: '已接入 WO-100 并开始核查' }, sig)
@@ -795,14 +893,16 @@ describe('D -> T Full Work-Order Migration End-to-End against REAL Python Agent 
     expect(f2Acc.grant_snapshot).toBeTruthy()
     expect(f2Acc.machine_readiness).toBeTruthy()
 
-    // READ tool succeeds via REAL T MCP (`hub_describe -> hub_execute -> lookup_operation`)
+    // READ tool succeeds via REAL T MCP (`hub_describe -> hub_execute -> lookup_operation`) with compact payload (no repeated _untrusted_diagnostic_data / _safety_notice)
     const callA = (await tools.get('f2_machine_call_tool')!.execute({
       app_id: 'pyccd',
       instance_id: machARel!.release_id,
       tool: 'app.status',
       args: {},
     }, sig)) as Record<string, unknown>
-    expect(callA._untrusted_diagnostic_data).toBe(true)
+    expect(callA.ok).not.toBe(false)
+    expect(callA._untrusted_diagnostic_data).toBeUndefined()
+    expect(callA._safety_notice).toBeUndefined()
 
     // READ-only grant strictly blocks upload tool locally!
     await expect(
@@ -1385,5 +1485,226 @@ describe('D -> T Full Work-Order Migration End-to-End against REAL Python Agent 
     })
     expect(ackGuardRes).toEqual({ handled: false, acked: false })
     d.assertZeroDirectMCalls()
+  })
+
+  it('T->D Payload Slimming & On-Demand Pagination E2E against REAL Python T (Section 4 Checkpoints 1–5 + P1-2 + P2)', async () => {
+    const seed = (await realT.ctrl({ action: 'seed_slim_fixture', work_order_id: 'WO-100' })) as { ok: boolean; md_chars: number }
+    expect(seed.ok).toBe(true)
+    expect(seed.md_chars).toBeGreaterThan(2500)
+    try {
+      const d = createDHost()
+      const sig = new AbortController().signal
+      const disp = await d.controller.ensureDispatchedWorkOrder('WO-100', '瘦身与按需分页验证', '')
+      const tools = d.makeTools(disp.ticketId)
+
+      // Checkpoint 1: ops_get_work_order() returns compact overview (1 tail anchor, latest_seq=25, on_demand, no noisy/full tables)
+      // and initMaxSeq initialized to 25 via latest_seq!
+      const woOverview = (await tools.get('ops_get_work_order')!.execute({}, sig)) as Record<string, unknown>
+      expect(woOverview.work_order_id).toBe('WO-100')
+      expect(woOverview.latest_seq).toBe(25)
+      expect(woOverview.messages_total).toBe(25)
+      expect(woOverview.messages_omitted).toBe(24)
+      expect(Array.isArray(woOverview.messages)).toBe(true)
+      expect((woOverview.messages as Array<Record<string, unknown>>)).toHaveLength(1)
+      expect((woOverview.messages as Array<Record<string, unknown>>)[0]!.seq).toBe(25)
+      expect(woOverview.events).toBeUndefined()
+      expect(woOverview.dispatched_workers).toBeUndefined()
+      expect(woOverview.files).toBeUndefined()
+      expect(woOverview.files_count).toBe(6)
+      expect(woOverview.checklist_items).toBeUndefined()
+      expect(woOverview.plan_items).toBeUndefined()
+      expect(woOverview.on_demand).toEqual({
+        messages: 'ops_list_messages',
+        files: 'ops_list_files',
+        checklist: 'ops_checklist_items_list',
+        plan: 'ops_plan_items_list',
+      })
+      expect(d.store.get(KV.ops.lastSeqByInstance(disp.instanceKey))).toBe(25)
+
+      // Checkpoint 2: ops_list_messages(limit=10) -> next_before_seq -> query keyword filter, zero avatar_url / mentions_json
+      const msgPage1 = (await tools.get('ops_list_messages')!.execute({ limit: 10 }, sig)) as Record<string, unknown>
+      expect(msgPage1.ok).toBe(true)
+      expect(msgPage1.total).toBe(25)
+      expect(msgPage1.returned).toBe(10)
+      expect(msgPage1.has_more).toBe(true)
+      expect(msgPage1.next_before_seq).toBe(16)
+      const p1Msgs = msgPage1.messages as Array<Record<string, unknown>>
+      expect(p1Msgs.map(m => m.seq)).toEqual([16, 17, 18, 19, 20, 21, 22, 23, 24, 25])
+      expect(JSON.stringify(p1Msgs)).not.toContain('avatar_url')
+      expect(JSON.stringify(p1Msgs)).not.toContain('mentions_json')
+
+      const msgPage2 = (await tools.get('ops_list_messages')!.execute({ before_seq: 16, limit: 10 }, sig)) as Record<string, unknown>
+      expect(msgPage2.returned).toBe(10)
+      expect(msgPage2.has_more).toBe(true)
+      expect(msgPage2.next_before_seq).toBe(6)
+      expect((msgPage2.messages as Array<Record<string, unknown>>).map(m => m.seq)).toEqual([6, 7, 8, 9, 10, 11, 12, 13, 14, 15])
+
+      const msgSearch = (await tools.get('ops_list_messages')!.execute({ query: '极耳偏移关键词', limit: 10 }, sig)) as Record<string, unknown>
+      expect(msgSearch.returned).toBe(2)
+      expect((msgSearch.messages as Array<Record<string, unknown>>).map(m => m.seq)).toEqual([7, 19])
+
+      // Checkpoint 3: ops_list_files / ops_checklist_items_list / ops_plan_items_list pagination + slim create receipts (no full items[])
+      const filesP1 = (await tools.get('ops_list_files')!.execute({ limit: 2, offset: 0 }, sig)) as Record<string, unknown>
+      expect(filesP1.total).toBe(6)
+      expect(filesP1.returned).toBe(2)
+      expect(filesP1.has_more).toBe(true)
+      expect(filesP1.next_offset).toBe(2)
+      const filesQuery = (await tools.get('ops_list_files')!.execute({ query: '相机原图', limit: 10, offset: 0 }, sig)) as Record<string, unknown>
+      expect(filesQuery.returned).toBe(1)
+
+      const chkP1 = (await tools.get('ops_checklist_items_list')!.execute({ limit: 2, offset: 0 }, sig)) as Record<string, unknown>
+      expect(chkP1.total).toBe(5)
+      expect(chkP1.returned).toBe(2)
+      expect(chkP1.has_more).toBe(true)
+      expect(chkP1.next_offset).toBe(2)
+      expect(JSON.stringify(chkP1.items)).not.toContain('avatar_url')
+
+      const plnP1 = (await tools.get('ops_plan_items_list')!.execute({ limit: 2, offset: 0 }, sig)) as Record<string, unknown>
+      expect(plnP1.total).toBe(5)
+      expect(plnP1.returned).toBe(2)
+      expect(plnP1.has_more).toBe(true)
+      expect(plnP1.next_offset).toBe(2)
+
+      const chkCreateReceipt = (await tools.get('ops_checklist_item_create')!.execute({ title: '新增瘦身校验项', status: 'pending' }, sig)) as Record<string, unknown>
+      expect(chkCreateReceipt.items).toBeUndefined()
+      expect((chkCreateReceipt.result as Record<string, unknown> | undefined)?.items).toBeUndefined()
+      const plnCreateReceipt = (await tools.get('ops_plan_item_create')!.execute({ title: '新增瘦身计划项', owner_name: '程庆宇', status: 'pending' }, sig)) as Record<string, unknown>
+      expect(plnCreateReceipt.items).toBeUndefined()
+      expect((plnCreateReceipt.result as Record<string, unknown> | undefined)?.items).toBeUndefined()
+
+      // Checkpoint 4: ops_get_worker_context defaults include_content=false (metadata/summary only); include_content=true slices with next_offset
+      const ctxMeta = (await tools.get('ops_get_worker_context')!.execute({}, sig)) as Record<string, unknown>
+      expect(ctxMeta.ok).toBe(true)
+      const ctxMetaBody = (ctxMeta.context ?? ctxMeta) as Record<string, unknown>
+      expect(ctxMetaBody.has_content).toBe(true)
+      expect(Number(ctxMetaBody.markdown_chars)).toBeGreaterThan(2500)
+      expect(ctxMetaBody.worker_context_markdown).toBeUndefined()
+      expect(ctxMetaBody.worker_context_json).toBeUndefined()
+
+      const ctxSlice1 = (await tools.get('ops_get_worker_context')!.execute({ include_content: true, offset: 0, max_chars: 1000 }, sig)) as Record<string, unknown>
+      expect(ctxSlice1.ok).toBe(true)
+      const ctxSlice1Body = (ctxSlice1.context ?? ctxSlice1) as Record<string, unknown>
+      expect(ctxSlice1Body.returned_chars).toBe(1000)
+      expect(ctxSlice1Body.content_truncated).toBe(true)
+      expect(ctxSlice1Body.next_offset).toBe(1000)
+      expect(typeof ctxSlice1Body.worker_context_markdown).toBe('string')
+      expect((ctxSlice1Body.worker_context_markdown as string).length).toBe(1000)
+      expect(ctxSlice1Body.worker_context_json).toBeUndefined()
+
+      const ctxSlice2 = (await tools.get('ops_get_worker_context')!.execute({ include_content: true, offset: 1000, max_chars: 1000 }, sig)) as Record<string, unknown>
+      const ctxSlice2Body = (ctxSlice2.context ?? ctxSlice2) as Record<string, unknown>
+      expect(ctxSlice2Body.offset).toBe(1000)
+      expect(ctxSlice2Body.returned_chars).toBe(1000)
+      expect(ctxSlice2Body.worker_context_markdown).not.toBe(ctxSlice1Body.worker_context_markdown)
+
+      // P1-1 + P1-2: trigger a real mention on T -> verify slim natural prompt (no bracket headers or 8-msg dump)
+      // and verify ops_hub_catalog omits current_hold when idle and deduplicates native ops_* tools from boundary_order releases!
+      const lease = d.leases.getByInstanceKey(disp.instanceKey)!
+      const wClient = d.leases.clientForInstance(disp.instanceKey)
+      await realT.ctrl({
+        action: 'trigger',
+        work_order_id: 'WO-100',
+        agent_id: lease.agentId,
+        trigger_action: 'mention',
+        event_ref: 'evt_slim_catalog_1',
+        text: '@W1 请按需分页核查极耳偏移关键词',
+      })
+      const evsSlim = await wClient.pollEvents({ afterId: 0, limit: 10 })
+      const slimEv = (evsSlim.events ?? []).find(e => e.event_id === 'evt_slim_catalog_1')!
+      expect(slimEv).toBeDefined()
+      await d.controller.handleDirectedOrgEvent(disp.instanceKey, {
+        seqId: slimEv.id,
+        event: slimEv.type,
+        eventId: slimEv.event_id,
+        hubInstanceId: '',
+        envScope: 'prod',
+        runId: lease.runId,
+        workOrderId: 'WO-100',
+        commandId: '',
+        action: 'mentioned',
+        instanceId: lease.instanceId,
+        taskRef: slimEv.task_ref,
+        taskRevision: slimEv.revision,
+        triggerReason: slimEv.trigger_reason,
+        data: { ...slimEv },
+      })
+      const slimTicket = d.store.tickets.get(disp.ticketId)!
+      const lastInputTriggerId = slimTicket.inputs.filter(i => i.kind === 'trigger').at(-1)?.triggerId ?? ''
+      const slimPromptText = d.store.triggers.get(lastInputTriggerId)?.text ?? ''
+      expect(slimPromptText).toContain('请按需分页核查极耳偏移关键词')
+      expect(slimPromptText).not.toContain('[统一任务派发')
+      expect(slimPromptText).not.toContain('[辅助增量上下文')
+
+      const cat = (await tools.get('ops_hub_catalog')!.execute({ refresh: true }, sig)) as { current_hold?: unknown; items: Array<{ source: string; tools: string[] }> }
+      expect(cat.current_hold).toBeUndefined()
+      const orderToolsInCat = cat.items.filter(it => it.source === 'order' || it.source === 'boundary_order').flatMap(it => it.tools)
+      expect(orderToolsInCat).not.toContain('ops_list_messages')
+      expect(orderToolsInCat).not.toContain('ops_get_work_order')
+
+      // P2: listPool & archiveOverview pagination via OpsApiClient
+      const poolPage = await d.masterClient.listPool({ limit: 5, offset: 0 }, sig)
+      expect(poolPage.ok).toBe(true)
+      const arcP1 = await d.masterClient.getArchiveOverview({ limit: 30, offset: 0 }, sig)
+      expect(arcP1.has_more).toBe(true)
+      expect(arcP1.next_offset).toBe(30)
+      expect(arcP1.jobs).toHaveLength(30)
+      const arcP2 = await d.masterClient.getArchiveOverview({ limit: 30, offset: 30 }, sig)
+      expect(arcP2.has_more).toBe(false)
+      expect(arcP2.jobs).toHaveLength(5)
+
+      // Checkpoint 5: kb_summary read-only role via handleArchiveSummaryEvent:
+      // verifies P0-2.1 prompt + exact 10 read-only/archive tools + real T calls to all 5 on-demand tools + kb_summary submission!
+      const dKb = createDHost()
+      await dKb.controller.handleArchiveSummaryEvent({
+        work_order_id: 'WO-100',
+        job_id: 'arc-slim-1',
+        issue_title: '结案只读验收集',
+        env_scope: 'prod',
+      }, sig)
+      const kbLease = dKb.leases.listByWo('WO-100', 'prod').find(l => l.workerRole === 'kb_summary')!
+      expect(kbLease).toBeDefined()
+      const kbTicket = dKb.store.tickets.get(kbLease.ticketId)!
+      const kbPrompt = dKb.store.triggers.get(kbTicket.origin.triggerId)?.text ?? ''
+      expect(kbPrompt).toContain('ops_list_messages')
+      expect(kbPrompt).toContain('ops_get_worker_context')
+      const kbTools = dKb.makeTools(kbLease.ticketId)
+      expect([...kbTools.keys()]).toEqual([
+        'ops_get_work_order',
+        'ops_list_messages',
+        'ops_list_files',
+        'ops_checklist_items_list',
+        'ops_plan_items_list',
+        'ops_get_worker_context',
+        'ops_download_file',
+        'ops_get_run_state',
+        'ops_archive_context',
+        'ops_submit_knowledge_summary',
+      ])
+      expect(kbTools.has('ops_post_message')).toBe(false)
+      expect(kbTools.has('f2_machine_call_tool')).toBe(false)
+      expect(kbTools.has('ops_hub_execute')).toBe(false)
+      const kbMsgs = (await kbTools.get('ops_list_messages')!.execute({ limit: 5 }, sig)) as Record<string, unknown>
+      expect(kbMsgs.returned).toBe(5)
+      const kbFiles = (await kbTools.get('ops_list_files')!.execute({ limit: 3, offset: 0 }, sig)) as Record<string, unknown>
+      expect(kbFiles.returned).toBe(3)
+      const kbChk = (await kbTools.get('ops_checklist_items_list')!.execute({ limit: 3, offset: 0 }, sig)) as Record<string, unknown>
+      expect(kbChk.returned).toBe(3)
+      const kbPln = (await kbTools.get('ops_plan_items_list')!.execute({ limit: 3, offset: 0 }, sig)) as Record<string, unknown>
+      expect(kbPln.returned).toBe(3)
+      const kbCtx = (await kbTools.get('ops_get_worker_context')!.execute({}, sig)) as Record<string, unknown>
+      const kbCtxBody = (kbCtx.context ?? kbCtx) as Record<string, unknown>
+      expect(kbCtxBody.has_content).toBe(true)
+      expect(kbCtxBody.worker_context_markdown).toBeUndefined()
+      const kbSub = (await kbTools.get('ops_submit_knowledge_summary')!.execute({
+        title: 'WO-100 瘦身按需分页结案总结',
+        markdown_content: '## 1. 基本信息\nWO-100\n## 3. 根因分析\n极耳偏移 0.8mm。\n## 5. 经验沉淀与预防建议\n按需分页检索。',
+      }, sig)) as Record<string, unknown>
+      expect(kbSub.submitted ?? kbSub.ok).toBeTruthy()
+
+      dKb.assertZeroDirectMCalls()
+      d.assertZeroDirectMCalls()
+    } finally {
+      await realT.ctrl({ action: 'seed_slim_fixture', reset: true })
+    }
   })
 })

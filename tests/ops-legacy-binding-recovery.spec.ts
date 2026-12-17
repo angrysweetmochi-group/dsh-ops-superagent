@@ -349,10 +349,11 @@ describe('F2-1216-03-D — Legacy Migration, Async Binding Recovery & Renewal In
     const pureLease = h.leases.getByTicket('ticket-mig-a')!
     h.leases.save({ ...pureLease, ticketId: tk.id })
     const tools = h.makeTools(tk.id)
-    const stateOut = (await tools.get('ops_get_run_state')!.execute({}, new AbortController().signal)) as { local_lease: Record<string, unknown> }
-    expect(stateOut.local_lease.protocol_mode).toBe('legacy')
-    expect(stateOut.local_lease.binding_status).toBe('legacy')
-    expect(stateOut.local_lease.center_bind_status).toBe('')
+    const stateOut = (await tools.get('ops_get_run_state')!.execute({}, new AbortController().signal)) as Record<string, unknown>
+    expect(stateOut.protocol_mode).toBe('legacy')
+    expect(stateOut.binding_status).toBe('legacy')
+    expect(stateOut.center_bind_status).toBeUndefined()
+    expect(stateOut.local_lease).toBeUndefined()
   })
 
   it('2. renewLeaseInPlace upgrades legacy lease to v1.1 bound, atomically re-indexes all per-instance KV + MCP state, and enforces same-binding guards', async () => {

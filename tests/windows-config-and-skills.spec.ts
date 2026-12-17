@@ -439,8 +439,11 @@ describe('Task 5: 16 native ops/F2 Worker tools, external MCP/Skill pass-through
         kbSubmittedCalls.push({ woId, ticketId, cleanupDir })
       },
     }, ticket)
-    expect(tools).toHaveLength(30)
+    expect(tools).toHaveLength(35)
     const byName = new Map(tools.map(t => [t.name, t]))
+    for (const onDemandTool of ['ops_list_messages', 'ops_list_files', 'ops_checklist_items_list', 'ops_plan_items_list', 'ops_get_worker_context']) {
+      expect(byName.has(onDemandTool)).toBe(true)
+    }
     const execCtx = new AbortController().signal
 
     // Checklist CRUD + shared-zone attachments + local image_paths -> pasted_images + remove_attachment_keys
@@ -525,10 +528,11 @@ describe('Task 5: 16 native ops/F2 Worker tools, external MCP/Skill pass-through
       request_id: 'bad:id',
     })).toThrow()
 
-    // F2 access succeeds and tags untrusted diagnostic output
+    // F2 access succeeds with compact payload (no repeated _untrusted_diagnostic_data / _safety_notice bloat)
     const acc = await byName.get('f2_machine_get_access')!.execute({ division_version: 2 }, execCtx) as Record<string, unknown>
     expect(acc.ok).toBe(true)
-    expect(acc._untrusted_diagnostic_data).toBe(true)
+    expect(acc._untrusted_diagnostic_data).toBeUndefined()
+    expect(acc._safety_notice).toBeUndefined()
 
     // Wrong division_version is rejected locally before network call
     await expect(byName.get('f2_machine_call_tool')!.execute({

@@ -1099,23 +1099,132 @@ export class OpsApiClient {
 
   // ---- Work Order Queries & Collaboration (Groups B, D, E) ----
 
-  listPool(query: { q?: string; stage?: string } = {}, signal?: AbortSignal) {
-    return this.request<{ ok?: boolean; env_scope?: string; scope?: string; work_orders?: Array<Record<string, unknown>>; items?: Array<Record<string, unknown>> }>('GET', '/org/work-orders/pool', {
-      query: { q: query.q ?? '', stage: query.stage ?? 'all' },
+  listPool(query: { q?: string; stage?: string; limit?: number; offset?: number } = {}, signal?: AbortSignal) {
+    return this.request<{
+      ok?: boolean
+      env_scope?: string
+      scope?: string
+      total?: number
+      returned?: number
+      has_more?: boolean
+      next_offset?: number | null
+      work_orders?: Array<Record<string, unknown>>
+      items?: Array<Record<string, unknown>>
+    }>('GET', '/org/work-orders/pool', {
+      query: {
+        q: query.q ?? '',
+        stage: query.stage ?? 'all',
+        ...(query.limit !== undefined ? { limit: query.limit } : {}),
+        ...(query.offset !== undefined ? { offset: query.offset } : {}),
+      },
       signal,
     })
   }
 
-  listMyQueue(q = '', signal?: AbortSignal) {
-    return this.request<{ ok?: boolean; env_scope?: string; scope?: string; work_orders?: Array<Record<string, unknown>>; items?: Array<Record<string, unknown>> }>('GET', '/org/work-orders/my-queue', {
-      query: { q },
+  listMyQueue(
+    queryOrQ: string | { q?: string; limit?: number; offset?: number } = '',
+    signal?: AbortSignal,
+  ) {
+    const opts = typeof queryOrQ === 'string' ? { q: queryOrQ } : queryOrQ
+    return this.request<{
+      ok?: boolean
+      env_scope?: string
+      scope?: string
+      total?: number
+      returned?: number
+      has_more?: boolean
+      next_offset?: number | null
+      work_orders?: Array<Record<string, unknown>>
+      items?: Array<Record<string, unknown>>
+    }>('GET', '/org/work-orders/my-queue', {
+      query: {
+        ...(opts.q ? { q: opts.q } : {}),
+        ...(opts.limit !== undefined ? { limit: opts.limit } : {}),
+        ...(opts.offset !== undefined ? { offset: opts.offset } : {}),
+      },
       signal,
     })
   }
 
-  getWorkOrder(woId: string, afterSeq = 0, signal?: AbortSignal) {
+  getWorkOrder(
+    woId: string,
+    afterSeqOrOpts: number | {
+      after_seq?: number
+      before_seq?: number
+      message_limit?: number
+      include_messages?: boolean
+      include_files?: boolean
+      include_checklist?: boolean
+      include_plan?: boolean
+      include_members?: boolean
+      include_merged?: boolean
+      include?: string | string[]
+    } = 0,
+    signal?: AbortSignal,
+  ) {
+    const opts = typeof afterSeqOrOpts === 'number'
+      ? { after_seq: afterSeqOrOpts }
+      : afterSeqOrOpts
+    const includeStr = Array.isArray(opts.include)
+      ? opts.include.map(s => s.trim()).filter(Boolean).join(',')
+      : (opts.include ?? '')
     return this.request<Record<string, unknown>>('GET', `/org/work-orders/${encodeURIComponent(woId)}`, {
-      query: { after_seq: afterSeq },
+      query: {
+        after_seq: opts.after_seq ?? 0,
+        ...(opts.before_seq !== undefined ? { before_seq: opts.before_seq } : {}),
+        ...(opts.message_limit !== undefined ? { message_limit: opts.message_limit } : {}),
+        ...(opts.include_messages !== undefined ? { include_messages: opts.include_messages ? 'true' : 'false' } : {}),
+        ...(opts.include_files !== undefined ? { include_files: opts.include_files ? 'true' : 'false' } : {}),
+        ...(opts.include_checklist !== undefined ? { include_checklist: opts.include_checklist ? 'true' : 'false' } : {}),
+        ...(opts.include_plan !== undefined ? { include_plan: opts.include_plan ? 'true' : 'false' } : {}),
+        ...(opts.include_members !== undefined ? { include_members: opts.include_members ? 'true' : 'false' } : {}),
+        ...(opts.include_merged !== undefined ? { include_merged: opts.include_merged ? 'true' : 'false' } : {}),
+        ...(includeStr ? { include: includeStr } : {}),
+      },
+      signal,
+    })
+  }
+
+  listMessages(
+    woId: string,
+    opts: {
+      after_seq?: number
+      before_seq?: number
+      limit?: number
+      order?: 'asc' | 'desc'
+      query?: string
+    } = {},
+    signal?: AbortSignal,
+  ) {
+    return this.request<Record<string, unknown>>('GET', `/org/work-orders/${encodeURIComponent(woId)}/messages`, {
+      query: {
+        ...(opts.after_seq !== undefined ? { after_seq: opts.after_seq } : {}),
+        ...(opts.before_seq !== undefined ? { before_seq: opts.before_seq } : {}),
+        ...(opts.limit !== undefined ? { limit: opts.limit } : {}),
+        ...(opts.order ? { order: opts.order } : {}),
+        ...(opts.query ? { query: opts.query } : {}),
+      },
+      signal,
+    })
+  }
+
+  listFiles(
+    woId: string,
+    opts: {
+      limit?: number
+      offset?: number
+      kind?: string
+      query?: string
+    } = {},
+    signal?: AbortSignal,
+  ) {
+    return this.request<Record<string, unknown>>('GET', `/org/work-orders/${encodeURIComponent(woId)}/files`, {
+      query: {
+        ...(opts.limit !== undefined ? { limit: opts.limit } : {}),
+        ...(opts.offset !== undefined ? { offset: opts.offset } : {}),
+        ...(opts.kind ? { kind: opts.kind } : {}),
+        ...(opts.query ? { query: opts.query } : {}),
+      },
       signal,
     })
   }
@@ -1627,11 +1736,23 @@ export class OpsApiClient {
 
   // ---- Work-Order Checklist & Plan Items (Group D) ----
 
-  listChecklistItems(woId: string, statusOrSignal?: string | AbortSignal, maybeSignal?: AbortSignal) {
-    const status = typeof statusOrSignal === 'string' ? statusOrSignal : ''
-    const signal = typeof statusOrSignal === 'string' ? maybeSignal : statusOrSignal
+  listChecklistItems(
+    woId: string,
+    statusOrOpts?: string | { status?: string; query?: string; limit?: number; offset?: number } | AbortSignal,
+    maybeSignal?: AbortSignal,
+  ) {
+    const isSignal = statusOrOpts && typeof statusOrOpts === 'object' && 'aborted' in statusOrOpts
+    const opts = typeof statusOrOpts === 'string'
+      ? { status: statusOrOpts }
+      : (statusOrOpts && !isSignal ? statusOrOpts : {})
+    const signal = isSignal ? (statusOrOpts as AbortSignal) : maybeSignal
     return this.request<Record<string, unknown>>('GET', `/org/work-orders/${encodeURIComponent(woId)}/checklist-items`, {
-      query: status ? { status } : undefined,
+      query: {
+        ...(opts.status ? { status: opts.status } : {}),
+        ...(opts.query ? { query: opts.query } : {}),
+        ...(opts.limit !== undefined ? { limit: opts.limit } : {}),
+        ...(opts.offset !== undefined ? { offset: opts.offset } : {}),
+      },
       signal,
     })
   }
@@ -1669,8 +1790,21 @@ export class OpsApiClient {
     )
   }
 
-  listPlanItems(woId: string, signal?: AbortSignal) {
+  listPlanItems(
+    woId: string,
+    optsOrSignal?: { status?: string; query?: string; limit?: number; offset?: number } | AbortSignal,
+    maybeSignal?: AbortSignal,
+  ) {
+    const isSignal = optsOrSignal && typeof optsOrSignal === 'object' && 'aborted' in optsOrSignal
+    const opts = optsOrSignal && !isSignal ? optsOrSignal : {}
+    const signal = isSignal ? (optsOrSignal as AbortSignal) : maybeSignal
     return this.request<Record<string, unknown>>('GET', `/org/work-orders/${encodeURIComponent(woId)}/plan-items`, {
+      query: {
+        ...(opts.status ? { status: opts.status } : {}),
+        ...(opts.query ? { query: opts.query } : {}),
+        ...(opts.limit !== undefined ? { limit: opts.limit } : {}),
+        ...(opts.offset !== undefined ? { offset: opts.offset } : {}),
+      },
       signal,
     })
   }
@@ -1852,9 +1986,27 @@ export class OpsApiClient {
     })
   }
 
-  getWorkerContext(woId: string, includeContent = true, signal?: AbortSignal) {
+  getWorkerContext(
+    woId: string,
+    optsOrIncludeContent: boolean | {
+      include_content?: boolean
+      offset?: number
+      max_chars?: number
+      include_raw_json?: boolean
+    } = false,
+    signal?: AbortSignal,
+  ) {
+    const opts = typeof optsOrIncludeContent === 'boolean'
+      ? { include_content: optsOrIncludeContent }
+      : optsOrIncludeContent
+    const includeContent = opts.include_content === true
     return this.request<Record<string, unknown>>('GET', `/org/work-orders/${encodeURIComponent(woId)}/worker-context`, {
-      query: { include_content: includeContent ? 'true' : 'false' },
+      query: {
+        include_content: includeContent ? 'true' : 'false',
+        ...(opts.offset !== undefined ? { offset: opts.offset } : {}),
+        ...(opts.max_chars !== undefined ? { max_chars: opts.max_chars } : {}),
+        ...(opts.include_raw_json ? { include_raw_json: 'true' } : {}),
+      },
       signal,
     })
   }
@@ -1895,8 +2047,20 @@ export class OpsApiClient {
     })
   }
 
-  getArchiveOverview(signal?: AbortSignal) {
-    return this.request<Record<string, unknown>>('GET', '/org/archive/overview', { signal })
+  getArchiveOverview(
+    optsOrSignal?: { limit?: number; offset?: number } | AbortSignal,
+    maybeSignal?: AbortSignal,
+  ) {
+    const isSignal = optsOrSignal && typeof optsOrSignal === 'object' && 'aborted' in optsOrSignal
+    const opts = optsOrSignal && !isSignal ? optsOrSignal : {}
+    const signal = isSignal ? (optsOrSignal as AbortSignal) : maybeSignal
+    return this.request<Record<string, unknown>>('GET', '/org/archive/overview', {
+      query: {
+        ...(opts.limit !== undefined ? { limit: opts.limit } : {}),
+        ...(opts.offset !== undefined ? { offset: opts.offset } : {}),
+      },
+      signal,
+    })
   }
 
   // ---- Group H: Direct JSON-RPC 2.0 Agent Center T MCP Channel (`POST /mcp`) ----
