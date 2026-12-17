@@ -25,7 +25,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest'
 import { scanExternalSkills } from '../src/app/skill-files.ts'
 import { Store } from '../src/app/store.ts'
 import { opsWorkerTools } from '../src/app/tools/ops-worker.ts'
-import { Engine, type Policy, type SourceScope } from '../src/core/index.ts'
+import { Engine, key, liveTicket, type Policy, type SourceScope } from '../src/core/index.ts'
 import { resolveOpsDeployment } from '../src/deployment.ts'
 import { ticketExecution } from '../src/executor/dsh.ts'
 import { KV, type PersistedWorkerLease } from '../src/kv.ts'
@@ -1247,6 +1247,143 @@ describe('D -> T Full Work-Order Migration End-to-End against REAL Python Agent 
     await d.controller.retryPendingControlAcks(disp.instanceKey)
     expect(d.controller.getPendingControlAcks(disp.instanceKey)).toHaveLength(0)
     expect(d.controller.getOutageReport().degraded).toBe(false)
+    d.assertZeroDirectMCalls()
+  })
+
+  it('WO-20261215-002 #W2 regression: never reuses human-stopped historic Ticket, infers suffix from actor_id, self-heals stuck active lease, and guards ACK', async () => {
+    const d = createDHost()
+
+    // 1. Create a historic Ticket on the generic `key('ops', 'dispatch', 'WO-100')` trigger and stop it as `human`
+    //    (exact state left on DESKTOP-SH0SL5V after historical W1 was manually stopped!)
+    const legacyTriggerId = key('ops', 'dispatch', 'WO-100')
+    const deadW1Ticket = d.engine.dispatchDirect({
+      id: legacyTriggerId,
+      source: 'ops',
+      threads: [{ source: 'ops', id: 'WO-100' }],
+      actor: { source: 'ops', id: 'ops-platform' },
+      human: true,
+      addressed: 'direct',
+      at: '2026-12-15T00:00:00Z',
+      text: 'Historic W1 intake',
+      channel: { source: 'ops', thread: 'ops:WO-100', address: { workOrderId: 'WO-100' } },
+      meta: { workOrderId: 'WO-100', dispatch: true, standby: true },
+    }, {
+      title: 'WO-100 Historic W1',
+      scope: 'WO-100',
+      worktreeName: 'WO-100',
+      exactDirectory: true,
+      standby: true,
+    })
+    d.engine.stopTicket(deadW1Ticket.id, 'historic_w1_human_stopped')
+    const stoppedSnap = d.store.tickets.get(deadW1Ticket.id)!
+    expect(liveTicket(stoppedSnap)).toBe(false)
+    expect(stoppedSnap.ended?.by).toBe('human')
+
+    // 2. Dispatch a new Worker on WO-100 WITHOUT passing workerSuffix (simulating pool/generic dispatch while T returns actor_id `:W2` and omits `worker_suffix`)
+    const origDispatch = d.masterClient.dispatchWorker.bind(d.masterClient)
+    d.masterClient.dispatchWorker = async (woId, opts, sig) => {
+      const res = await origDispatch(woId, { ...opts, workerSuffix: 'W2', reuseExisting: false }, sig)
+      const stripped = { ...res }
+      delete stripped.worker_suffix
+      return stripped
+    }
+
+    const disp = await d.controller.ensureDispatchedWorkOrder('WO-100', '发行版测试工单', '')
+    const lease = d.leases.getByInstanceKey(disp.instanceKey)!
+
+    // Suffix inferred as W2 from actor_id even though T omitted worker_suffix!
+    expect(lease.workerSuffix).toBe('W2')
+    // Must NOT reuse the dead historic W1 Ticket!
+    expect(disp.ticketId).not.toBe(deadW1Ticket.id)
+    const freshTicket = d.store.tickets.get(disp.ticketId)!
+    expect(liveTicket(freshTicket)).toBe(true)
+
+    // Real T `@W2` mention MUST immediately claim & wake the fresh Ticket!
+    const wClient = d.leases.clientForInstance(disp.instanceKey)
+    await realT.ctrl({
+      action: 'trigger',
+      work_order_id: 'WO-100',
+      agent_id: lease.agentId,
+      trigger_action: 'mention',
+      event_ref: 'evt_w2_fresh_wake_1',
+      text: '@W2 唤醒功能是否正常',
+    })
+    const evs1 = await wClient.pollEvents({ afterId: 0, limit: 10 })
+    const mEv1 = (evs1.events ?? []).find(e => e.event_id === 'evt_w2_fresh_wake_1')!
+    const h1 = await d.controller.handleDirectedOrgEvent(disp.instanceKey, {
+      seqId: mEv1.id,
+      event: mEv1.type,
+      eventId: mEv1.event_id,
+      hubInstanceId: '',
+      envScope: 'prod',
+      runId: lease.runId,
+      workOrderId: 'WO-100',
+      commandId: '',
+      action: 'mentioned',
+      instanceId: lease.instanceId,
+      taskRef: mEv1.task_ref,
+      taskRevision: mEv1.revision,
+      triggerReason: mEv1.trigger_reason,
+      data: { ...mEv1 },
+    })
+    expect(h1).toEqual({ handled: true, acked: true })
+    expect(d.started).toEqual([disp.ticketId])
+
+    // Finish first task so Worker returns to standby
+    await d.workerMcp.finishTask(disp.instanceKey, { outcome: 'done', summary: '第1次唤醒已完成' })
+
+    // 3. Simulate ALREADY-STUCK DESKTOP-SH0SL5V state: active bound lease pointing at dead human-stopped Ticket + queued task in inbox
+    d.leases.save({ ...d.leases.getByInstanceKey(disp.instanceKey)!, ticketId: deadW1Ticket.id, workerSuffix: 'W1' })
+    await realT.ctrl({
+      action: 'trigger',
+      work_order_id: 'WO-100',
+      agent_id: lease.agentId,
+      trigger_action: 'mention',
+      event_ref: 'evt_w2_self_heal_2',
+      text: '@W2 升级后自动自愈唤醒',
+    })
+    const evs2 = await wClient.pollEvents({ afterId: mEv1.id, limit: 10 })
+    const mEv2 = (evs2.events ?? []).find(e => e.event_id === 'evt_w2_self_heal_2')!
+    d.workerMcp.enqueueTaskEvent(disp.instanceKey, {
+      eventId: mEv2.event_id,
+      taskRef: mEv2.task_ref!,
+      taskRevision: mEv2.revision ?? 1,
+      triggerReason: mEv2.trigger_reason ?? 'direct_mention',
+      actorId: lease.workerActorId,
+      instanceId: lease.instanceId!,
+      runId: lease.runId,
+      workOrderId: 'WO-100',
+      text: '@W2 升级后自动自愈唤醒',
+    })
+
+    // Drain -> MUST self-heal dead Ticket into a fresh LIVE Ticket, fix workerSuffix back to W2, claim task on REAL T, and wake!
+    const woken = await d.controller.drainEarlyTasksForInstance(disp.instanceKey)
+    expect(woken).toBe(1)
+    const healedLease = d.leases.getByInstanceKey(disp.instanceKey)!
+    expect(healedLease.workerSuffix).toBe('W2')
+    expect(healedLease.ticketId).not.toBe(deadW1Ticket.id)
+    expect(liveTicket(d.store.tickets.get(healedLease.ticketId)!)).toBe(true)
+    expect(d.started).toContain(healedLease.ticketId)
+
+    // 4. ACK guard: if a directed task event is NOT durably persisted (e.g. lease already stopped), MUST NOT ACK!
+    d.leases.updateControlStateByKey(disp.instanceKey, { status: 'stopped' })
+    const ackGuardRes = await d.controller.handleDirectedOrgEvent(disp.instanceKey, {
+      seqId: 999,
+      event: 'agent.mentioned',
+      eventId: 'evt_dropped_stopped_lease',
+      hubInstanceId: '',
+      envScope: 'prod',
+      runId: lease.runId,
+      workOrderId: 'WO-100',
+      commandId: '',
+      action: 'mentioned',
+      instanceId: lease.instanceId,
+      taskRef: 'task_never_acked_999',
+      taskRevision: 1,
+      triggerReason: 'direct_mention',
+      data: { work_order_id: 'WO-100' },
+    })
+    expect(ackGuardRes).toEqual({ handled: false, acked: false })
     d.assertZeroDirectMCalls()
   })
 })

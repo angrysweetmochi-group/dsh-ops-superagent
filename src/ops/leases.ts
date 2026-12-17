@@ -227,6 +227,14 @@ export interface LegacyMigrationResult {
   skipped: string[]
 }
 
+/** Extracts trailing worker suffix (e.g. `W2`, `KB1`) from canonical `worker:<wo>:<suffix>` / `kb:<wo>:<suffix>` actor IDs. */
+export function inferWorkerSuffixFromActorId(actorId: string | undefined): string {
+  const raw = String(actorId ?? '').trim()
+  if (!raw) return ''
+  const m = /(?:^|:)(?:worker|kb):[^:]+:([A-Za-z0-9_-]{1,24})$/i.exec(raw)
+  return m?.[1] ?? ''
+}
+
 /**
  * Parses M's dispatch or renewal response into a fresh `PersistedWorkerLease`.
  * Strictly enforces:
@@ -293,15 +301,17 @@ export function parseDispatchLease(
   const rawRound = run.round_no ?? resp.round_no ?? dataObj?.round_no ?? lease.round_no ?? opts.fallbackRoundNo
   const roundNo = typeof rawRound === 'number' && Number.isFinite(rawRound) && rawRound >= 1 ? Math.trunc(rawRound) : undefined
 
-  const workerSuffix = firstNonEmpty(lease.worker_suffix, resp.worker_suffix, dataObj?.worker_suffix) || (role === 'kb_summary' ? 'KB1' : 'W1')
-  const workerActorId = firstNonEmpty(
+  const explicitSuffix = firstNonEmpty(lease.worker_suffix, resp.worker_suffix, dataObj?.worker_suffix)
+  const rawActorId = firstNonEmpty(
     lease.actor_id,
     resp.actor_id,
     dataObj?.actor_id,
     lease.worker_actor_id,
     resp.worker_actor_id,
     dataObj?.worker_actor_id,
-  ) || `worker:${woId}:${workerSuffix}`
+  )
+  const workerSuffix = explicitSuffix || inferWorkerSuffixFromActorId(rawActorId) || (role === 'kb_summary' ? 'KB1' : 'W1')
+  const workerActorId = rawActorId || `worker:${woId}:${workerSuffix}`
   const leaseId = firstNonEmpty(lease.lease_id, resp.lease_id, dataObj?.lease_id)
   const runId = firstNonEmpty(run.run_id, lease.run_id, resp.run_id, dataObj?.run_id)
 
@@ -1716,6 +1726,11 @@ export class WorkerLeaseManager {
         continue
       }
       if (lease.tAdopted === true && lease.workerToken && !lease.workerToken.startsWith('opsworker_')) {
+        // Self-heal historical T-adopted leases whose workerSuffix defaulted to W1 when actor_id carried e.g. `:W2`
+        const inferred = inferWorkerSuffixFromActorId(lease.workerActorId)
+        if (inferred && lease.workerSuffix !== inferred) {
+          this.save({ ...lease, workerSuffix: inferred, updatedAt: new Date().toISOString() })
+        }
         continue
       }
       // Pre-migration ephemeral `kb_summary` leases are short-lived 30m passes that cannot be adopted via legacy M leases;

@@ -38,7 +38,13 @@ import {
   type WorkerActivityState,
 } from '../ops/client.ts'
 import type { ContextArchiver } from '../ops/context-archive.ts'
-import { isLeaseBindingReady, leaseKeyOf, type InternalBindingStatus, type WorkerLeaseManager } from '../ops/leases.ts'
+import {
+  inferWorkerSuffixFromActorId,
+  isLeaseBindingReady,
+  leaseKeyOf,
+  type InternalBindingStatus,
+  type WorkerLeaseManager,
+} from '../ops/leases.ts'
 import { parseGrantSnapshot, parseHoldObject, WorkerMcpSessionManager } from '../ops/worker-mcp.ts'
 import { health, sourceContext, type SourceContext } from './host.ts'
 import type { SourceKind } from './kind.ts'
@@ -547,6 +553,32 @@ export class OpsWorkOrderController {
 
     await this.handleControlEvent(normalizedEv, signal)
 
+    // Guard against "ACK-first, drop-later": for directed structured tasks carrying `task_ref`, ONLY advance cursor &
+    // ACK to T if the task was durably persisted into local inbox, already processed, or buffered in earlyTasksByWo!
+    if (instanceKey && normalizedEv.taskRef) {
+      const taskRev = normalizedEv.taskRevision ?? 1
+      const inInbox = Boolean(this.workerMcp.getInboxTask(instanceKey, normalizedEv.taskRef, taskRev))
+      const processed = this.host.store.get(KV.ops.processedEventsByInstance(instanceKey)) ?? []
+      const inProcessed = Boolean(
+        (normalizedEv.eventId && processed.includes(`evt:${normalizedEv.eventId}`))
+        || processed.includes(`task:${normalizedEv.taskRef}:${taskRev}`)
+        || (normalizedEv.instanceId && processed.includes(`task:${normalizedEv.envScope || envScope}:${normalizedEv.instanceId}:${normalizedEv.taskRef}:${taskRev}`)),
+      )
+      const earlyEnv: EnvScope = normalizedEv.envScope === 'demo' ? 'demo' : envScope
+      const earlyList = this.host.store.get(KV.ops.earlyTasksByWo(this.earlyWoKey(earlyEnv, normalizedEv.workOrderId))) ?? []
+      const inEarly = earlyList.some(e => e.taskRef === normalizedEv.taskRef && e.taskRevision === taskRev)
+      if (!inInbox && !inProcessed && !inEarly) {
+        this.host.logger?.warn(
+          '[ops-t-events] Not ACKing event %s (task_ref=%s rev=%d) on %s: task was not durably persisted locally',
+          normalizedEv.eventId ?? '',
+          normalizedEv.taskRef,
+          taskRev,
+          instanceKey,
+        )
+        return { handled: false, acked: false }
+      }
+    }
+
     // Advance durable event cursor ONLY AFTER handling succeeded
     if (ev.seqId > 0) {
       if (instanceKey) {
@@ -603,24 +635,42 @@ export class OpsWorkOrderController {
   }
 
   /**
-   * Idempotently ensures a newly bound v1.1 instance (`pending_bind -> bound` or `legacy -> bound`)
-   * has a valid standby Ticket and workspace directory on disk BEFORE draining early/pending Center tasks.
-   * Re-entering for an already-provisioned Ticket is a safe no-op (never creates a second workspace or starts the model).
+   * Idempotently ensures a bound v1.1 instance (`pending_bind -> bound`, `legacy -> bound`, or an active instance
+   * mistakenly bound to a historic human-stopped/ended Ticket) has a valid LIVE standby Ticket and workspace directory
+   * on disk BEFORE draining early/pending Center tasks.
+   * Re-entering for an already-provisioned LIVE Ticket is a safe no-op (never creates a second workspace or starts the model).
    */
   private async ensureStandbyWorkspaceForBoundLease(instanceKey: string, signal?: AbortSignal): Promise<void> {
-    const lease = this.host.leases.getByInstanceKey(instanceKey)
+    let lease = this.host.leases.getByInstanceKey(instanceKey)
     if (!lease || lease.workerRole !== 'worker' || lease.protocolMode !== 'v1.1' || !isLeaseBindingReady(lease)) return
     if (lease.status !== 'active' && lease.status !== 'paused') return
+
+    // Self-heal workerSuffix from actor_id (e.g. `worker:WO-20261215-002:W2`) when T omitted explicit worker_suffix
+    const inferredSuffix = inferWorkerSuffixFromActorId(lease.workerActorId)
+    if (inferredSuffix && lease.workerSuffix !== inferredSuffix) {
+      lease = this.host.leases.save({ ...lease, workerSuffix: inferredSuffix, updatedAt: new Date().toISOString() })
+    }
 
     const existingTicket = lease.ticketId && this.host.store.tickets
       ? this.host.store.tickets.get(lease.ticketId)
       : undefined
-    if (existingTicket) {
+    // Reuse ONLY when existingTicket is still LIVE (never keep a dead human-stopped/ended historic Ticket on an active bound Worker!)
+    if (existingTicket && liveTicket(existingTicket)) {
       if (existingTicket.execution?.directory) {
         await mkdir(existingTicket.execution.directory, { recursive: true }).catch(() => {})
       }
       this.host.leases.bindTicket(lease.woId, existingTicket.id, 'work', instanceKey)
       return
+    }
+    if (existingTicket && !liveTicket(existingTicket)) {
+      this.host.logger?.warn(
+        '[ops-v11] Replacing dead/ended historic Ticket %s (endedBy=%s) for active bound instance %s (%s #%s)',
+        existingTicket.id,
+        existingTicket.ended?.by ?? 'unknown',
+        lease.instanceId ?? instanceKey,
+        lease.woId,
+        lease.workerSuffix,
+      )
     }
 
     if (typeof this.host.engine?.dispatchDirect !== 'function') return
@@ -651,10 +701,15 @@ export class OpsWorkOrderController {
 
     const otherInstancesOnWo = this.host.leases.listByWo(woId, envScope).filter(r => leaseKeyOf(r) !== instanceKey).length
     const baseFolder = resolveWorkOrderFolderName(resolvedFolderKey, woId)
-    const folderName = otherInstancesOnWo > 0
-      ? `${baseFolder}__${lease.workerSuffix || lease.instanceId || 'W2'}`
-      : baseFolder
-    const triggerId = key('ops', 'dispatch', woId, lease.instanceId || lease.workerActorId || lease.workerSuffix || 'W1')
+    const suffixTag = lease.workerSuffix || lease.instanceId || 'W2'
+    const useScoped = otherInstancesOnWo > 0 || (suffixTag.length > 0 && suffixTag.toUpperCase() !== 'W1')
+    const folderName = useScoped ? `${baseFolder}__${suffixTag}` : baseFolder
+    let triggerId = key('ops', 'dispatch', woId, lease.instanceId || lease.workerActorId || lease.workerSuffix || 'W1')
+    const candidateTicketId = key('ticket', key('decision', 'direct', triggerId))
+    const collidingTicket = this.host.store.tickets.get(candidateTicketId)
+    if (collidingTicket && !liveTicket(collidingTicket)) {
+      triggerId = key('ops', 'standby', woId, lease.instanceId || lease.runId || suffixTag, String(Date.now()))
+    }
     const trigger = this.buildTrigger(
       triggerId,
       woId,
@@ -667,11 +722,13 @@ export class OpsWorkOrderController {
         standby: true,
         ...(lease.workerSuffix ? { workerSuffix: lease.workerSuffix } : {}),
         ...(lease.instanceId ? { instanceId: lease.instanceId } : {}),
+        ...(lease.runId ? { runId: lease.runId } : {}),
+        ...(lease.workerActorId ? { workerActorId: lease.workerActorId } : {}),
       },
     )
     const ticket = this.host.engine.dispatchDirect(trigger, {
-      title: (otherInstancesOnWo > 0 ? `${woId} #${lease.workerSuffix} ${resolvedTitle}` : `${woId} ${resolvedTitle}`).trim().slice(0, 200),
-      scope: otherInstancesOnWo > 0 ? `${woId}:${lease.workerSuffix}` : woId,
+      title: (useScoped ? `${woId} #${suffixTag} ${resolvedTitle}` : `${woId} ${resolvedTitle}`).trim().slice(0, 200),
+      scope: useScoped ? `${woId}:${suffixTag}` : woId,
       worktreeName: folderName,
       exactDirectory: true,
       standby: true,
@@ -683,9 +740,8 @@ export class OpsWorkOrderController {
     if (latest) {
       if (latest.ticketId !== ticket.id) {
         this.host.leases.save({ ...latest, ticketId: ticket.id, updatedAt: new Date().toISOString() })
-      } else {
-        this.host.leases.bindTicket(woId, ticket.id, 'work', instanceKey)
       }
+      this.host.leases.bindTicket(woId, ticket.id, 'work', instanceKey)
     }
     await this.sendHeartbeatByKey(instanceKey, 'DSH Worker 中心绑定已就绪，等待中心任务派发', 'DSH-Worker', woId, signal, {
       activityState: 'standby',
@@ -1234,6 +1290,8 @@ export class OpsWorkOrderController {
         )
         const renewedKey = leaseKeyOf(renewed)
         if (renewed.protocolMode === 'v1.1') {
+          // Ensure a fresh LIVE standby Ticket if the previous Ticket was already stopped/ended
+          await this.ensureStandbyWorkspaceForBoundLease(renewedKey, opts.signal)
           await this.sendHeartbeatByKey(renewedKey, 'DSH Worker 受邀重新就绪，等待中心任务派发', 'DSH-Worker', woId, opts.signal, {
             activityState: 'standby',
             waitingFor: '',
@@ -1407,14 +1465,55 @@ export class OpsWorkOrderController {
 
       // P0-02: For v1.1 instances, create Ticket + workspace directory in `standby` mode WITHOUT starting the model!
       // The model starts ONLY when a verified Center task (`task_ref` + `revision`) passes `claim_task`.
+      // CRITICAL: Never reuse an already-ended/human-stopped historic Ticket or another instance's Ticket (e.g. old W1 -> new W2)!
       const isV11Standby = lease.protocolMode === 'v1.1'
-      if (isV11Standby) {
-        trigger.meta.standby = true
+      let dispatchTrigger = trigger
+      const existingByTrigger = this.host.store.tickets.get(tempTicketId)
+      const ownedByOtherInstance = Boolean(
+        existingByTrigger
+        && lease.instanceId
+        && (
+          (existingByTrigger.mandate.basis.meta?.instanceId && existingByTrigger.mandate.basis.meta.instanceId !== lease.instanceId)
+          || this.host.leases.listByWo(woId, envScope).some(r => leaseKeyOf(r) !== instKey && r.ticketId === existingByTrigger.id)
+        ),
+      )
+      const deadHistoricTicket = Boolean(existingByTrigger && !liveTicket(existingByTrigger))
+      if (deadHistoricTicket || ownedByOtherInstance) {
+        let freshTriggerId = key('ops', 'dispatch', woId, lease.instanceId || lease.runId || lease.workerActorId || lease.workerSuffix || String(Date.now()))
+        const checkFreshTicket = this.host.store.tickets.get(key('ticket', key('decision', 'direct', freshTriggerId)))
+        if (checkFreshTicket && !liveTicket(checkFreshTicket)) {
+          freshTriggerId = key('ops', 'dispatch', woId, lease.instanceId || lease.runId || lease.workerSuffix || 'W', String(Date.now()))
+        }
+        dispatchTrigger = this.buildTrigger(
+          freshTriggerId,
+          woId,
+          opts.actorId || 'ops-platform',
+          opts.human ?? true,
+          initialText || buildInitialIntakePrompt(woId, title),
+          new Date().toISOString(),
+          {
+            dispatch: true,
+            ...(isV11Standby ? { standby: true } : {}),
+            ...(lease.workerSuffix ? { workerSuffix: lease.workerSuffix } : {}),
+            ...(lease.instanceId ? { instanceId: lease.instanceId } : {}),
+            ...(lease.runId ? { runId: lease.runId } : {}),
+            ...(lease.workerActorId ? { workerActorId: lease.workerActorId } : {}),
+          },
+        )
+      } else {
+        if (isV11Standby) dispatchTrigger.meta.standby = true
+        if (lease.instanceId) dispatchTrigger.meta.instanceId = lease.instanceId
+        if (lease.runId) dispatchTrigger.meta.runId = lease.runId
+        if (lease.workerSuffix) dispatchTrigger.meta.workerSuffix = lease.workerSuffix
+        if (lease.workerActorId) dispatchTrigger.meta.workerActorId = lease.workerActorId
       }
-      const ticket = this.host.engine.dispatchDirect(trigger, {
-        title: (existingCountOnWo > 0 ? `${woId} #${lease.workerSuffix} ${title}` : `${woId} ${title}`).trim().slice(0, 200),
-        scope: existingCountOnWo > 0 ? `${woId}:${lease.workerSuffix}` : woId,
-        worktreeName: folderName,
+      const suffixTag = lease.workerSuffix || lease.instanceId || 'W1'
+      const useScopedFolder = existingCountOnWo > 0 || deadHistoricTicket || ownedByOtherInstance || suffixTag.toUpperCase() !== 'W1'
+      const effectiveFolderName = useScopedFolder ? `${baseFolder}__${suffixTag}` : folderName
+      const ticket = this.host.engine.dispatchDirect(dispatchTrigger, {
+        title: (useScopedFolder ? `${woId} #${suffixTag} ${title}` : `${woId} ${title}`).trim().slice(0, 200),
+        scope: useScopedFolder ? `${woId}:${suffixTag}` : woId,
+        worktreeName: effectiveFolderName,
         exactDirectory: true,
         ...(isV11Standby ? { standby: true } : {}),
         ...(opts.note ? { note: opts.note } : {}),
@@ -1424,6 +1523,7 @@ export class OpsWorkOrderController {
       }
       if (ticket.id !== tempTicketId) {
         this.host.leases.save({ ...lease, ticketId: ticket.id, updatedAt: new Date().toISOString() })
+        this.host.leases.bindTicket(woId, ticket.id, 'work', instKey)
       } else {
         this.host.leases.bindTicket(woId, ticket.id, 'work', instKey)
       }
@@ -2921,9 +3021,21 @@ export class OpsWorkOrderController {
       }
 
       // Step 2: Verify ACTUAL Ticket + real workspace directory on disk BEFORE calling `claim_task`!
-      const ws = await this.isWorkspaceReadyForLease(lease)
+      // Self-heal active bound instances stuck on a dead historic/human-stopped or missing Ticket (e.g. reused old W1 Ticket on new W2),
+      // while keeping `workspace_dir_not_ready` deferral intact for live Tickets whose disk directory hasn't been provisioned yet (21-01).
+      let ws = await this.isWorkspaceReadyForLease(lease)
+      if (!ws.ready && (ws.reason === 'ticket_human_stopped' || ws.reason === 'ticket_not_created' || ws.reason === 'missing_ticket_id')) {
+        await this.ensureStandbyWorkspaceForBoundLease(instanceKey, signal).catch(err => {
+          this.host.logger?.warn('[ops-v11] Failed to self-heal standby workspace for %s (%s): %s', instanceKey, ws.reason, String(err))
+        })
+        lease = this.host.leases.getByInstanceKey(instanceKey)
+        if (!lease || lease.workerRole !== 'worker' || lease.status !== 'active' || !isLeaseBindingReady(lease)) {
+          break
+        }
+        ws = await this.isWorkspaceReadyForLease(lease)
+      }
       if (!ws.ready || !ws.ticket) {
-        this.host.logger?.info('[ops-v11] Deferring %d inbox task(s) on %s: workspace not ready (%s)', pending.length, instanceKey, ws.reason ?? 'unknown')
+        this.host.logger?.warn('[ops-v11] Deferring %d inbox task(s) on %s: workspace not ready (%s)', pending.length, instanceKey, ws.reason ?? 'unknown')
         break
       }
 
