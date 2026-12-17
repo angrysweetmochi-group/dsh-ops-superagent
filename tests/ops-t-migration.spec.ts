@@ -1707,4 +1707,94 @@ describe('D -> T Full Work-Order Migration End-to-End against REAL Python Agent 
       await realT.ctrl({ action: 'seed_slim_fixture', reset: true })
     }
   })
+
+  it('WO-20261217-002 finish_task deadlock guard against REAL Python T: handleWorkerIdle auto-seals missed finish_task and immediately claims queued @', async () => {
+    const d = createDHost()
+    try {
+      const disp = await d.controller.ensureDispatchedWorkOrder('WO-100', '漏调 finish_task 防死锁实测', '')
+      const lease = d.leases.getByInstanceKey(disp.instanceKey)!
+      const wClient = d.leases.clientForInstance(disp.instanceKey)
+      const tools = d.makeTools(disp.ticketId)
+      const sig = new AbortController().signal
+
+      // 1. Trigger mention #1 -> claimed & delivered on REAL T
+      await realT.ctrl({
+        action: 'trigger',
+        work_order_id: 'WO-100',
+        agent_id: lease.agentId,
+        trigger_action: 'mention',
+        event_ref: 'evt_deadlock_1',
+        text: '@W1 第1次问题（模型回复后漏调 finish_task）',
+      })
+      const evs1 = await wClient.pollEvents({ afterId: 0, limit: 10 })
+      const m1 = (evs1.events ?? []).find(e => e.event_id === 'evt_deadlock_1')!
+      expect(m1).toBeDefined()
+      await d.controller.handleDirectedOrgEvent(disp.instanceKey, {
+        seqId: m1.id,
+        event: m1.type,
+        eventId: m1.event_id,
+        hubInstanceId: '',
+        envScope: 'prod',
+        runId: lease.runId,
+        workOrderId: 'WO-100',
+        commandId: '',
+        action: 'mentioned',
+        instanceId: lease.instanceId,
+        taskRef: m1.task_ref,
+        taskRevision: m1.revision,
+        triggerReason: m1.trigger_reason,
+        data: { ...m1 },
+      })
+      expect(d.leases.getByInstanceKey(disp.instanceKey)!.activeTaskRef).toBe(m1.task_ref)
+      expect(d.leases.getByInstanceKey(disp.instanceKey)!.activeTaskState).toBe('claimed')
+
+      // Model replies via ops_post_message, then FORGETS to call ops_finish_task!
+      await tools.get('ops_post_message')!.execute({ text: '已分析完第1个问题（漏调 finish_task）' }, sig)
+
+      // 2. Trigger mention #2 arrives while #1 is still `claimed` -> enters local inbox (blocked by #1)
+      await realT.ctrl({
+        action: 'trigger',
+        work_order_id: 'WO-100',
+        agent_id: lease.agentId,
+        trigger_action: 'mention',
+        event_ref: 'evt_deadlock_2',
+        text: '@W1 第2次问题（应由 handleWorkerIdle 兜底封口后秒级认领）',
+      })
+      const evs2 = await wClient.pollEvents({ afterId: m1.id, limit: 10 })
+      const m2 = (evs2.events ?? []).find(e => e.event_id === 'evt_deadlock_2')!
+      expect(m2).toBeDefined()
+      await d.controller.handleDirectedOrgEvent(disp.instanceKey, {
+        seqId: m2.id,
+        event: m2.type,
+        eventId: m2.event_id,
+        hubInstanceId: '',
+        envScope: 'prod',
+        runId: lease.runId,
+        workOrderId: 'WO-100',
+        commandId: '',
+        action: 'mentioned',
+        instanceId: lease.instanceId,
+        taskRef: m2.task_ref,
+        taskRevision: m2.revision,
+        triggerReason: m2.trigger_reason,
+        data: { ...m2 },
+      })
+      expect(d.workerMcp.getInboxTask(disp.instanceKey, m2.task_ref!, m2.revision ?? 1)?.state).toBe('inbox')
+
+      // 3. Model turn exits -> handleWorkerIdle runs Protection 1 auto-finish against REAL T (`state="completed"`) ->
+      //    immediately unblocks and claims mention #2 with ZERO deadlock!
+      await d.controller.handleWorkerIdle(disp.ticketId)
+      expect(d.workerMcp.getInboxTask(disp.instanceKey, m1.task_ref!, m1.revision ?? 1)?.state).toBe('done')
+      expect(d.workerMcp.getInboxTask(disp.instanceKey, m2.task_ref!, m2.revision ?? 1)?.state).toBe('dispatched')
+      expect(d.leases.getByInstanceKey(disp.instanceKey)!.activeTaskRef).toBe(m2.task_ref)
+
+      // Confirm REAL T shows task #1 as `completed`!
+      const t1Remote = await wClient.mcpGetTask('WO-100', lease.runId, { task_ref: m1.task_ref!, revision: m1.revision ?? 1 })
+      expect(String(t1Remote.state ?? '').toLowerCase()).toBe('completed')
+
+      d.assertZeroDirectMCalls()
+    } finally {
+      d.controller.dispose()
+    }
+  })
 })

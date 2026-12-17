@@ -45,7 +45,7 @@ import {
   type InternalBindingStatus,
   type WorkerLeaseManager,
 } from '../ops/leases.ts'
-import { parseGrantSnapshot, parseHoldObject, WorkerMcpSessionManager } from '../ops/worker-mcp.ts'
+import { isPollableUploadApproval, parseGrantSnapshot, parseHoldObject, WorkerMcpSessionManager } from '../ops/worker-mcp.ts'
 import { health, sourceContext, type SourceContext } from './host.ts'
 import type { SourceKind } from './kind.ts'
 
@@ -63,6 +63,8 @@ export const OpsSourceConfigSchema = z.object({
 export type OpsSourceConfig = z.infer<typeof OpsSourceConfigSchema>
 
 const HEARTBEAT_INTERVAL_MS = 45_000
+const BUSY_RETRY_DELAYS_MS = [5_000, 10_000, 20_000] as const
+const MAX_BUSY_RETRY_ATTEMPTS = 6
 
 /** Client-side defense matching `ops-api/v3_db.py:is_platform_bug_order_row`. */
 export function isPlatformBugOrder(row: Record<string, unknown>): boolean {
@@ -309,6 +311,8 @@ export interface OpsControllerHost {
   isTurnRunning(ticketId: string): boolean
   haltWorkerTurn(ticketId: string, reason: string): Promise<void>
   killResidualJobs(ticketId: string): Promise<void>
+  /** Optional override for `409/429 busy` backoff retry schedule (defaults to `[5000, 10000, 20000]` ms). */
+  busyRetryDelaysMs?: readonly number[]
   logger?: { info(msg: string, ...args: unknown[]): void; warn(msg: string, ...args: unknown[]): void }
 }
 
@@ -351,6 +355,7 @@ export class OpsWorkOrderController {
   private readonly deliveredMentionKeys = new Set<string>()
   private readonly inflightDispatches = new Set<string>()
   private readonly instanceLocks = new Map<string, Promise<unknown>>()
+  private readonly busyRetryState = new Map<string, { timer?: ReturnType<typeof setTimeout>; attempts: number }>()
   private masterCatchupInFlight?: Promise<MasterCatchupResult>
   private masterCatchupNeedsRescan = false
   private masterCatchupStalledUntil = 0
@@ -455,6 +460,7 @@ export class OpsWorkOrderController {
       if (lease.ticketId) {
         await this.host.haltWorkerTurn(lease.ticketId, reason).catch(() => {})
       }
+      this.clearBusyRetry(instanceKey)
       this.purgeEarlyTasksForLease(lease)
       this.workerMcp.terminateInstance(instanceKey)
       const remote = await this.host.leases.stopWorkerOnT(instanceKey, reason, signal)
@@ -497,6 +503,7 @@ export class OpsWorkOrderController {
           const lease = this.host.leases.getByInstanceKey(instanceKey)
           if (!lease) return
           if (lease.ticketId) await this.host.haltWorkerTurn(lease.ticketId, 't_stream_closed').catch(() => {})
+          this.clearBusyRetry(instanceKey)
           this.purgeEarlyTasksForLease(lease)
           this.workerMcp.terminateInstance(instanceKey)
           this.host.leases.updateControlStateByKey(instanceKey, { status: 'stopped', workerToken: '' })
@@ -592,9 +599,219 @@ export class OpsWorkOrderController {
     return { handled: true, acked }
   }
 
+  /** Cancels any pending busy-recovery retry timers held by this controller. */
+  dispose(): void {
+    for (const keyName of [...this.busyRetryState.keys()]) {
+      this.clearBusyRetry(keyName)
+    }
+  }
+
+  private clearBusyRetry(instanceKey: string): void {
+    const existing = this.busyRetryState.get(instanceKey)
+    if (!existing) return
+    if (existing.timer) clearTimeout(existing.timer)
+    this.busyRetryState.delete(instanceKey)
+  }
+
+  private scheduleBusyRetry(instanceKey: string, signal?: AbortSignal): void {
+    if (signal?.aborted) return
+    const prev = this.busyRetryState.get(instanceKey)
+    if (prev?.timer) return
+    const attempt = prev?.attempts ?? 0
+    if (attempt >= MAX_BUSY_RETRY_ATTEMPTS) return
+    const delays = this.host.busyRetryDelaysMs && this.host.busyRetryDelaysMs.length > 0
+      ? this.host.busyRetryDelaysMs
+      : BUSY_RETRY_DELAYS_MS
+    const delayMs = delays[Math.min(attempt, delays.length - 1)] ?? 20_000
+    const entry: { timer?: ReturnType<typeof setTimeout>; attempts: number } = { attempts: attempt + 1 }
+    const timer = setTimeout(() => {
+      const cur = this.busyRetryState.get(instanceKey)
+      if (!cur || cur.timer !== timer) return
+      cur.timer = undefined
+      if (signal?.aborted) {
+        this.busyRetryState.delete(instanceKey)
+        return
+      }
+      void this.runBusyRetryTick(instanceKey, signal)
+    }, delayMs)
+    timer.unref?.()
+    entry.timer = timer
+    this.busyRetryState.set(instanceKey, entry)
+  }
+
+  private async runBusyRetryTick(instanceKey: string, signal?: AbortSignal): Promise<void> {
+    const lease = this.host.leases.getByInstanceKey(instanceKey)
+    if (!lease || lease.workerRole !== 'worker' || lease.status !== 'active' || !isLeaseBindingReady(lease)) {
+      this.clearBusyRetry(instanceKey)
+      return
+    }
+    if (lease.ticketId && this.host.isTurnRunning(lease.ticketId)) {
+      this.clearBusyRetry(instanceKey)
+      return
+    }
+    if (this.workerMcp.listPendingInboxTasks(instanceKey).length === 0) {
+      this.clearBusyRetry(instanceKey)
+      return
+    }
+    if (lease.activeTaskState !== 'waiting_approval') {
+      await this.sendHeartbeatByKey(
+        instanceKey,
+        'DSH Worker 在线待命（等待旧任务收敛后自动恢复排队消息）',
+        'DSH-Worker',
+        lease.woId,
+        signal,
+        { activityState: 'standby', waitingFor: '' },
+      ).catch(() => {})
+    }
+    await this.processPendingInboxTasks(instanceKey, signal).catch(() => 0)
+  }
+
+  /**
+   * Protection 1 (P0) & Protection 4 (P1): Host-level fallback guard sealing orphaned `claimed` tasks
+   * whenever the Worker turn has naturally ended (`!isTurnRunning`) without the model calling `ops_finish_task`.
+   * Strictly respects all 4 cases:
+   * - Case A: Pending machine-auth approval belonging to `activeTaskRef` -> `finish_task(outcome="waiting_approval")`
+   * - Case B: Active large-file `upload_proposal` or in-progress machine op (`stopPolling===false && inProgress===true`) -> NEVER auto-close
+   * - Case C: Paused / stopped / revoked / running turn -> NEVER auto-close
+   * - Case D: Normal turn ended -> `finish_task(outcome="done")` so queued `@` tasks claim immediately
+   */
+  private async reconcileIdleClaimedTaskUnlocked(
+    instanceKey: string,
+    opts: { excludeTaskRef?: string; fromBusyError?: boolean; signal?: AbortSignal } = {},
+  ): Promise<'not_applicable' | 'skipped_busy_wait' | 'finished_waiting_approval' | 'finished_done' | 'failed'> {
+    const lease = this.host.leases.getByInstanceKey(instanceKey)
+    // Case C & preconditions: only active bound v1.1 workers with an idle turn and a claimed task
+    if (!lease || lease.workerRole !== 'worker' || lease.protocolMode !== 'v1.1' || !isLeaseBindingReady(lease)) {
+      return 'not_applicable'
+    }
+    if (lease.status !== 'active' || lease.adminOverrideStopped || lease.removedFromOrder) {
+      return 'not_applicable'
+    }
+    if (lease.ticketId && this.host.isTurnRunning(lease.ticketId)) {
+      return 'not_applicable'
+    }
+    const eligibleState = lease.activeTaskState === 'claimed'
+      || (opts.fromBusyError === true && lease.activeTaskState !== 'waiting_approval')
+    if (!eligibleState || !lease.activeTaskRef) {
+      return 'not_applicable'
+    }
+    if (opts.excludeTaskRef && lease.activeTaskRef === opts.excludeTaskRef) {
+      return 'not_applicable'
+    }
+
+    const taskRef = lease.activeTaskRef
+    const taskRevision = lease.activeTaskRevision ?? 1
+    const ops = Object.values(this.workerMcp.getOperations(instanceKey))
+
+    // Case A: Pending machine authorization approval belonging to `taskRef`
+    let pendingMachineReqId = ''
+    if (
+      lease.pendingApprovalRequestId
+      && (!lease.pendingApprovalTaskRef || lease.pendingApprovalTaskRef === taskRef)
+    ) {
+      const ownerOp = ops.find(op => op.requestId === lease.pendingApprovalRequestId)
+      if (!ownerOp || ownerOp.taskRef === taskRef) {
+        pendingMachineReqId = lease.pendingApprovalRequestId
+      }
+    }
+    if (!pendingMachineReqId) {
+      const pendingMachineOp = ops.find(
+        op => op.taskRef === taskRef
+          && op.status === 'pending_approval'
+          && op.approvalKind !== 'upload_proposal'
+          && Boolean(op.requestId),
+      )
+      if (pendingMachineOp?.requestId) pendingMachineReqId = pendingMachineOp.requestId
+    }
+    if (pendingMachineReqId) {
+      try {
+        await this.workerMcp.finishTask(instanceKey, {
+          taskRef,
+          taskRevision,
+          outcome: 'waiting_approval',
+          requestId: pendingMachineReqId,
+          summary: '宿主兜底：本轮模型回合已结束，保持等待机台授权审批',
+          signal: opts.signal,
+        })
+        this.host.logger?.warn(
+          '[ops-v11] Auto-finished orphaned claimed task %s@%d as waiting_approval (request_id=%s) on %s',
+          taskRef,
+          taskRevision,
+          pendingMachineReqId,
+          instanceKey,
+        )
+        return 'finished_waiting_approval'
+      } catch (err) {
+        this.host.logger?.warn(
+          '[ops-v11] Failed to auto-finish claimed task %s@%d as waiting_approval on %s: %s',
+          taskRef,
+          taskRevision,
+          instanceKey,
+          String(err),
+        )
+        return 'failed'
+      }
+    }
+
+    // Case B: Active large-file `upload_proposal` or in-progress machine operation -> NEVER close as `done`!
+    const localProposals = Object.values(this.host.store.get(KV.ops.localUploadProposalsByInstance(instanceKey)) ?? {})
+    const hasActiveUploadProposal = localProposals.some(
+      p => (!p.runId || !lease.runId || p.runId === lease.runId)
+        && (p.status === 'pending_approval' || p.status === 'uploading'),
+    )
+    const hasPendingOpUploadProposal = ops.some(
+      op => op.taskRef === taskRef && isPollableUploadApproval(op),
+    )
+    const hasInProgressMachineOp = ops.some(
+      op => op.taskRef === taskRef
+        && op.source === 'machine'
+        && op.stopPolling === false
+        && op.inProgress === true
+        && op.status !== 'succeeded'
+        && op.status !== 'failed',
+    )
+    if (hasActiveUploadProposal || hasPendingOpUploadProposal || hasInProgressMachineOp) {
+      this.host.logger?.info(
+        '[ops-v11] Keeping claimed task %s@%d open on idle for %s (pending upload_proposal or in-progress machine op)',
+        taskRef,
+        taskRevision,
+        instanceKey,
+      )
+      return 'skipped_busy_wait'
+    }
+
+    // Case D: Normal turn naturally ended without calling `ops_finish_task` -> seal as `done`
+    try {
+      await this.workerMcp.finishTask(instanceKey, {
+        taskRef,
+        taskRevision,
+        outcome: 'done',
+        summary: '宿主兜底：本轮模型回合已自然结束（自动补齐任务封口）',
+        signal: opts.signal,
+      })
+      this.host.logger?.warn(
+        '[ops-v11] Auto-finished orphaned claimed task %s@%d as done on %s (model ended turn without ops_finish_task)',
+        taskRef,
+        taskRevision,
+        instanceKey,
+      )
+      return 'finished_done'
+    } catch (err) {
+      this.host.logger?.warn(
+        '[ops-v11] Failed to auto-finish claimed task %s@%d as done on %s: %s',
+        taskRef,
+        taskRevision,
+        instanceKey,
+        String(err),
+      )
+      return 'failed'
+    }
+  }
+
   /** Keeps controller & MCP in-memory per-instance state synced when a placeholder/legacy key is re-indexed to a bound key. */
   private rekeyControllerState(oldKey: string, newKey: string): void {
     if (!oldKey || !newKey || oldKey === newKey) return
+    this.clearBusyRetry(oldKey)
     const holdSig = this.activeHolds.get(oldKey)
     if (holdSig !== undefined) {
       if (!this.activeHolds.has(newKey)) this.activeHolds.set(newKey, holdSig)
@@ -2624,16 +2841,25 @@ export class OpsWorkOrderController {
         this.host.leases.consumeFallbackReplyGrant(leaseKeyOf(fresh))
       }
       if (fresh && fresh.workerRole === 'worker' && fresh.status === 'active' && !this.host.isTurnRunning(ticketId)) {
-        // R2-05 / 21-01: If any inbox tasks waited while this instance was busy, process next pending task now
+        const freshKey = leaseKeyOf(fresh)
+        // Protection 1 (P0): Auto-seal orphaned `claimed` task when turn ended naturally without calling `ops_finish_task`
         if (fresh.protocolMode === 'v1.1' && isLeaseBindingReady(fresh)) {
-          const started = await this.processPendingInboxTasksUnlocked(leaseKeyOf(fresh), signal).catch(() => 0)
+          await this.reconcileIdleClaimedTaskUnlocked(freshKey, { signal })
+        }
+        const afterGuard = this.host.leases.getByTicket(ticketId) ?? fresh
+        // R2-05 / 21-01: If any inbox tasks waited while this instance was busy, process next pending task now
+        if (afterGuard.status === 'active' && afterGuard.protocolMode === 'v1.1' && isLeaseBindingReady(afterGuard)) {
+          const started = await this.processPendingInboxTasksUnlocked(leaseKeyOf(afterGuard), signal).catch(() => 0)
           if (started > 0) return
         }
-        const idle = resolveIdleHeartbeatActivity(this.host.store.tickets.get(ticketId), fresh)
-        await this.sendHeartbeatByKey(leaseKeyOf(fresh), idle.actionText, 'DSH-Worker', woId, signal, {
-          activityState: idle.activityState,
-          waitingFor: idle.waitingFor,
-        })
+        const latestLease = this.host.leases.getByTicket(ticketId) ?? afterGuard
+        if (latestLease.status === 'active' && !this.host.isTurnRunning(ticketId)) {
+          const idle = resolveIdleHeartbeatActivity(this.host.store.tickets.get(ticketId), latestLease)
+          await this.sendHeartbeatByKey(leaseKeyOf(latestLease), idle.actionText, 'DSH-Worker', woId, signal, {
+            activityState: idle.activityState,
+            waitingFor: idle.waitingFor,
+          })
+        }
       }
     })
   }
@@ -2979,17 +3205,27 @@ export class OpsWorkOrderController {
   private async processPendingInboxTasksUnlocked(instanceKey: string, signal?: AbortSignal): Promise<number> {
     let dispatchedCount = 0
     const skippedInPass = new Set<string>()
+    let triedBusyIdleReconcile = false
     while (true) {
       let lease = this.host.leases.getByInstanceKey(instanceKey)
       if (!lease || lease.workerRole !== 'worker' || lease.status !== 'active' || !isLeaseBindingReady(lease)) {
+        this.clearBusyRetry(instanceKey)
         break
       }
-      if (lease.adminOverrideStopped || lease.removedFromOrder) break
+      if (lease.adminOverrideStopped || lease.removedFromOrder) {
+        this.clearBusyRetry(instanceKey)
+        break
+      }
 
       const pending = this.workerMcp
         .listPendingInboxTasks(instanceKey)
         .filter(it => !skippedInPass.has(`${it.taskRef}:${it.taskRevision}`))
-      if (pending.length === 0) break
+      if (pending.length === 0) {
+        if (this.workerMcp.listPendingInboxTasks(instanceKey).length === 0) {
+          this.clearBusyRetry(instanceKey)
+        }
+        break
+      }
 
       // Drop stale inbox items from abnormal/superseded old rounds immediately so they NEVER head-of-line block waking!
       const item = pending[0]!
@@ -3031,29 +3267,43 @@ export class OpsWorkOrderController {
         let stillClaimedRemotely = true
         if (!this.host.isTurnRunning(lease.ticketId) && lease.workerToken) {
           try {
+            const prevActiveTaskRef = lease.activeTaskRef!
+            const prevActiveTaskRev = lease.activeTaskRevision ?? 1
             const prevInfo = await this.host.leases.clientForInstance(instanceKey).mcpGetTask(
               lease.woId,
               lease.runId,
-              { task_ref: lease.activeTaskRef!, revision: lease.activeTaskRevision ?? 1 },
+              { task_ref: prevActiveTaskRef, revision: prevActiveTaskRev },
               signal,
             )
             const remoteState = String(prevInfo.state ?? '').trim().toLowerCase()
             if (remoteState && remoteState !== 'claimed') {
               stillClaimedRemotely = false
+              const isRemoteDone = remoteState === 'done' || remoteState === 'completed' || remoteState === 'finished'
+              const isRemoteTerminalOther = remoteState === 'failed' || remoteState === 'cancelled' || remoteState === 'canceled' || remoteState === 'expired'
               const mappedLeaseState = remoteState === 'waiting_approval'
                 ? 'waiting_approval'
-                : remoteState === 'done'
+                : isRemoteDone
                   ? 'done'
                   : remoteState === 'failed'
                     ? 'failed'
                     : 'idle'
-              lease = this.host.leases.updateControlStateByKey(instanceKey, { activeTaskState: mappedLeaseState }) ?? lease
-              if (remoteState === 'done' || remoteState === 'failed' || remoteState === 'cancelled' || remoteState === 'canceled' || remoteState === 'expired') {
+              lease = this.host.leases.updateControlStateByKey(instanceKey, {
+                activeTaskState: mappedLeaseState,
+                ...(isRemoteDone || isRemoteTerminalOther
+                  ? {
+                    activeTaskRef: undefined,
+                    activeTaskRevision: undefined,
+                    pendingApprovalRequestId: undefined,
+                    pendingApprovalTaskRef: undefined,
+                  }
+                  : {}),
+              }) ?? lease
+              if (isRemoteDone || isRemoteTerminalOther) {
                 this.workerMcp.updateInboxTask(
                   instanceKey,
-                  lease.activeTaskRef!,
-                  lease.activeTaskRevision ?? 1,
-                  { state: remoteState === 'done' ? 'done' : remoteState === 'failed' ? 'failed' : 'expired' },
+                  prevActiveTaskRef,
+                  prevActiveTaskRev,
+                  { state: isRemoteDone ? 'done' : remoteState === 'failed' ? 'failed' : 'expired' },
                 )
               }
             }
@@ -3068,11 +3318,18 @@ export class OpsWorkOrderController {
               )
             ) {
               stillClaimedRemotely = false
-              lease = this.host.leases.updateControlStateByKey(instanceKey, { activeTaskState: 'idle' }) ?? lease
+              lease = this.host.leases.updateControlStateByKey(instanceKey, {
+                activeTaskState: 'idle',
+                activeTaskRef: undefined,
+                activeTaskRevision: undefined,
+              }) ?? lease
             }
           }
         }
         if (stillClaimedRemotely) {
+          if (!this.host.isTurnRunning(lease.ticketId)) {
+            this.scheduleBusyRetry(instanceKey, signal)
+          }
           break
         }
       }
@@ -3167,10 +3424,45 @@ export class OpsWorkOrderController {
           if (error.status === 409 && (error.code === 'stale_binding' || error.code === 'stale_hold' || error.code === 'stale_catalog' || error.code === 'stale_run')) {
             this.workerMcp.invalidateInstance(instanceKey)
           }
+          const errCodeLower = String(error.code ?? '').trim().toLowerCase()
+          const isBusyError = (error.status === 409 || error.status === 429)
+            && (errCodeLower === 'busy' || errCodeLower === 'task_busy' || errCodeLower === 'worker_busy' || errCodeLower.includes('busy'))
           this.workerMcp.updateInboxTask(instanceKey, item.taskRef, item.taskRevision, {
             lastAttemptAt: new Date().toISOString(),
             lastError: `${error.status} ${error.code}: ${error.rawMessage}`.slice(0, 300),
           })
+          if (isBusyError) {
+            this.host.logger?.warn('[ops-v11] Task %s hit %d %s on %s; keeping in inbox for self-heal retry', item.taskRef, error.status, error.code, instanceKey)
+            if (!this.host.isTurnRunning(lease.ticketId)) {
+              const latestOnBusy = this.host.leases.getByInstanceKey(instanceKey) ?? lease
+              // Protection 4 (P1): First try Protection 1 fallback if a different local activeTaskRef is recorded
+              if (!triedBusyIdleReconcile && latestOnBusy.activeTaskRef && latestOnBusy.activeTaskRef !== item.taskRef) {
+                triedBusyIdleReconcile = true
+                const guardRes = await this.reconcileIdleClaimedTaskUnlocked(instanceKey, {
+                  excludeTaskRef: item.taskRef,
+                  fromBusyError: true,
+                  signal,
+                })
+                if (guardRes === 'finished_done' || guardRes === 'finished_waiting_approval') {
+                  continue
+                }
+              }
+              // Keep reporting `standby` heartbeat (never `working`) so T's server-side orphan self-heal fires cleanly
+              const latestAfterBusy = this.host.leases.getByInstanceKey(instanceKey) ?? lease
+              if (latestAfterBusy.status === 'active' && latestAfterBusy.activeTaskState !== 'waiting_approval') {
+                await this.sendHeartbeatByKey(
+                  instanceKey,
+                  'DSH Worker 在线待命（等待旧任务收敛后自动恢复排队消息）',
+                  'DSH-Worker',
+                  latestAfterBusy.woId,
+                  signal,
+                  { activityState: 'standby', waitingFor: '' },
+                ).catch(() => {})
+              }
+              this.scheduleBusyRetry(instanceKey, signal)
+            }
+            break
+          }
           this.host.logger?.warn('[ops-v11] Task %s retained in inbox on %d %s (not expired): %s', item.taskRef, error.status, error.code, error.rawMessage)
           // Do not let a single bad/old 409 task head-of-line block newer valid tasks behind it in the same pass!
           if (!OpsWorkOrderController.isTOrgOutageError(error)) {
@@ -3306,6 +3598,7 @@ export class OpsWorkOrderController {
         lastFallbackSeq: item.seq ?? 0,
         grantReplyOnce: false,
       })
+      this.clearBusyRetry(instanceKey)
       dispatchedCount++
       this.host.logger?.info('[ops-v11] Dispatched task %s (rev=%d reason=%s) to %s (%s)', item.taskRef, item.taskRevision, item.triggerReason, postLease.woId, instanceKey)
       await this.sendHeartbeatByKey(instanceKey, `正在执行任务 ${item.taskRef} (${item.triggerReason})`, 'DSH-Worker', postLease.woId, signal, {

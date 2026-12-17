@@ -92,13 +92,28 @@ export function isPollableUploadApproval(
   return rec.stopPolling === false && !rec.requestId
 }
 
-/** Checks whether a Center task state matches the requested `finish_task` outcome (A05 §3/§4). */
+/** Checks whether a Center task state matches the requested `finish_task` outcome (A05 §3/§4 + T fast-approval/cancel guards). */
 export function doesFinishStateMatchOutcome(
   state: string,
   outcome: 'done' | 'waiting_approval' | 'failed',
+  flags?: {
+    alreadyApproved?: boolean
+    preservedContinuation?: boolean
+    preservedCancelled?: boolean
+    alreadyDecided?: boolean
+  },
 ): boolean {
   const s = state.trim().toLowerCase()
   if (!s) return false
+  if ((flags?.alreadyApproved || flags?.preservedContinuation) && s === 'queued') {
+    return true
+  }
+  if (flags?.preservedCancelled && (s === 'cancelled' || s === 'canceled')) {
+    return true
+  }
+  if (flags?.alreadyDecided && (s === 'failed' || s === 'cancelled' || s === 'canceled')) {
+    return true
+  }
   if (outcome === 'done') return s === 'done' || s === 'completed' || s === 'finished'
   if (outcome === 'waiting_approval') return s === 'waiting_approval'
   return s === 'failed' || s === 'cancelled' || s === 'canceled' || s === 'expired'
@@ -106,7 +121,10 @@ export function doesFinishStateMatchOutcome(
 
 /**
  * Validates `finish_task` server receipt consistency against `(task_ref, revision, outcome, state, receipt_id)`
- * BEFORE writing local finished state (A05 §3).
+ * BEFORE writing local finished state (A05 §3), while accepting T's authoritative protective responses:
+ * - `ok: true` + (`already_approved: true` | `preserved_continuation: true`) with `state: "queued"` and `revision >= expected.taskRevision`
+ * - `ok: true` + `preserved_cancelled: true` with `state: "cancelled"` and `revision >= expected.taskRevision`
+ * - `ok: true` + `already_decided: true` with `state: "failed" | "cancelled"` and `revision >= expected.taskRevision`
  */
 export function validateFinishTaskReceipt(
   receipt: unknown,
@@ -117,7 +135,14 @@ export function validateFinishTaskReceipt(
     requestId?: string
   },
   opts: { requireExplicitStateOrOutcome?: boolean } = {},
-): { valid: boolean; ambiguous: boolean; reason?: string } {
+): {
+  valid: boolean
+  ambiguous: boolean
+  reason?: string
+  preservedContinuation?: boolean
+  preservedCancelled?: boolean
+  alreadyDecided?: boolean
+} {
   if (!receipt || typeof receipt !== 'object' || Array.isArray(receipt)) {
     return { valid: false, ambiguous: true, reason: 'empty_or_non_object_receipt' }
   }
@@ -149,6 +174,16 @@ export function validateFinishTaskReceipt(
   const retReceiptId = String(r.receipt_id ?? taskObj?.receipt_id ?? '').trim()
   const hasFinishedFlag = r.finished === true
 
+  const isAlreadyApproved = r.already_approved === true || taskObj?.already_approved === true
+  const isPreservedContinuation = r.preserved_continuation === true || taskObj?.preserved_continuation === true
+  const isPreservedCancelled = r.preserved_cancelled === true || taskObj?.preserved_cancelled === true
+  const isAlreadyDecided = r.already_decided === true || taskObj?.already_decided === true
+
+  const continuationPreserved = r.ok === true && (isAlreadyApproved || isPreservedContinuation)
+  const cancelledPreserved = r.ok === true && isPreservedCancelled && (retState === 'cancelled' || retState === 'canceled')
+  const decidedPreserved = r.ok === true && isAlreadyDecided && (retState === 'failed' || retState === 'cancelled' || retState === 'canceled')
+  const hasProtectiveGuard = continuationPreserved || cancelledPreserved || decidedPreserved
+
   // Reject bare `{}` or `{"ok": true}` without any task confirmation fields
   if (!retTaskRef && !retOutcome && !retState && !hasFinishedFlag && !retReceiptId) {
     return { valid: false, ambiguous: true, reason: 'missing_finish_confirmation_fields' }
@@ -159,13 +194,24 @@ export function validateFinishTaskReceipt(
   if (retTaskRef && retTaskRef !== expected.taskRef) {
     return { valid: false, ambiguous: false, reason: `task_ref_mismatch:${retTaskRef}` }
   }
-  if (retRevision !== undefined && retRevision !== expected.taskRevision) {
-    return { valid: false, ambiguous: false, reason: `revision_mismatch:${retRevision}` }
+  if (retRevision !== undefined) {
+    if (hasProtectiveGuard) {
+      if (retRevision < expected.taskRevision) {
+        return { valid: false, ambiguous: false, reason: `revision_mismatch:${retRevision}` }
+      }
+    } else if (retRevision !== expected.taskRevision) {
+      return { valid: false, ambiguous: false, reason: `revision_mismatch:${retRevision}` }
+    }
   }
   if (retOutcome && retOutcome !== expected.outcome) {
     return { valid: false, ambiguous: false, reason: `outcome_mismatch:${retOutcome}` }
   }
-  if (retState && !doesFinishStateMatchOutcome(retState, expected.outcome)) {
+  if (retState && !doesFinishStateMatchOutcome(retState, expected.outcome, {
+    alreadyApproved: continuationPreserved && isAlreadyApproved,
+    preservedContinuation: continuationPreserved && isPreservedContinuation,
+    preservedCancelled: cancelledPreserved,
+    alreadyDecided: decidedPreserved,
+  })) {
     const isPendingState = retState === 'queued' || retState === 'claimed' || retState === 'running' || retState === 'in_progress' || retState === 'unknown'
     return { valid: false, ambiguous: isPendingState, reason: `state_mismatch:${retState}` }
   }
@@ -175,7 +221,13 @@ export function validateFinishTaskReceipt(
   if (expected.outcome === 'waiting_approval' && expected.requestId && retRequestId && retRequestId !== expected.requestId) {
     return { valid: false, ambiguous: false, reason: `request_id_mismatch:${retRequestId}` }
   }
-  return { valid: true, ambiguous: false }
+  return {
+    valid: true,
+    ambiguous: false,
+    ...(continuationPreserved ? { preservedContinuation: true } : {}),
+    ...(cancelledPreserved ? { preservedCancelled: true } : {}),
+    ...(decidedPreserved ? { alreadyDecided: true } : {}),
+  }
 }
 
 function sanitizeAttachedItems(raw: unknown): Array<Record<string, unknown>> | undefined {
@@ -1801,8 +1853,9 @@ export class WorkerMcpSessionManager {
       opts.signal,
     )
     const taskState = String(taskInfo.state ?? '').trim().toLowerCase()
-    if (taskState === 'cancelled' || taskState === 'canceled' || taskState === 'expired' || taskState === 'done' || taskState === 'failed') {
-      this.markInboxTaskState(instanceKey, opts.taskRef, opts.taskRevision, taskState === 'done' ? 'done' : taskState === 'failed' ? 'failed' : 'expired')
+    const isTaskDone = taskState === 'done' || taskState === 'completed' || taskState === 'finished'
+    if (taskState === 'cancelled' || taskState === 'canceled' || taskState === 'expired' || isTaskDone || taskState === 'failed') {
+      this.markInboxTaskState(instanceKey, opts.taskRef, opts.taskRevision, isTaskDone ? 'done' : taskState === 'failed' ? 'failed' : 'expired')
       throw new OpsApiError(410, 'task_expired', `任务 ${opts.taskRef} 已处于终止态 (${taskState})`)
     }
     if (taskState === 'deferred') {
@@ -3136,27 +3189,49 @@ export class WorkerMcpSessionManager {
       }
     }
 
+    const receiptStateLower = String(receipt.state ?? '').trim().toLowerCase()
+    const preservedContinuation = receipt.ok === true && (receipt.already_approved === true || receipt.preserved_continuation === true)
+    const preservedCancelled = receipt.ok === true && receipt.preserved_cancelled === true && (receiptStateLower === 'cancelled' || receiptStateLower === 'canceled')
+    const alreadyDecided = receipt.ok === true && receipt.already_decided === true && (receiptStateLower === 'failed' || receiptStateLower === 'cancelled' || receiptStateLower === 'canceled')
+
     finishedMap.set(taskKey, { outcome: opts.outcome, requestId: reqId, receipt })
-    this.markInboxTaskState(instanceKey, taskRef, taskRevision, opts.outcome)
+    const sealedInboxState: PersistedTaskQueueItem['state'] = preservedContinuation
+      ? 'done'
+      : preservedCancelled
+        ? 'expired'
+        : alreadyDecided
+          ? (receiptStateLower === 'failed' ? 'failed' : 'expired')
+          : opts.outcome
+    this.markInboxTaskState(instanceKey, taskRef, taskRevision, sealedInboxState)
 
     // Only update activeTaskRef if this finish corresponds to the currently active task;
     // keep `lease.status === 'active'`, `runId`, `instanceId`, workspace, and lease intact for next `@` or approval return!
     const isCurrentTask = lease.activeTaskRef === taskRef && (lease.activeTaskRevision ?? 1) === taskRevision
     if (isCurrentTask) {
-      this.leases.updateControlStateByKey(instanceKey, {
-        activeTaskState: opts.outcome,
-        ...(opts.outcome === 'waiting_approval'
-          ? {
-            pendingApprovalRequestId: reqId,
-            pendingApprovalTaskRef: taskRef,
-          }
-          : {
-            activeTaskRef: undefined,
-            activeTaskRevision: undefined,
-            pendingApprovalRequestId: undefined,
-            pendingApprovalTaskRef: undefined,
-          }),
-      })
+      if (preservedContinuation || preservedCancelled || alreadyDecided) {
+        this.leases.updateControlStateByKey(instanceKey, {
+          activeTaskState: alreadyDecided && receiptStateLower === 'failed' ? 'failed' : 'idle',
+          activeTaskRef: undefined,
+          activeTaskRevision: undefined,
+          pendingApprovalRequestId: undefined,
+          pendingApprovalTaskRef: undefined,
+        })
+      } else {
+        this.leases.updateControlStateByKey(instanceKey, {
+          activeTaskState: opts.outcome,
+          ...(opts.outcome === 'waiting_approval'
+            ? {
+              pendingApprovalRequestId: reqId,
+              pendingApprovalTaskRef: taskRef,
+            }
+            : {
+              activeTaskRef: undefined,
+              activeTaskRevision: undefined,
+              pendingApprovalRequestId: undefined,
+              pendingApprovalTaskRef: undefined,
+            }),
+        })
+      }
     }
 
     return receipt
