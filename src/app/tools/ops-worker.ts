@@ -245,8 +245,13 @@ function projectCurrentHold(hold: PersistedMachineHold | null | undefined): Reco
     holdId: typeof hold.holdId === 'string' ? hold.holdId : '',
     machine: typeof hold.machine === 'string' ? hold.machine : '',
   }
+  const grantRev = normalizeOptionalInt(hold.grantRevision)
   const holdRev = normalizeOptionalInt(hold.holdRevision)
   if (holdRev !== null) out.holdRevision = holdRev
+  if (grantRev !== null) out.grantRevision = grantRev
+  if (typeof hold.grantState === 'string' && hold.grantState) out.grantState = hold.grantState
+  if (typeof hold.syncState === 'string' && hold.syncState) out.syncState = hold.syncState
+  if (typeof hold.inheritedScope === 'string' && hold.inheritedScope) out.inheritedScope = hold.inheritedScope
   if (typeof hold.requestId === 'string' && hold.requestId) out.requestId = hold.requestId
   if (typeof hold.machineKey === 'string' && hold.machineKey) out.machineKey = hold.machineKey
   if (typeof hold.machineLabel === 'string' && hold.machineLabel) out.machineLabel = hold.machineLabel
@@ -260,6 +265,82 @@ function projectCurrentHold(hold: PersistedMachineHold | null | undefined): Reco
   if (typeof hold.machineInstanceRevision === 'string' && hold.machineInstanceRevision) out.machineInstanceRevision = hold.machineInstanceRevision
   if (typeof hold.machineCatalogRevision === 'string' && hold.machineCatalogRevision) out.machineCatalogRevision = hold.machineCatalogRevision
   return out
+}
+
+const LOCAL_AGENT_PERM_DENIED_RE = /local_agent_permission_denied|agent_permission_denied|agent_open_false|agent_permission_check_failed|agent_permission_required|本机\s*Agent\s*权限校验未通过|无\s*Agent\s*权限/i
+const REMOTE_SKILL_DISABLED_OR_LOAD_FAIL_RE = /remote_skill_disabled|remote_skills_disabled|skill_disabled|component_load_failed|provider_load_failed|module_load_failed|远端技能已关闭|远端技能关闭|工具组件加载失败|组件加载失败/i
+
+/**
+ * Produces exact, evidence-based CM-005 on-site guidance separating T work-order authorization
+ * from target-machine PyCCD local account login (distinct from Mattermost login).
+ * Returns `undefined` when the catalog is already ready with tools (never blames on-site login).
+ */
+export function buildMachineReadinessHint(opts: {
+  hold: PersistedMachineHold | null | undefined
+  machineReadiness?: string
+  toolCount: number
+  toolsOnline?: boolean
+  localSignal?: string
+  grantSnapshot?: Record<string, unknown> | null
+}): string | undefined {
+  const hold = opts.hold
+  const readiness = String(opts.machineReadiness ?? '').trim().toLowerCase()
+  const snapSignalParts = [
+    opts.localSignal ?? '',
+    readiness,
+    typeof opts.grantSnapshot?.local_status === 'string' ? opts.grantSnapshot.local_status : '',
+    typeof opts.grantSnapshot?.provider_status === 'string' ? opts.grantSnapshot.provider_status : '',
+    typeof opts.grantSnapshot?.reason === 'string' ? opts.grantSnapshot.reason : '',
+    typeof (opts.grantSnapshot?.active as Record<string, unknown> | undefined)?.local_error === 'string'
+      ? String((opts.grantSnapshot!.active as Record<string, unknown>).local_error)
+      : '',
+  ].filter(Boolean).join(' ')
+
+  // Row 5: No active work-order grant / revoked -> must go through T machine selection (PyCCD login cannot substitute)
+  if (!hold || !hold.holdId) {
+    if (readiness === 'grant_inactive' || readiness === 'revoked' || !readiness) {
+      return '工单尚无有效机台授权（或已撤销）。如需访问或更换目标机台，请走工单选机流程（ops_list_order_machines / ops_request_machine_access）由工程师确认；目标机台上的 PyCCD 登录与 Mattermost 登录不同，不能替代工单授权。'
+    }
+    return undefined
+  }
+
+  // Confirming / sync pending -> show sync status, do NOT re-request
+  if (hold.grantState === 'confirming' || (hold.syncState !== undefined && hold.syncState !== 'synced')) {
+    return `工单已确认目标机台，授权正在同步中（state=${hold.grantState ?? 'confirming'}, sync_state=${hold.syncState ?? 'pending'}），请稍后刷新 ops_hub_catalog，无需重复申请。`
+  }
+
+  // Row 4: Registered & catalog ready with executable tools -> NEVER blame on-site login!
+  if (opts.toolCount > 0 && (readiness === 'ready' || !readiness)) {
+    return undefined
+  }
+
+  // Row 1: Authorized on work order + explicit local PyCCD Agent permission check failure
+  if (LOCAL_AGENT_PERM_DENIED_RE.test(snapSignalParts)) {
+    return '工单已授权。请现场人员在目标机台的 PyCCD 用户菜单登录具备 Agent 权限的账号。登录后请查看后台监控里的消息中心，确认 F2 已登记。无需重新审批工单。如果登录后仍失败，请核查本机权限配置及读取状态。（注：目标机台 PyCCD 登录与 Mattermost 登录不同）'
+  }
+
+  // Row 3: Authorized on work order + explicit remote-skill disabled or component load failure
+  if (REMOTE_SKILL_DISABLED_OR_LOAD_FAIL_RE.test(snapSignalParts)) {
+    const detail = (opts.localSignal || readiness || '远端技能关闭或组件异常').trim()
+    return `工单已授权，但目标机台本机已明确关闭远端技能或工具组件加载失败（${detail}）。请尊重软件禁用状态或核查工具组件完整性，不要归因于未登录，也无需重新审批工单。`
+  }
+
+  // Row 2: Authorized on work order + only empty_catalog or tools_online=false (no explicit local denial signal -> do NOT assert not logged in)
+  if (readiness === 'empty_catalog' || opts.toolsOnline === false || opts.toolCount === 0) {
+    return '工单已授权，当前未收到可用工具。请先确认目标机台的 PyCCD 已启动，并已登录具备 Agent 权限的账号，再查看后台监控 → 消息中心 → F2 只读协助。（无需重新审批工单；无本机明确信号时不直接断定账号未登录；目标机台 PyCCD 登录与 Mattermost 登录不同）'
+  }
+
+  return undefined
+}
+
+function isSameMachineTarget(hold: PersistedMachineHold | null | undefined, machineArg: string): boolean {
+  if (!hold || !hold.holdId) return false
+  const want = machineArg.trim().toLowerCase()
+  if (!want) return false
+  const candidates = [hold.machineKey, hold.machine, hold.machineLabel]
+    .map(v => String(v ?? '').trim().toLowerCase())
+    .filter(Boolean)
+  return candidates.includes(want)
 }
 
 /** Native `ops_*` tools already directly registered in `opsWorkerTools` (deduplicated from `ops_hub_catalog` order releases). */
@@ -352,6 +433,15 @@ export function opsWorkerTools(host: OpsWorkerToolsHost, ticket: Ticket): Tool[]
 
   const sessionId = workerSessionId(ticketId)
   const isInitialKbSummary = initialLease?.workerRole === 'kb_summary' || host.leases.modeOf(ticketId) === 'kb_summary'
+  const initialInstKey = initialLease ? leaseKeyOf(initialLease) : undefined
+  const initialCachedCatalog = initialInstKey ? host.workerMcp?.getCachedCatalog(initialInstKey) : undefined
+  // Detect CM-005 dynamic grant protocol when available so legacy tier parameters (`access_level`/`app_id`) are hidden from CM-005 schemas while preserving legacy protocol compatibility.
+  const isCm005GrantProtocol = Boolean(
+    initialLease?.activeHold?.grantMode === 'cm005_dynamic'
+    || initialLease?.activeHold?.grantRevision !== undefined
+    || Boolean(initialLease?.grantSnapshot && 'current_revision' in initialLease.grantSnapshot)
+    || Boolean(initialCachedCatalog?.items.some(r => r.tools.includes('ops_read_machine_material'))),
+  )
 
   const requireMcp = (lease: PersistedWorkerLease): WorkerMcpSessionManager => {
     if (!host.workerMcp) {
@@ -385,14 +475,40 @@ export function opsWorkerTools(host: OpsWorkerToolsHost, ticket: Ticket): Tool[]
 
     try {
       let catalog = mcp.getCachedCatalog(instKey)
-      if (!catalog) {
-        catalog = await mcp.refreshCatalog(instKey, { force: true, signal })
+      if (!catalog || catalog.grantSyncPending || ((action === 'access' || action === 'software' || action === 'search') && Boolean(lease.tAdopted))) {
+        catalog = await mcp.refreshCatalog(instKey, { force: !catalog, signal })
+      }
+      if (catalog.grantSyncPending) {
+        if (action === 'access') {
+          return {
+            ok: true,
+            has_access: false,
+            machine_readiness: 'sync_pending',
+            ...(catalog.revision ? { catalog_version: catalog.revision } : {}),
+            machine_hint: '机台授权与工具目录正在同步核实中，暂无法确认最新目标状态，请稍后刷新 ops_hub_catalog（无需重新申请工单授权）。',
+          }
+        }
+        throw new OpsApiError(
+          409,
+          'sync_pending',
+          '机台授权与工具目录正在同步核实中，暂不可执行机台工具，请稍后刷新 ops_hub_catalog。',
+        )
       }
       const latestLease = host.leases.getByInstanceKey(instKey) ?? lease
       const hold = latestLease.activeHold
-      const machineReadiness = latestLease.machineReadiness ?? (hold?.activationState === 'active' ? 'ready' : (hold ? 'provisioning' : 'grant_inactive'))
+      const machineReadiness = catalog.machineReadiness
+        ?? latestLease.machineReadiness
+        ?? (hold?.activationState === 'active' ? 'ready' : (hold ? 'provisioning' : 'grant_inactive'))
       const grantSnapshot = latestLease.grantSnapshot ?? null
       const machineReleases = catalog.items.filter(r => r.source === 'machine')
+
+      const totalMachineTools = machineReleases.reduce((sum, r) => sum + r.tools.length, 0)
+      const machineHint = buildMachineReadinessHint({
+        hold,
+        machineReadiness,
+        toolCount: totalMachineTools,
+        grantSnapshot,
+      })
 
       if (action === 'access') {
         if (!hold || !hold.holdId) {
@@ -403,44 +519,55 @@ export function opsWorkerTools(host: OpsWorkerToolsHost, ticket: Ticket): Tool[]
             machine_readiness: machineReadiness,
             hold_revision: latestLease.holdRevision ?? 0,
             ...(catalog.revision ? { catalog_version: catalog.revision } : {}),
+            ...(machineHint ? { machine_hint: machineHint } : {}),
           }
         }
+        const effectiveRev = hold.grantRevision ?? hold.holdRevision
         return {
           ok: true,
           has_access: true,
           hold_id: hold.holdId,
           grant_id: hold.holdId,
-          revision: hold.holdRevision,
-          hold_revision: hold.holdRevision,
+          revision: effectiveRev,
+          hold_revision: effectiveRev,
+          ...(hold.grantRevision !== undefined ? { grant_revision: hold.grantRevision } : {}),
+          ...(hold.grantState ? { grant_state: hold.grantState } : {}),
+          ...(hold.syncState ? { sync_state: hold.syncState } : {}),
+          ...(hold.inheritedScope ? { inherited_scope: hold.inheritedScope } : {}),
           machine_key: hold.machineKey ?? hold.machine,
           machine: hold.machine,
           ...(hold.machineLabel ? { machine_label: hold.machineLabel } : {}),
           ...(hold.appId ? { app_id: hold.appId } : {}),
-          permissions: hold.permissions,
+          ...(hold.permissions.length > 0 ? { permissions: hold.permissions } : {}),
           ...(grantSnapshot ? { grant_snapshot: grantSnapshot } : {}),
           machine_readiness: machineReadiness,
           ...(catalog.revision ? { catalog_version: catalog.revision } : {}),
-          releases: machineReleases.map(r => ({
-            release_id: r.release_id,
-            name: r.name,
-            ...(r.app_id ? { app_id: r.app_id } : {}),
-            ...(r.machine_label ?? hold.machineLabel ? { machine_label: r.machine_label ?? hold.machineLabel } : {}),
-            permissions: r.permissions && r.permissions.length > 0 ? r.permissions : hold.permissions,
-            tools: r.tools,
-          })),
+          ...(machineHint ? { machine_hint: machineHint } : {}),
+          releases: machineReleases.map(r => {
+            const relPerms = r.permissions && r.permissions.length > 0 ? r.permissions : hold.permissions
+            return {
+              release_id: r.release_id,
+              name: r.name,
+              ...(r.app_id ? { app_id: r.app_id } : {}),
+              ...(r.machine_label ?? hold.machineLabel ? { machine_label: r.machine_label ?? hold.machineLabel } : {}),
+              ...(relPerms.length > 0 ? { permissions: relPerms } : {}),
+              tools: r.tools,
+            }
+          }),
         }
       }
 
       if (!hold || !hold.holdId) {
         throw new OpsApiError(403, 'machine_access_not_held', '当前未持有任何机台授权，请先申请机台权限')
       }
+      const effectiveHoldRev = hold.grantRevision ?? hold.holdRevision
       // Reject stale Machine A revision/catalog references after switching to B!
-      if (typeof args.revision === 'number' && args.revision !== hold.holdRevision) {
+      if (typeof args.revision === 'number' && args.revision !== effectiveHoldRev) {
         mcp.invalidateInstance(instKey)
         throw new OpsApiError(
           409,
           'stale_hold',
-          `传入的机台授权代次 revision=${args.revision} 已失效（当前持有代次为 ${hold.holdRevision}，目标机台 ${hold.machineLabel ?? hold.machine}），禁止将旧机台调用改投到新机台。`,
+          `传入的机台授权代次 revision=${args.revision} 已失效（当前持有代次为 ${effectiveHoldRev}，目标机台 ${hold.machineLabel ?? hold.machine}），禁止将旧机台调用改投到新机台。`,
         )
       }
       if (typeof args.catalog_version === 'string' && args.catalog_version && catalog.revision && args.catalog_version !== catalog.revision) {
@@ -456,20 +583,24 @@ export function opsWorkerTools(host: OpsWorkerToolsHost, ticket: Ticket): Tool[]
         return {
           ok: true,
           hold_id: hold.holdId,
-          revision: hold.holdRevision,
+          revision: effectiveHoldRev,
           catalog_version: catalog.revision,
           machine: hold.machine,
           machine_readiness: machineReadiness,
-          software: machineReleases.map(r => ({
-            release_id: r.release_id,
-            ...(r.app_id ?? hold.appId ? { app_id: r.app_id ?? hold.appId } : {}),
-            instance_id: r.release_id,
-            name: r.name,
-            version: r.version,
-            ...(r.machine_label ?? hold.machineLabel ? { machine_label: r.machine_label ?? hold.machineLabel } : {}),
-            permissions: r.permissions && r.permissions.length > 0 ? r.permissions : hold.permissions,
-            tool_count: r.tools.length,
-          })),
+          ...(machineHint ? { machine_hint: machineHint } : {}),
+          software: machineReleases.map(r => {
+            const relPerms = r.permissions && r.permissions.length > 0 ? r.permissions : hold.permissions
+            return {
+              release_id: r.release_id,
+              ...(r.app_id ?? hold.appId ? { app_id: r.app_id ?? hold.appId } : {}),
+              instance_id: r.release_id,
+              name: r.name,
+              version: r.version,
+              ...(r.machine_label ?? hold.machineLabel ? { machine_label: r.machine_label ?? hold.machineLabel } : {}),
+              ...(relPerms.length > 0 ? { permissions: relPerms } : {}),
+              tool_count: r.tools.length,
+            }
+          }),
         }
       }
 
@@ -491,7 +622,7 @@ export function opsWorkerTools(host: OpsWorkerToolsHost, ticket: Ticket): Tool[]
         return {
           ok: true,
           hold_id: hold.holdId,
-          revision: hold.holdRevision,
+          revision: effectiveHoldRev,
           catalog_version: catalog.revision,
           machine_readiness: machineReadiness,
           total: matched.length,
@@ -1516,36 +1647,109 @@ export function opsWorkerTools(host: OpsWorkerToolsHost, ticket: Ticket): Tool[]
 
     tool({
       name: 'ops_request_machine_access',
-      description: '向本工单关联机台发起动态操作授权申请（默认 read_only；如需采图或上传文件请明确申请 read_and_upload；返回 pending_approval 后请简短告知等待对象并立刻调用 ops_finish_task(outcome="waiting_approval", request_id=...) 结束本轮推理）。',
-      schema: z.object({
-        machine: z.string().trim().min(1).max(200).describe('目标机台标识（优先本单稳定 machine_key / UUID，或唯一名称）'),
-        reason: z.string().trim().min(4).max(300).describe('申请原因与具体诊断目的（4~300 字）'),
-        access_level: z.enum(['read_only', 'read_and_upload']).default('read_only').describe('申请权限级别：默认 read_only，采图上传需明确 read_and_upload'),
-        app_id: z.string().trim().min(1).max(120).optional().describe('可选目标机台软件 app_id（如 pyccd）'),
-      }).strict(),
-      execute: async (args, signal) => {
+      description: isCm005GrantProtocol
+        ? '向本工单关联机台发起动态机台授权申请（按目标机台一次由工程师确认，不区分读写或上传等级；申请前请先查现有决定与 ops_hub_catalog，同一机台已授权或继承只读时直接复用原决定并刷新目录，不得因空目录、重连或需要截图/上传而释放重申请；返回 pending_approval 后请简短说明等待对象并立刻调用 ops_finish_task(outcome="waiting_approval", request_id=...) 结束本轮推理）。'
+        : '向本工单关联机台发起动态机台授权申请（CM-005 仅按目标机台一次确认，不区分读写或上传等级；申请前请先查现有决定与 ops_hub_catalog，同一机台已授权时直接刷新目录，不得因空目录、重连或需要截图/上传而释放重申请；返回 pending_approval 后请简短说明等待对象并立刻调用 ops_finish_task(outcome="waiting_approval", request_id=...) 结束本轮推理）。',
+      schema: isCm005GrantProtocol
+        ? z.object({
+          machine: z.string().trim().min(1).max(200).describe('目标机台标识（优先本单稳定 machine_key / UUID，或唯一名称）'),
+          reason: z.string().trim().min(4).max(300).describe('申请原因与具体诊断目的（4~300 字）'),
+        }).strict()
+        : z.object({
+          machine: z.string().trim().min(1).max(200).describe('目标机台标识（优先本单稳定 machine_key / UUID，或唯一名称）'),
+          reason: z.string().trim().min(4).max(300).describe('申请原因与具体诊断目的（4~300 字）'),
+          access_level: z.enum(['read_only', 'read_and_upload']).optional().describe('仅旧协议兼容保留；CM-005 动态机台授权无需传此参数'),
+          app_id: z.string().trim().min(1).max(120).optional().describe('仅旧协议兼容可选目标软件 app_id；CM-005 无需填写'),
+        }).strict(),
+      execute: async (rawArgs, signal) => {
+        const args = rawArgs as {
+          machine: string
+          reason: string
+          access_level?: 'read_only' | 'read_and_upload'
+          app_id?: string
+        }
         const lease = requireLease(host, ticketId, woId)
         assertActiveWorkRun(lease, '申请现场机台授权')
         const mcp = requireMcp(lease)
         const instKey = leaseKeyOf(lease)
         try {
           let catalog = mcp.getCachedCatalog(instKey)
-          if (!catalog) {
+          const sameTargetCached = isSameMachineTarget(lease.activeHold, args.machine)
+          if (!catalog || catalog.grantSyncPending || (lease.tAdopted && sameTargetCached)) {
             catalog = await mcp.refreshCatalog(instKey, { force: true, signal })
           }
+          const syncedLease = host.leases.getByInstanceKey(instKey) ?? lease
+          // CM-005 & inherited read-only same-machine idempotency: reuse the existing active/confirming decision for the same machine
+          // (without escalating inherited read-only scope or creating redundant approval requests: 0 new requests!).
+          const hasSameMachineDecision = Boolean(
+            syncedLease.activeHold
+            && isSameMachineTarget(syncedLease.activeHold, args.machine)
+            && (
+              syncedLease.activeHold.grantMode === 'cm005_dynamic'
+              || Boolean(syncedLease.activeHold.inheritedScope)
+            ),
+          )
+          if (hasSameMachineDecision && catalog.grantSyncPending) {
+            return {
+              ok: true,
+              status: 'sync_pending',
+              machine_readiness: 'sync_pending',
+              ...(catalog.revision ? { catalog_revision: catalog.revision } : {}),
+              message: '机台授权与工具目录正在同步核实中，暂无法确认最新目标状态，请稍后刷新 ops_hub_catalog（无需重新申请工单授权）。',
+            }
+          }
+          if (hasSameMachineDecision && !catalog.grantSyncPending && syncedLease.activeHold) {
+            const hold = syncedLease.activeHold
+            const machTools = catalog.items.filter(r => r.source === 'machine').reduce((sum, r) => sum + r.tools.length, 0)
+            const readiness = catalog.machineReadiness ?? syncedLease.machineReadiness ?? (machTools > 0 ? 'ready' : 'empty_catalog')
+            const isConfirming = hold.grantState === 'confirming' || (hold.syncState !== undefined && hold.syncState !== 'synced')
+            const hint = buildMachineReadinessHint({
+              hold,
+              machineReadiness: readiness,
+              toolCount: machTools,
+              grantSnapshot: syncedLease.grantSnapshot ?? null,
+            })
+            return {
+              ok: true,
+              status: isConfirming ? 'confirming' : 'succeeded',
+              already_granted: true,
+              reused_existing_decision: true,
+              stop_polling: !isConfirming,
+              in_progress: isConfirming,
+              hold_id: hold.holdId,
+              grant_id: hold.holdId,
+              machine_key: hold.machineKey ?? hold.machine,
+              ...(hold.grantState ? { grant_state: hold.grantState } : {}),
+              ...(hold.syncState ? { sync_state: hold.syncState } : {}),
+              ...(hold.inheritedScope ? { inherited_scope: hold.inheritedScope } : {}),
+              ...(hold.permissions.length > 0 ? { permissions: hold.permissions } : {}),
+              machine_readiness: readiness,
+              catalog_revision: catalog.revision,
+              tool_count: machTools,
+              ...(hint ? { machine_hint: hint } : {}),
+              message: isConfirming
+                ? '目标机台授权正在同步确认中，无需重复申请，请稍后刷新 ops_hub_catalog。'
+                : (hold.inheritedScope
+                  ? `目标机台已存在继承的旧只读授权决定（inherited_scope=${hold.inheritedScope}），已复用原决定并刷新目录，不尝试扩权且未新建审批单。`
+                  : (machTools > 0
+                    ? '目标机台已获授权且工具目录就绪，请直接调用 ops_hub_catalog / ops_hub_execute，无需重复申请。'
+                    : (hint ?? '目标机台已获授权，请等待目标机台软件完成登记后刷新 ops_hub_catalog，无需重复申请。'))),
+            }
+          }
+
           const orderRel = catalog.items.find(r => isOrderCatalogSource(r.source) && r.tools.includes('ops_request_machine_access'))
           const isBoundaryOrder = orderRel?.source === 'boundary_order'
           const reqArgs: Record<string, unknown> = isBoundaryOrder
             ? {
               machine_key: args.machine,
-              access_level: args.access_level,
               reason: args.reason,
+              ...(args.access_level ? { access_level: args.access_level } : {}),
               ...(args.app_id ? { app_id: args.app_id } : {}),
             }
             : {
               machine: args.machine,
               reason: args.reason,
-              access_level: args.access_level,
+              ...(args.access_level ? { access_level: args.access_level } : {}),
               ...(args.app_id ? { app_id: args.app_id } : {}),
             }
           const res = await mcp.executeOrderAlias(
@@ -1555,11 +1759,20 @@ export function opsWorkerTools(host: OpsWorkerToolsHost, ticket: Ticket): Tool[]
             signal,
           )
           const reqId = String(res.request_id ?? res.application_id ?? '')
-          if (String(res.status ?? '').toLowerCase() === 'pending_approval') {
+          const resStatus = String(res.status ?? res.code ?? '').trim().toLowerCase()
+          if (resStatus === 'pending_approval') {
             return {
               ...res,
               ...(reqId && !res.request_id ? { request_id: reqId } : {}),
               next_action: `审批待确认（request_id=${reqId}）。请简短说明等待确认的对象，并立即调用 ops_finish_task(outcome="waiting_approval", request_id="${reqId}", summary=...) 停止本轮推理（切勿轮询或重复申请）。`,
+            }
+          }
+          if (resStatus === 'confirming' || String(res.reason ?? '').toLowerCase() === 'confirming') {
+            return {
+              ...res,
+              status: 'confirming',
+              ...(reqId && !res.request_id ? { request_id: reqId } : {}),
+              next_action: '目标机台授权正在同步确认中，无需重复申请，请稍后刷新 ops_hub_catalog 查看目录。',
             }
           }
           return res
@@ -1571,7 +1784,7 @@ export function opsWorkerTools(host: OpsWorkerToolsHost, ticket: Ticket): Tool[]
 
     tool({
       name: 'ops_release_machine_access',
-      description: '主动释放本实例当前持有的现场机台授权并立即清理本地机台目录映射（无需传机台号或 hold_id，由服务端按当前快照核销）。',
+      description: '主动释放本实例当前持有的现场机台授权并立即清理本地机台目录映射（仅在任务结束或需换机时释放；严禁因目录暂为空、重连或需要截图/上传而释放后重新申请）。',
       schema: z.object({
         reason: z.string().trim().max(300).optional().describe('可选释放原因说明'),
       }).strict(),
@@ -1604,7 +1817,7 @@ export function opsWorkerTools(host: OpsWorkerToolsHost, ticket: Ticket): Tool[]
     // ==================== 5 Unified Dynamic Hub / Market / Operation / Task Lifecycle Tools ====================
     tool({
       name: 'ops_hub_catalog',
-      description: '读取本实例当前已授权的统一二级工具目录摘要（包含 order 固定能力、当前有效持有的 machine 现场工具与管理员选配的 market 扩展；不含个人表单，市场扩展不可覆盖保留工具名）。',
+      description: '读取本实例当前已授权的统一二级工具目录摘要（含当前有效机台工具与管理员选配市场扩展；同机已授权时直接 refresh=true 刷新目录，不重新申请；若已授权但目录暂为空，按返回提示核查目标机台 PyCCD 启动、本机账号登录与 F2 登记）。',
       schema: z.object({
         refresh: z.boolean().default(false).describe('是否跳过缓存强制重新向中心拉取最新目录'),
       }).strict(),
@@ -1615,7 +1828,6 @@ export function opsWorkerTools(host: OpsWorkerToolsHost, ticket: Ticket): Tool[]
         try {
           const catalog = await mcp.refreshCatalog(leaseKeyOf(lease), { force: args.refresh, signal })
           const freshLease = host.leases.getByInstanceKey(leaseKeyOf(lease)) ?? lease
-          const compactHold = projectCurrentHold(freshLease.activeHold)
           const items = catalog.items
             .map(r => {
               const tools = (r.source === 'boundary_order' || r.source === 'order')
@@ -1634,10 +1846,40 @@ export function opsWorkerTools(host: OpsWorkerToolsHost, ticket: Ticket): Tool[]
               ...(r.app_id ? { app_id: r.app_id } : {}),
               ...(r.permissions && r.permissions.length > 0 ? { permissions: r.permissions } : {}),
             }))
+          if (catalog.grantSyncPending) {
+            return {
+              ok: true,
+              catalog_revision: catalog.revision,
+              machine_readiness: 'sync_pending',
+              machine_hint: '机台授权与工具目录正在同步核实中，暂无法确认最新目标状态，请稍后刷新 ops_hub_catalog（无需重新申请工单授权）。',
+              items,
+            }
+          }
+          const compactHold = projectCurrentHold(freshLease.activeHold)
+          const machineToolCount = catalog.items
+            .filter(r => r.source === 'machine')
+            .reduce((sum, r) => sum + r.tools.length, 0)
+          const readiness = catalog.machineReadiness
+            ?? freshLease.machineReadiness
+            ?? (freshLease.activeHold
+              ? (freshLease.activeHold.grantState === 'confirming' || (freshLease.activeHold.syncState && freshLease.activeHold.syncState !== 'synced')
+                ? 'confirming'
+                : (machineToolCount > 0 ? 'ready' : 'empty_catalog'))
+              : undefined)
+          const machineHint = freshLease.activeHold
+            ? buildMachineReadinessHint({
+              hold: freshLease.activeHold,
+              machineReadiness: readiness,
+              toolCount: machineToolCount,
+              grantSnapshot: freshLease.grantSnapshot ?? null,
+            })
+            : undefined
           return {
             ok: true,
             catalog_revision: catalog.revision,
             ...(compactHold ? { current_hold: compactHold } : {}),
+            ...(readiness ? { machine_readiness: readiness } : {}),
+            ...(machineHint ? { machine_hint: machineHint } : {}),
             items,
           }
         } catch (error) {
@@ -1790,7 +2032,7 @@ export function opsWorkerTools(host: OpsWorkerToolsHost, ticket: Ticket): Tool[]
 
     tool({
       name: 'f2_machine_call_tool',
-      description: '向当前持有机台发起一次诊断调用（新版按动态持有与权限级别校验，旧机台引用禁止改投新机台）。',
+      description: '向当前持有机台发起一次诊断调用（按当前动态机台授权与已开放目录校验，旧机台引用禁止改投新机台）。',
       schema: z.object({
         division_version: z.number().int().min(1).optional(),
         revision: z.number().int(),

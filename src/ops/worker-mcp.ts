@@ -473,30 +473,97 @@ export function permissionsFromAccessLevel(level: unknown): string[] {
   const s = String(level ?? '').trim().toLowerCase()
   if (s === 'read_and_upload') return ['READ', 'CAPTURE', 'UPLOAD']
   if (s === 'read_only') return ['READ']
-  return ['READ']
+  return []
 }
+
+const KNOWN_NON_ACTIVE_GRANT_STATES = new Set([
+  'revoking',
+  'revoked',
+  'rejected',
+  'cancelled',
+  'canceled',
+  'expired',
+  'released',
+  'none',
+  'inactive',
+  'pending_approval',
+])
 
 export function parseHoldObject(raw: unknown, readiness?: string): PersistedMachineHold | null {
   if (!raw || typeof raw !== 'object') return null
   const h = raw as Record<string, unknown>
-  const holdId = String(h.hold_id ?? h.grant_id ?? '').trim()
-  if (!holdId) return null
   const statusStr = String(h.status ?? h.state ?? 'active').trim().toLowerCase()
-  if (statusStr && statusStr !== 'active' && statusStr !== 'authorized') return null
-  const rawRev = Number(h.hold_revision ?? 0)
-  const holdRevision = Number.isFinite(rawRev) ? Math.trunc(rawRev) : 0
-  const permissions = Array.isArray(h.permissions) && h.permissions.length > 0
+  const holdId = String(h.hold_id ?? h.grant_id ?? (statusStr === 'confirming' ? (h.application_id ?? '') : '')).trim()
+  if (!holdId) return null
+  // Only active/authorized/confirming represent an active or syncing grant; terminal or unrecognized states fail closed (return null).
+  if (statusStr && statusStr !== 'active' && statusStr !== 'authorized' && statusStr !== 'confirming') return null
+
+  const rawGrantRev = h.grant_revision !== undefined && h.grant_revision !== null ? Number(h.grant_revision) : Number.NaN
+  const hasGrantRev = Number.isFinite(rawGrantRev)
+  const rawHoldRev = h.hold_revision !== undefined && h.hold_revision !== null ? Number(h.hold_revision) : Number.NaN
+  const hasHoldRev = Number.isFinite(rawHoldRev)
+  const grantRevision = hasGrantRev ? Math.trunc(rawGrantRev) : undefined
+  const holdRevision = grantRevision ?? (hasHoldRev ? Math.trunc(rawHoldRev) : 0)
+
+  const syncState = typeof h.sync_state === 'string' && h.sync_state.trim()
+    ? h.sync_state.trim().toLowerCase()
+    : undefined
+  const inheritedScope = typeof h.inherited_scope === 'string' && h.inherited_scope.trim()
+    ? h.inherited_scope.trim().toLowerCase()
+    : undefined
+  const explicitAccessLevel = typeof h.access_level === 'string' && h.access_level.trim()
+    ? h.access_level.trim().toLowerCase()
+    : undefined
+  const explicitPermissions = Array.isArray(h.permissions)
     ? h.permissions.map(p => String(p).trim().toUpperCase()).filter(Boolean)
-    : (h.grant_id || h.access_level ? permissionsFromAccessLevel(h.access_level) : [])
+    : []
+
+  const isCm005Shape = hasGrantRev || syncState !== undefined || inheritedScope !== undefined
+    || (Boolean(h.grant_id) && !explicitAccessLevel && explicitPermissions.length === 0)
+
+  let permissions: string[]
+  let grantMode: 'cm005_dynamic' | 'legacy'
+  if (explicitPermissions.length > 0) {
+    permissions = explicitPermissions
+    grantMode = 'legacy'
+  } else if (inheritedScope) {
+    permissions = permissionsFromAccessLevel(inheritedScope)
+    grantMode = 'legacy'
+  } else if (explicitAccessLevel) {
+    permissions = permissionsFromAccessLevel(explicitAccessLevel)
+    grantMode = 'legacy'
+  } else if (isCm005Shape) {
+    // CM-005 dynamic machine grant: do NOT fabricate legacy READ permissions; rely on T's live grant & current catalog.
+    permissions = []
+    grantMode = 'cm005_dynamic'
+  } else {
+    permissions = []
+    grantMode = 'legacy'
+  }
+
   const machineKey = String(h.machine_key ?? h.machine ?? h.machine_uuid ?? '').trim()
   const requestId = String(h.request_id ?? h.application_id ?? '').trim() || undefined
   const rawActivation = String(h.activation_state ?? h.activation ?? '').trim().toLowerCase()
-  const inferredActivation = rawActivation === 'none' || rawActivation === 'provisioning' || rawActivation === 'active' || rawActivation === 'paused'
-    ? rawActivation
-    : (readiness === 'ready' ? 'active' : readiness === 'paused' ? 'paused' : readiness ? 'provisioning' : (statusStr === 'authorized' ? 'active' : undefined))
+  const syncPending = statusStr === 'confirming' || (syncState !== undefined && syncState !== 'synced')
+  const inferredActivation: PersistedMachineHold['activationState'] =
+    rawActivation === 'none' || rawActivation === 'provisioning' || rawActivation === 'active' || rawActivation === 'paused'
+      ? rawActivation
+      : (readiness === 'paused'
+        ? 'paused'
+        : syncPending
+          ? 'provisioning'
+          : (readiness === 'ready' || readiness === 'empty_catalog' || statusStr === 'authorized'
+            ? 'active'
+            : (readiness ? 'provisioning' : undefined)))
+
   return {
     holdId,
     holdRevision,
+    ...(grantRevision !== undefined ? { grantRevision } : {}),
+    grantMode,
+    ...(statusStr ? { grantState: statusStr } : {}),
+    ...(syncState ? { syncState } : {}),
+    ...(inheritedScope ? { inheritedScope } : {}),
     ...(requestId ? { requestId } : {}),
     ...(machineKey ? { machineKey } : {}),
     machine: machineKey || String(h.machine_label ?? '').trim(),
@@ -518,21 +585,43 @@ export function parseGrantSnapshot(
   activeHold: PersistedMachineHold | null
   pendingApplicationId: string
   paused: boolean
+  currentRevision?: number
+  revoking: boolean
+  unknownState?: string
 } {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-    return { snapshot: null, activeHold: null, pendingApplicationId: '', paused: false }
+    return { snapshot: null, activeHold: null, pendingApplicationId: '', paused: false, revoking: false }
   }
   const snap = raw as Record<string, unknown>
   const paused = snap.paused === true
+  const revoking = Boolean(snap.revoking && typeof snap.revoking === 'object')
   const activeSource = snap.active !== undefined ? snap.active : (snap.grant_id || snap.hold_id ? snap : null)
   const activeHold = parseHoldObject(activeSource, paused ? 'paused' : readiness)
+  let unknownState: string | undefined
+  if (activeSource && typeof activeSource === 'object' && !Array.isArray(activeSource) && !activeHold) {
+    const rawState = String((activeSource as Record<string, unknown>).state ?? (activeSource as Record<string, unknown>).status ?? '').trim().toLowerCase()
+    if (rawState && !KNOWN_NON_ACTIVE_GRANT_STATES.has(rawState)) {
+      unknownState = rawState
+    }
+  }
+  const rawCurRev = snap.current_revision !== undefined && snap.current_revision !== null ? Number(snap.current_revision) : Number.NaN
+  const currentRevision = activeHold?.grantRevision
+    ?? (Number.isFinite(rawCurRev) ? Math.trunc(rawCurRev) : activeHold?.holdRevision)
   const pendingObj = snap.pending && typeof snap.pending === 'object' && !Array.isArray(snap.pending)
     ? (snap.pending as Record<string, unknown>)
     : null
   const pendingApplicationId = pendingObj
     ? String(pendingObj.application_id ?? pendingObj.request_id ?? '').trim()
     : ''
-  return { snapshot: snap, activeHold, pendingApplicationId, paused }
+  return {
+    snapshot: snap,
+    activeHold,
+    pendingApplicationId,
+    paused,
+    ...(currentRevision !== undefined ? { currentRevision } : {}),
+    revoking,
+    ...(unknownState ? { unknownState } : {}),
+  }
 }
 
 export interface NormalizedOperationResult {
@@ -621,12 +710,19 @@ export function normalizeOperationStatus(
   const f2ProposalId = String(raw.f2_proposal_id ?? inner?.f2_proposal_id ?? proposalObj?.f2_proposal_id ?? '').trim() || undefined
   const decisionObj = raw.decision && typeof raw.decision === 'object' && !Array.isArray(raw.decision)
     ? (raw.decision as Record<string, unknown>)
-    : undefined
+    : (raw.data && typeof raw.data === 'object' && !Array.isArray(raw.data)
+      ? (raw.data as Record<string, unknown>)
+      : undefined)
   const requestId = String(raw.request_id ?? raw.application_id ?? inner?.request_id ?? inner?.application_id ?? decisionObj?.application_id ?? '').trim() || undefined
+  const decisionState = String(decisionObj?.state ?? '').trim().toLowerCase()
   const holdObjCandidate = (inner?.hold && typeof inner.hold === 'object' ? (inner.hold as Record<string, unknown>) : undefined)
     ?? (raw.hold && typeof raw.hold === 'object' ? (raw.hold as Record<string, unknown>) : undefined)
-    ?? (decisionObj && String(decisionObj.state ?? '').toLowerCase() === 'authorized' ? decisionObj : undefined)
-  const holdRevision = optionalNonNegInt(raw.hold_revision ?? inner?.hold_revision ?? holdObjCandidate?.hold_revision)
+    ?? (decisionObj && (decisionState === 'authorized' || decisionState === 'confirming') ? decisionObj : undefined)
+  const holdRevision = optionalNonNegInt(
+    raw.grant_revision ?? raw.hold_revision
+    ?? inner?.grant_revision ?? inner?.hold_revision
+    ?? holdObjCandidate?.grant_revision ?? holdObjCandidate?.hold_revision,
+  )
   const retryAfterMs = optionalPositiveInt(raw.retry_after_ms ?? inner?.retry_after_ms)
   const reasonStr = String(raw.reason ?? inner?.reason ?? raw.reconcile_reason ?? '').trim() || undefined
   const { errorCode, errorMessage } = extractErrorDetails(raw)
@@ -637,11 +733,11 @@ export function normalizeOperationStatus(
     || (reasonStr ?? '').toLowerCase() === 'large_file_approval_required'
     || (raw.stop_polling === false && !requestId && isUploadTool)
 
-  const outerRaw = String(raw.status ?? '').trim().toLowerCase()
-  const innerRaw = String(inner?.status ?? '').trim().toLowerCase()
-  // Canonical v1.2 §6 (`21-03.already_granted_subset`) + T boundary `status="authorized"` with `decision`
-  const isAlreadyGranted = (outerRaw === 'already_granted' || innerRaw === 'already_granted' || outerRaw === 'authorized')
-    && (outerRaw === '' || outerRaw === 'succeeded' || outerRaw === 'completed' || outerRaw === 'ok' || outerRaw === 'already_granted' || outerRaw === 'authorized')
+  const outerRaw = String(raw.status ?? raw.code ?? '').trim().toLowerCase()
+  const innerRaw = String(inner?.status ?? decisionObj?.state ?? '').trim().toLowerCase()
+  // Canonical v1.2 §6 (`21-03.already_granted_subset`) + T boundary `status="authorized"` / CM-005 `code="decided"` / `confirming`
+  const isAlreadyGranted = (outerRaw === 'already_granted' || innerRaw === 'already_granted' || outerRaw === 'authorized' || outerRaw === 'decided' || outerRaw === 'confirming' || innerRaw === 'authorized' || innerRaw === 'confirming')
+    && (outerRaw === '' || outerRaw === 'succeeded' || outerRaw === 'completed' || outerRaw === 'ok' || outerRaw === 'already_granted' || outerRaw === 'authorized' || outerRaw === 'decided' || outerRaw === 'confirming')
   const alreadyGrantedHold = isAlreadyGranted ? holdObjCandidate : undefined
 
   // If outer envelope says generic "ok" while carrying an explicit async job status inside `result.status`, honor the inner job status.
@@ -699,13 +795,13 @@ export function normalizeOperationStatus(
       ...base,
     }
   }
-  if (effectiveRaw === 'running' || effectiveRaw === 'in_progress') {
+  if (effectiveRaw === 'running' || effectiveRaw === 'in_progress' || effectiveRaw === 'confirming') {
     return {
       status: 'running',
       stopPolling: false,
       inProgress: true,
       retryAfterMs: retryAfterMs ?? 500,
-      ...(reasonStr ? { reason: reasonStr } : {}),
+      ...(reasonStr || effectiveRaw === 'confirming' ? { reason: reasonStr ?? 'confirming' } : {}),
       ...(isUploadTool ? { displayMessage: UPLOAD_PROMPT_VERIFYING } : {}),
       ...base,
     }
@@ -752,7 +848,7 @@ export function normalizeOperationStatus(
       ...base,
     }
   }
-  if (effectiveRaw === 'completed' || effectiveRaw === 'succeeded' || effectiveRaw === 'done' || effectiveRaw === 'ok' || effectiveRaw === 'already_granted' || effectiveRaw === 'authorized') {
+  if (effectiveRaw === 'completed' || effectiveRaw === 'succeeded' || effectiveRaw === 'done' || effectiveRaw === 'ok' || effectiveRaw === 'already_granted' || effectiveRaw === 'authorized' || effectiveRaw === 'decided') {
     // A06 / 21-05 §8: Machine upload jobs (`upload.files`, `upload.flow`, `result.upload`, etc.) MUST obtain a real
     // attached receipt with an independent `receipt_id` (NOT empty, NOT equal to `batch_id` or `job_id`, NOT `receipt: null`,
     // and NOT `receipt.state !== 'attached'`). Only `batch_id` / only `result_ref` / missing receipt -> `unknown`!
@@ -830,6 +926,10 @@ export interface CachedInstanceCatalog {
   items: AgentMcpCatalogRelease[]
   holdId: string | null
   holdRevision?: number
+  /** Authoritative `machine_readiness` synchronized together with this catalog snapshot. */
+  machineReadiness?: string
+  /** True when authoritative grant/readiness verification with T failed while catalog diverged (fail-closed sync_pending). */
+  grantSyncPending?: boolean
   fetchedAt: string
 }
 
@@ -2053,7 +2153,10 @@ export class WorkerMcpSessionManager {
     const machineReadiness = typeof context.machine_readiness === 'string' ? context.machine_readiness.trim() : undefined
     const parsedGrant = parseGrantSnapshot(context.grant_snapshot, machineReadiness)
     const currentHold = parsedGrant.snapshot ? parsedGrant.activeHold : parseHoldObject(context.current_hold, machineReadiness)
-    const holdRev = currentHold?.holdRevision
+    const holdRev = currentHold?.grantRevision
+      ?? currentHold?.holdRevision
+      ?? parsedGrant.currentRevision
+      ?? (typeof context.grant_revision === 'number' ? Math.trunc(context.grant_revision) : undefined)
       ?? (typeof context.hold_revision === 'number' ? Math.trunc(context.hold_revision) : lease.holdRevision)
     const pendingReq = context.pending_request && typeof context.pending_request === 'object'
       ? (context.pending_request as Record<string, unknown>)
@@ -2094,8 +2197,12 @@ export class WorkerMcpSessionManager {
     if (rawCatalog) {
       const catRev = String(rawCatalog.revision ?? '').trim()
       const unchanged = rawCatalog.unchanged === true
-      if (unchanged && cachedCatalog && !holdChanged && cachedCatalog.revision === catRev) {
-        finalCatalog = cachedCatalog
+      if (unchanged && cachedCatalog && !cachedCatalog.grantSyncPending && !holdChanged && cachedCatalog.revision === catRev) {
+        finalCatalog = {
+          ...cachedCatalog,
+          ...(machineReadiness !== undefined ? { machineReadiness } : {}),
+        }
+        this.catalogByInstance.set(instanceKey, finalCatalog)
       } else if (Array.isArray(rawCatalog.items)) {
         const filtered = this.filterCatalogItems(updatedLease, rawCatalog.items as AgentMcpCatalogRelease[])
         finalCatalog = {
@@ -2103,6 +2210,7 @@ export class WorkerMcpSessionManager {
           items: filtered,
           holdId: currentHold?.holdId ?? null,
           holdRevision: holdRev,
+          ...(machineReadiness !== undefined ? { machineReadiness } : {}),
           fetchedAt: new Date().toISOString(),
         }
         this.catalogByInstance.set(instanceKey, finalCatalog)
@@ -2145,7 +2253,23 @@ export class WorkerMcpSessionManager {
       throw new OpsApiError(409, 'no_active_task', `实例 ${instanceKey} 当前没有已认领的任务 (task_ref)`)
     }
     const client = this.leases.clientForInstance(instanceKey)
-    const cached = !opts.force ? this.catalogByInstance.get(instanceKey) : undefined
+    const prevCached = this.catalogByInstance.get(instanceKey)
+    const hasStaleOrUncertainHold = Boolean(
+      lease.activeHold
+      && (
+        lease.activeHold.grantMode === undefined
+        || (lease.activeHold.grantState !== undefined && lease.activeHold.grantState !== 'authorized' && lease.activeHold.grantState !== 'active')
+        || (lease.activeHold.syncState !== undefined && lease.activeHold.syncState !== 'synced')
+      ),
+    )
+    const cacheStateMatchesLease = Boolean(
+      prevCached
+      && !prevCached.grantSyncPending
+      && (prevCached.holdId ?? null) === (lease.activeHold?.holdId ?? null)
+      && (prevCached.holdRevision === undefined || prevCached.holdRevision === lease.holdRevision)
+      && (prevCached.machineReadiness === undefined || prevCached.machineReadiness === lease.machineReadiness),
+    )
+    const cached = (!opts.force && !hasStaleOrUncertainHold && cacheStateMatchesLease) ? prevCached : undefined
     let res = await client.mcpHubCatalog(
       lease.woId,
       lease.runId,
@@ -2157,8 +2281,8 @@ export class WorkerMcpSessionManager {
       opts.signal,
     )
     if (res.unchanged === true) {
-      if (cached) return cached
-      // Uncached locally: re-fetch full catalog without revision digest (v1.1 §5)
+      if (cached && !hasStaleOrUncertainHold && !cached.grantSyncPending) return cached
+      // Uncached locally or holding stale/confirming/diverged grant metadata: re-fetch full catalog without revision digest (v1.1 §5)
       res = await client.mcpHubCatalog(
         lease.woId,
         lease.runId,
@@ -2166,14 +2290,43 @@ export class WorkerMcpSessionManager {
         opts.signal,
       )
     }
+
     let effectiveLease = lease
-    const rawItems = Array.isArray(res.items) ? res.items : []
-    const rawMachineItems = rawItems.filter(i => i && i.source === 'machine')
-    // On T-adopted Workers, sync authoritative `grant_snapshot` + `machine_readiness` whenever machine grants appear, switch (A -> B), or disappear
-    const needsGrantSync = Boolean(lease.tAdopted) && (
-      (rawMachineItems.length > 0 && (!lease.activeHold || Boolean(opts.force)))
-      || (rawMachineItems.length === 0 && Boolean(lease.activeHold))
+    let finalRawItems = Array.isArray(res.items) ? res.items : []
+    let finalRev = String(res.revision ?? '').trim()
+    const rawMachineItems = finalRawItems.filter(i => i && i.source === 'machine')
+    const rawMachineToolCount = rawMachineItems.reduce(
+      (sum, item) => sum + (Array.isArray(item.tools) ? item.tools.length : 0),
+      0,
     )
+    const curTarget = String(lease.activeHold?.machineKey ?? lease.activeHold?.machine ?? '').trim().toLowerCase()
+    const targetMismatch = rawMachineItems.some(item => {
+      const rec = item as unknown as Record<string, unknown>
+      const itemTarget = String(rec.machine_key ?? item.machine_label ?? '').trim().toLowerCase()
+      return Boolean(itemTarget) && Boolean(curTarget) && itemTarget !== curTarget
+    })
+    const readinessMismatch = Boolean(lease.activeHold) && (
+      (rawMachineToolCount === 0 && lease.machineReadiness === 'ready')
+      || (rawMachineToolCount > 0 && lease.machineReadiness !== 'ready')
+    )
+    const catalogChanged = !prevCached || !finalRev || finalRev !== prevCached.revision
+    const machineStateDiverged = targetMismatch
+      || readinessMismatch
+      || hasStaleOrUncertainHold
+      || Boolean(prevCached?.grantSyncPending)
+      || (rawMachineItems.length > 0 && !lease.activeHold)
+      || (rawMachineItems.length === 0 && Boolean(lease.activeHold))
+
+    // On T-adopted Workers, keep `(catalog, grant_snapshot, grant_revision, sync_state, machine_readiness)`
+    // atomically synchronized whenever the catalog revision, target machine, tool count, or readiness changed
+    // (including default `refresh=false` reads when `unchanged !== true`), while preserving cache hits when unchanged!
+    const needsGrantSync = Boolean(lease.tAdopted) && (
+      Boolean(opts.force)
+      || catalogChanged
+      || machineStateDiverged
+    )
+
+    let grantSyncPending = false
     if (needsGrantSync) {
       try {
         const ctxSnap = await client.mcpGetContext(
@@ -2182,29 +2335,52 @@ export class WorkerMcpSessionManager {
           { task_ref: taskRef, revision: taskRev },
           opts.signal,
         )
-        const mr = typeof ctxSnap.machine_readiness === 'string' ? ctxSnap.machine_readiness.trim() : undefined
-        const pg = parseGrantSnapshot(ctxSnap.grant_snapshot, mr)
+        const rawMr = typeof ctxSnap.machine_readiness === 'string' ? ctxSnap.machine_readiness.trim() : undefined
+        const pg = parseGrantSnapshot(ctxSnap.grant_snapshot, rawMr)
+        const mr = pg.unknownState ? 'unknown_state' : rawMr
         const hold = pg.snapshot ? pg.activeHold : parseHoldObject(ctxSnap.current_hold, mr)
+        const syncedRev = hold?.grantRevision
+          ?? hold?.holdRevision
+          ?? pg.currentRevision
+          ?? (typeof ctxSnap.grant_revision === 'number' ? Math.trunc(ctxSnap.grant_revision) : undefined)
+          ?? (typeof ctxSnap.hold_revision === 'number' ? Math.trunc(ctxSnap.hold_revision) : undefined)
+        const ctxCatalog = ctxSnap.catalog && typeof ctxSnap.catalog === 'object' && !Array.isArray(ctxSnap.catalog)
+          ? (ctxSnap.catalog as Record<string, unknown>)
+          : null
+        if (ctxCatalog && ctxCatalog.unchanged !== true && Array.isArray(ctxCatalog.items)) {
+          finalRawItems = ctxCatalog.items as AgentMcpCatalogRelease[]
+          const ctxCatRev = String(ctxCatalog.revision ?? '').trim()
+          if (ctxCatRev) finalRev = ctxCatRev
+        }
         effectiveLease = this.leases.updateControlStateByKey(instanceKey, {
           activeHold: hold,
           ...(pg.snapshot !== null ? { grantSnapshot: pg.snapshot } : {}),
           ...(mr !== undefined ? { machineReadiness: mr } : {}),
+          ...(syncedRev !== undefined ? { holdRevision: syncedRev } : {}),
         }) ?? lease
       } catch {
-        // Non-fatal: keep existing lease state if context snapshot temporarily unavailable
+        // Fail closed when authoritative grant/readiness cannot be verified after a visible machine/target/readiness change:
+        // NEVER mix an old target `current_hold` with newly fetched machine tools!
+        if (machineStateDiverged || rawMachineItems.length > 0) {
+          grantSyncPending = true
+          finalRawItems = finalRawItems.filter(i => i && i.source !== 'machine')
+        }
       }
     }
-    const filtered = this.filterCatalogItems(effectiveLease, rawItems)
+
+    const filtered = this.filterCatalogItems(effectiveLease, finalRawItems)
     const next: CachedInstanceCatalog = {
-      revision: String(res.revision ?? '').trim(),
+      revision: finalRev,
       items: filtered,
-      holdId: effectiveLease.activeHold?.holdId ?? null,
-      holdRevision: effectiveLease.holdRevision,
+      holdId: grantSyncPending ? null : (effectiveLease.activeHold?.holdId ?? null),
+      holdRevision: grantSyncPending ? undefined : effectiveLease.holdRevision,
+      machineReadiness: grantSyncPending ? 'sync_pending' : effectiveLease.machineReadiness,
+      ...(grantSyncPending ? { grantSyncPending: true } : {}),
       fetchedAt: new Date().toISOString(),
     }
     this.catalogByInstance.set(instanceKey, next)
     this.describedByInstance.delete(instanceKey)
-    if (next.revision) {
+    if (next.revision && !grantSyncPending) {
       this.leases.updateControlStateByKey(instanceKey, { catalogRevision: next.revision })
     }
     return next
@@ -2341,12 +2517,71 @@ export class WorkerMcpSessionManager {
       )
     }
 
-    // Machine-level permission, activation_state & hold guard (v1.2 §2.1 & Step 7)
+    // Machine-level permission, activation_state, sync_state & hold guard (CM-005 + v1.2 legacy compat)
     if (release.source === 'machine') {
-      const hold = lease.activeHold
+      let hold = lease.activeHold
+      let unknownState: string | undefined
+      // Heal pre-upgrade cached holds (`grantMode === undefined`), confirming/unsynced, or unrecognized grant states against T before deciding!
+      const shouldReverifyWithT = Boolean(lease.tAdopted) && (
+        !hold
+        || hold.grantMode === undefined
+        || (hold.grantState !== undefined && hold.grantState !== 'authorized' && hold.grantState !== 'active')
+        || (hold.syncState !== undefined && hold.syncState !== 'synced')
+      )
+      if (shouldReverifyWithT) {
+        try {
+          const ctxSnap = await this.leases.clientForInstance(instanceKey).mcpGetContext(
+            lease.woId,
+            lease.runId,
+            { task_ref: taskRef, revision: taskRev },
+            opts.signal,
+          )
+          const rawMr = typeof ctxSnap.machine_readiness === 'string' ? ctxSnap.machine_readiness.trim() : undefined
+          const pg = parseGrantSnapshot(ctxSnap.grant_snapshot, rawMr)
+          const mr = pg.unknownState ? 'unknown_state' : rawMr
+          unknownState = pg.unknownState
+          const syncedHold = pg.snapshot ? pg.activeHold : parseHoldObject(ctxSnap.current_hold, mr)
+          const syncedRev = syncedHold?.grantRevision
+            ?? syncedHold?.holdRevision
+            ?? pg.currentRevision
+            ?? (typeof ctxSnap.grant_revision === 'number' ? Math.trunc(ctxSnap.grant_revision) : undefined)
+            ?? (typeof ctxSnap.hold_revision === 'number' ? Math.trunc(ctxSnap.hold_revision) : undefined)
+          const updated = this.leases.updateControlStateByKey(instanceKey, {
+            activeHold: syncedHold,
+            ...(pg.snapshot !== null ? { grantSnapshot: pg.snapshot } : {}),
+            ...(mr !== undefined ? { machineReadiness: mr } : {}),
+            ...(syncedRev !== undefined ? { holdRevision: syncedRev } : {}),
+          })
+          hold = updated?.activeHold ?? syncedHold
+        } catch {
+          // If T context check temporarily fails, re-derive from cached grantSnapshot if present (never auto-grant!)
+          if (lease.grantSnapshot) {
+            const pg = parseGrantSnapshot(lease.grantSnapshot, lease.machineReadiness)
+            unknownState = pg.unknownState
+            if (pg.activeHold) hold = pg.activeHold
+          }
+        }
+      }
+      if (unknownState) {
+        this.invalidateInstance(instanceKey)
+        throw new OpsApiError(
+          409,
+          'hold_state_unknown',
+          `当前机台授权状态未识别（${unknownState}），已阻断执行并请向中心重新核实，不会自动放权。`,
+          { grant_state: unknownState },
+        )
+      }
       if (!hold || !hold.holdId) {
         this.invalidateInstance(instanceKey)
         throw new OpsApiError(403, 'machine_access_not_held', '当前未持有任何机台授权，请先申请并等待批准')
+      }
+      if (hold.grantState === 'confirming' || (hold.syncState !== undefined && hold.syncState !== 'synced')) {
+        throw new OpsApiError(
+          409,
+          'sync_pending',
+          `当前机台授权正在同步确认中（state=${hold.grantState ?? 'confirming'}, sync_state=${hold.syncState ?? 'pending'}），暂不可执行机台技能 ${opts.toolName}，请稍后刷新目录（无需重复申请）。`,
+          { hold_id: hold.holdId, grant_state: hold.grantState ?? 'confirming', sync_state: hold.syncState ?? 'pending' },
+        )
       }
       if (hold.activationState !== undefined && hold.activationState !== 'active') {
         throw new OpsApiError(
@@ -2356,25 +2591,40 @@ export class WorkerMcpSessionManager {
           { hold_id: hold.holdId, activation_state: hold.activationState },
         )
       }
-      const perms = new Set((hold.permissions ?? []).map(p => p.toUpperCase()))
-      if (requiresMachineUploadOrCapturePermission(opts.toolName)) {
-        if (!perms.has('UPLOAD') && !perms.has('CAPTURE')) {
-          throw new OpsApiError(
-            403,
-            'denied',
-            `当前机台持有仅授予 [${[...perms].join(', ') || 'READ'}]，不允许执行采图/上传工具 ${opts.toolName}（如需上传请重新申请 read_and_upload）`,
-          )
+      // CM-005 dynamic grants (`grantMode === 'cm005_dynamic'`) trust T's live grant decision & current catalog
+      // without fabricating legacy READ tiers or blocking tools by name; legacy & explicit `inherited_scope` read-only grants keep their restriction!
+      if (hold.grantMode !== 'cm005_dynamic') {
+        const perms = new Set((hold.permissions ?? []).map(p => p.toUpperCase()))
+        if (requiresMachineUploadOrCapturePermission(opts.toolName)) {
+          if (!perms.has('UPLOAD') && !perms.has('CAPTURE')) {
+            const msg = hold.inheritedScope
+              ? `当前机台授权继承了旧只读范围（inherited_scope=${hold.inheritedScope}），不允许执行采图/上传工具 ${opts.toolName}。`
+              : `当前机台持有仅授予 [${[...perms].join(', ') || 'READ'}]，不允许执行采图/上传工具 ${opts.toolName}（旧协议只读授权不支持采图上传）。`
+            throw new OpsApiError(403, 'denied', msg)
+          }
         }
       }
     }
 
-    // Sanitize arguments: never allow model to inject/override binding or target work order / hold on machine calls
+    // Sanitize arguments: never allow model to inject/override binding or target work order / hold on machine calls;
+    // for CM-005 `ops_request_machine_access` whose inputSchema forbids additional properties, drop unsupported legacy keys (e.g. access_level/app_id).
     const cleanArgs: Record<string, unknown> = { ...opts.arguments }
     if (release.source === 'machine') {
       delete cleanArgs.work_order_id
       delete cleanArgs.hold_id
       delete cleanArgs.machine
       delete cleanArgs.machine_uuid
+    }
+    if (opts.toolName === 'ops_request_machine_access' && release.source === 'boundary_order') {
+      const schemaObj = description.inputSchema as Record<string, unknown> | undefined
+      const propsObj = schemaObj?.properties && typeof schemaObj.properties === 'object'
+        ? (schemaObj.properties as Record<string, unknown>)
+        : undefined
+      if (propsObj && schemaObj?.additionalProperties === false) {
+        for (const k of Object.keys(cleanArgs)) {
+          if (!(k in propsObj)) delete cleanArgs[k]
+        }
+      }
     }
 
     const catalogRev = description.catalog_revision || this.catalogByInstance.get(instanceKey)?.revision || lease.catalogRevision || ''

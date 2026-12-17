@@ -705,7 +705,7 @@ export function extractControlEvent(frame: ParsedSseFrame): ControlEventEnvelope
       request_revision: optionalInt(rawMachineAuth.request_revision),
       decision: String(rawMachineAuth.decision ?? '').trim() || undefined,
       hold_id: rawMachineAuth.hold_id === null ? null : (String(rawMachineAuth.hold_id ?? '').trim() || undefined),
-      hold_revision: optionalInt(rawMachineAuth.hold_revision),
+      hold_revision: optionalInt(rawMachineAuth.grant_revision ?? rawMachineAuth.hold_revision),
       machine_key: String(rawMachineAuth.machine_key ?? '').trim() || undefined,
       app_id: String(rawMachineAuth.app_id ?? '').trim() || undefined,
       permissions: Array.isArray(rawMachineAuth.permissions)
@@ -729,7 +729,11 @@ export function extractControlEvent(frame: ParsedSseFrame): ControlEventEnvelope
     : payload.hold_id !== undefined ? payload.hold_id
       : rawMachineAuth?.hold_id
   const holdId = rawHoldId === null ? null : (String(rawHoldId ?? '').trim() || undefined)
-  const holdRevision = optionalInt(inner.hold_revision ?? payload.hold_revision ?? rawMachineAuth?.hold_revision)
+  const holdRevision = optionalInt(
+    inner.grant_revision ?? inner.hold_revision
+    ?? payload.grant_revision ?? payload.hold_revision
+    ?? rawMachineAuth?.grant_revision ?? rawMachineAuth?.hold_revision,
+  )
   const rawMachineKey = inner.machine_key !== undefined ? inner.machine_key : payload.machine_key
   const machineKey = rawMachineKey === null ? null : (String(rawMachineKey ?? '').trim() || undefined)
   const activationState = String(inner.activation_state ?? payload.activation_state ?? rawMachineAuth?.activation_state ?? '').trim().toLowerCase() || undefined

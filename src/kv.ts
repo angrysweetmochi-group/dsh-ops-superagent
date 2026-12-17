@@ -9,6 +9,16 @@ import type { SettingsSave } from './policy.ts'
 export interface PersistedMachineHold {
   holdId: string
   holdRevision: number
+  /** Authoritative CM-005 grant change sequence (`grant_revision`), mirrored into `holdRevision` for monotonic ordering. */
+  grantRevision?: number
+  /** Distinguishes CM-005 dynamic per-machine grants (`cm005_dynamic`) from legacy/inherited-scope tier grants (`legacy`). */
+  grantMode?: 'cm005_dynamic' | 'legacy'
+  /** Authoritative grant state from T (`authorized`, `confirming`, `active`, etc.). */
+  grantState?: string
+  /** Authoritative T -> F2 sync status (`synced`, `pending`, etc.). */
+  syncState?: string
+  /** Migrated legacy read-only scope preserved by T (`inherited_scope`, e.g. `read_only`). */
+  inheritedScope?: string
   requestId?: string
   /** Canonical M machine identifier (`machine_key`); `machine` mirrors this for backward compatibility. */
   machineKey?: string

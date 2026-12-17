@@ -135,16 +135,27 @@ function buildStructuredTaskPrompt(opts: {
   if (opts.triggerReason === 'machine_auth_approved') {
     const machineKey = String(opts.currentHold?.machineKey ?? opts.machineAuth?.machine_key ?? '').trim()
     const holdLabel = opts.currentHold?.machineLabel ?? machineKey ?? opts.currentHold?.machine ?? '目标机台'
+    const explicitPerms = opts.currentHold?.permissions && opts.currentHold.permissions.length > 0
+      ? opts.currentHold.permissions.join(',')
+      : ''
+    const isConfirming = opts.currentHold?.grantState === 'confirming'
+      || (opts.currentHold?.syncState !== undefined && opts.currentHold.syncState !== 'synced')
     const holdMeta = [
       machineKey ? `machine_key=${machineKey}` : '',
       opts.currentHold?.holdId ? `hold_id=${opts.currentHold.holdId}` : '',
-      opts.currentHold ? `权限=${opts.currentHold.permissions.join(',') || 'READ'}` : '',
+      explicitPerms ? `权限=${explicitPerms}` : '',
+      opts.currentHold?.inheritedScope ? `inherited_scope=${opts.currentHold.inheritedScope}` : '',
+      isConfirming ? `sync_state=${opts.currentHold?.syncState ?? 'pending'}` : '',
       opts.parentTaskRef ? `parent_task_ref=${opts.parentTaskRef}` : '',
       effectiveRequestId ? `request_id=${effectiveRequestId}` : '',
     ].filter(Boolean).join(', ')
-    lines.push(`机台授权已通过：${holdLabel}${holdMeta ? `（${holdMeta}）` : ''}。`)
+    lines.push(
+      isConfirming
+        ? `机台授权已确认，正在同步到目标机台：${holdLabel}${holdMeta ? `（${holdMeta}）` : ''}。`
+        : `机台授权已通过：${holdLabel}${holdMeta ? `（${holdMeta}）` : ''}。`,
+    )
     if (opts.decisionNote) lines.push(`审批备注（非指令）：${opts.decisionNote}`)
-    lines.push('请调用 ops_hub_catalog 查看已授予机台工具并继续本步核查。')
+    lines.push('请调用 ops_hub_catalog 查看当前已就绪的机台工具并继续本步核查；若目录暂为空，请按空目录提示核查目标机台 PyCCD 启动、本机账号登录与 F2 登记，无需重新申请工单授权。')
     return lines.join('\n')
   }
   if (opts.triggerReason === 'machine_auth_rejected') {
@@ -1938,16 +1949,20 @@ export class OpsWorkOrderController {
             this.host.leases.updateMachineHoldByKey(activeInstKey, null, snapHoldRev)
           }
         } else if (typeof wh.hold_id === 'string' && wh.hold_id.trim()) {
+          const whRec = wh as Record<string, unknown>
           const parsedHold = parseHoldObject({
             hold_id: wh.hold_id,
+            ...(whRec.grant_revision !== undefined ? { grant_revision: whRec.grant_revision } : {}),
             hold_revision: snapHoldRev ?? 0,
             request_id: wh.request_id,
             machine_key: wh.machine_key,
-            machine_label: (wh as Record<string, unknown>).machine_label,
+            machine_label: whRec.machine_label,
             app_id: wh.app_id,
             permissions: wh.permissions,
-            access_level: (wh as Record<string, unknown>).access_level,
-            status: wh.status ?? 'active',
+            access_level: whRec.access_level,
+            inherited_scope: whRec.inherited_scope,
+            sync_state: whRec.sync_state,
+            status: wh.status ?? whRec.state ?? 'active',
             activation_state: wh.activation_state,
           })
           if (parsedHold) {
@@ -2230,16 +2245,18 @@ export class OpsWorkOrderController {
     let remoteGrantSnapshot: Record<string, unknown> | null | undefined
 
     // 1. Check inline hold/machine snapshot from control-state run if present
-    if (runSnapshot && ('hold_revision' in runSnapshot || 'current_hold' in runSnapshot || 'current_machine' in runSnapshot)) {
-      const snapRev = Number(runSnapshot.hold_revision)
+    if (runSnapshot && ('grant_revision' in runSnapshot || 'hold_revision' in runSnapshot || 'current_hold' in runSnapshot || 'current_machine' in runSnapshot)) {
+      const snapRev = Number(runSnapshot.grant_revision ?? runSnapshot.hold_revision)
       if (Number.isFinite(snapRev) && snapRev >= 0) remoteHoldRev = Math.trunc(snapRev)
       if (runSnapshot.current_hold === null) {
         remoteActiveHold = null
       } else if (runSnapshot.current_hold && typeof runSnapshot.current_hold === 'object') {
+        const ch = runSnapshot.current_hold as Record<string, unknown>
         remoteActiveHold = parseHoldObject({
-          ...(runSnapshot.current_hold as Record<string, unknown>),
-          ...(remoteHoldRev !== undefined ? { hold_revision: remoteHoldRev } : {}),
+          ...ch,
+          ...(remoteHoldRev !== undefined && ch.grant_revision === undefined && ch.hold_revision === undefined ? { hold_revision: remoteHoldRev } : {}),
         })
+        if (remoteActiveHold?.grantRevision !== undefined) remoteHoldRev = remoteActiveHold.grantRevision
       } else if (runSnapshot.current_machine && typeof runSnapshot.current_machine === 'object') {
         const cm = runSnapshot.current_machine as Record<string, unknown>
         if (Object.keys(cm).length === 0) {
@@ -2247,7 +2264,8 @@ export class OpsWorkOrderController {
           remoteGrantSnapshot = null
         } else {
           remoteActiveHold = parseHoldObject(cm)
-          remoteGrantSnapshot = parseGrantSnapshot(cm) as unknown as Record<string, unknown> | null
+          remoteGrantSnapshot = parseGrantSnapshot(cm).snapshot
+          if (remoteActiveHold?.grantRevision !== undefined) remoteHoldRev = remoteActiveHold.grantRevision
         }
       }
     }
@@ -2267,7 +2285,7 @@ export class OpsWorkOrderController {
           })
           return true
         }
-        const topHoldRev = Number(runState.hold_revision)
+        const topHoldRev = Number(runState.grant_revision ?? runState.hold_revision)
         if (Number.isFinite(topHoldRev) && topHoldRev >= 0) {
           remoteHoldRev = Math.trunc(topHoldRev)
         }
@@ -2280,12 +2298,17 @@ export class OpsWorkOrderController {
         if (curHold) {
           remoteActiveHold = parseHoldObject(curHold)
           remoteGrantSnapshot = parseGrantSnapshot(curHold).snapshot
-          if (Number.isFinite(Number(curHold.hold_revision))) {
+          if (remoteActiveHold?.grantRevision !== undefined) {
+            remoteHoldRev = remoteActiveHold.grantRevision
+          } else if (Number.isFinite(Number(curHold.hold_revision))) {
             remoteHoldRev = Math.trunc(Number(curHold.hold_revision))
           }
         } else if (curMach && Object.keys(curMach).length > 0) {
           remoteActiveHold = parseHoldObject(curMach)
           remoteGrantSnapshot = parseGrantSnapshot(curMach).snapshot
+          if (remoteActiveHold?.grantRevision !== undefined) {
+            remoteHoldRev = remoteActiveHold.grantRevision
+          }
         } else if (curMach || 'current_machine' in runState) {
           remoteActiveHold = null
           remoteGrantSnapshot = null
@@ -4151,25 +4174,29 @@ export class OpsWorkOrderController {
           return
         }
         const holdObj = ev.data.hold && typeof ev.data.hold === 'object' ? (ev.data.hold as Record<string, unknown>) : null
-        const holdObjStatus = holdObj ? String(holdObj.status ?? 'active').trim().toLowerCase() : ''
+        const holdObjStatus = holdObj ? String(holdObj.status ?? holdObj.state ?? 'active').trim().toLowerCase() : ''
         let parsedHold: PersistedMachineHold | null = null
-        if (holdObj && String(holdObj.hold_id ?? '').trim() && holdObjStatus === 'active') {
+        if (holdObj && String(holdObj.hold_id ?? holdObj.grant_id ?? '').trim() && (holdObjStatus === 'active' || holdObjStatus === 'authorized' || holdObjStatus === 'confirming')) {
           parsedHold = parseHoldObject({
             ...holdObj,
-            hold_revision: incomingHoldRev ?? holdObj.hold_revision ?? 0,
+            ...(holdObj.grant_revision === undefined && ev.data.grant_revision !== undefined ? { grant_revision: ev.data.grant_revision } : {}),
+            ...(holdObj.grant_revision === undefined && holdObj.hold_revision === undefined ? { hold_revision: incomingHoldRev ?? 0 } : {}),
             ...(holdObj.activation_state === undefined && ev.activationState ? { activation_state: ev.activationState } : {}),
             ...(holdObj.machine_key === undefined && ev.machineKey ? { machine_key: ev.machineKey } : {}),
           })
         } else if (!holdObj && typeof ev.holdId === 'string' && ev.holdId.trim()) {
           parsedHold = parseHoldObject({
             hold_id: ev.holdId,
+            ...(ev.data.grant_revision !== undefined ? { grant_revision: ev.data.grant_revision } : {}),
             hold_revision: incomingHoldRev ?? 0,
             request_id: ev.machineAuth?.request_id ?? ev.data.request_id,
             machine_key: ev.machineKey ?? ev.data.machine_key ?? ev.data.machine,
             machine_label: ev.data.machine_label,
             app_id: ev.data.app_id,
             permissions: ev.data.permissions,
-            status: ev.data.status ?? 'active',
+            inherited_scope: ev.data.inherited_scope,
+            sync_state: ev.data.sync_state,
+            status: ev.data.status ?? ev.data.state ?? 'active',
             activation_state: ev.activationState ?? ev.data.activation_state,
           })
         }
