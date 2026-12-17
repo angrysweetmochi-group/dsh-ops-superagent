@@ -373,7 +373,26 @@ export class OpsWorkOrderController {
   private masterCatchupNeedsRescan = false
   private masterCatchupStalledUntil = 0
   private migratedLegacyOnce = false
+  private readonly ignoredRestartRuns = new Set<string>()
   private tOutage: { since: string; error: string } | null = null
+
+  /** True when an error reflects Agent Center T unavailability/controller-auth outage rather than a single-order 4xx rejection. */
+  static isTOrgOutageError(error: unknown): boolean {
+    if (error instanceof OpsApiError) {
+      return error.status >= 500 || error.status === 401 || error.status === 408 || error.status === 429
+    }
+    return true
+  }
+
+  /** Runs legacy cache migration & Criterion 07 T adoption once BEFORE polling or Worker SSE streams touch legacy tokens. */
+  async ensureLegacyMigrationOnce(signal?: AbortSignal): Promise<void> {
+    if (this.migratedLegacyOnce) return
+    const cfg = this.host.config()
+    if (!cfg) return
+    this.migratedLegacyOnce = true
+    this.host.leases.migrateLegacyCache(cfg.envScope)
+    await this.host.leases.adoptLegacyLeasesOnT(signal).catch(() => {})
+  }
 
   constructor(private readonly host: OpsControllerHost) {
     this.workerMcp = host.workerMcp ?? new WorkerMcpSessionManager(host.store, host.leases)
@@ -400,7 +419,9 @@ export class OpsWorkOrderController {
 
   /** Returns explicit Agent Center T degradation status and every affected local work order / Worker instance / task. */
   getOutageReport(): OpsOutageReport {
-    const active = this.host.leases.listActive(this.envScope())
+    const active = this.host.leases.listActive(this.envScope()).filter(
+      lease => lease.workerRole === 'worker' || lease.tAdopted === true,
+    )
     const affectedTasks: OpsAffectedTaskSummary[] = active.map(lease => {
       const instKey = leaseKeyOf(lease)
       const pendingInboxTasks = this.workerMcp.listPendingInboxTasks(instKey).length
@@ -721,7 +742,7 @@ export class OpsWorkOrderController {
     this.host.store.set(KV.ops.pendingControlAcksByInstance(instanceKey), next)
   }
 
-  /** Retries any persisted unconfirmed command ACKs for `instanceKey` (21-02). */
+  /** Retries any persisted unconfirmed command ACKs for `instanceKey` (21-02). Never blocks Agent wake; drops stale old-round or 404/409/410 ACKs. */
   async retryPendingControlAcks(instanceKey: string, signal?: AbortSignal): Promise<number> {
     const pending = this.getPendingControlAcks(instanceKey)
     if (!pending.length) return 0
@@ -730,6 +751,11 @@ export class OpsWorkOrderController {
     let confirmed = 0
     for (const item of pending) {
       if (this.isCommandAcked(instanceKey, item.commandId)) continue
+      // Drop pending ACKs belonging to an older/superseded run so stale old rounds never linger or interfere
+      if (item.runId && lease.runId && item.runId !== lease.runId) {
+        this.markCommandAcked(instanceKey, item.commandId)
+        continue
+      }
       try {
         const resp = await this.host.leases.clientForInstance(instanceKey).ackControl(
           item.runId,
@@ -750,6 +776,11 @@ export class OpsWorkOrderController {
           confirmed++
         }
       } catch (error) {
+        if (error instanceof OpsApiError && (error.status === 400 || error.status === 404 || error.status === 409 || error.status === 410)) {
+          // Terminal/non-existent/already-closed command or old run: discard so it never loops or affects wake
+          this.markCommandAcked(instanceKey, item.commandId)
+          continue
+        }
         this.recordPendingControlAck(
           instanceKey,
           {
@@ -2046,11 +2077,7 @@ export class OpsWorkOrderController {
     const cfg = this.host.config()
     if (!client || !cfg) return { dispatched: 0, messages: 0 }
 
-    if (!this.migratedLegacyOnce) {
-      this.migratedLegacyOnce = true
-      this.host.leases.migrateLegacyCache(cfg.envScope)
-      await this.host.leases.adoptLegacyLeasesOnT(signal).catch(() => {})
-    }
+    await this.ensureLegacyMigrationOnce(signal)
 
     let dispatched = 0
     let messages = 0
@@ -2080,8 +2107,11 @@ export class OpsWorkOrderController {
           )
           if (res.created) dispatched++
         } catch (error) {
-          if (error instanceof OpsApiError && (error.status === 403 || error.code === 'platform_bug_bot_forbidden')) {
-            this.host.logger?.warn('Skipped forbidden open-pool work order %s (%s)', woId, error.code)
+          if (
+            error instanceof OpsApiError
+            && (error.status === 400 || error.status === 403 || error.status === 404 || error.status === 409 || error.code === 'platform_bug_bot_forbidden')
+          ) {
+            this.host.logger?.warn('Skipped open-pool work order %s (%d %s): %s', woId, error.status, error.code, error.rawMessage)
             continue
           }
           throw error
@@ -2094,9 +2124,10 @@ export class OpsWorkOrderController {
       const instKey = leaseKeyOf(lease)
       const bindingReady = isLeaseBindingReady(lease)
       if (lease.protocolMode === 'v1.1' && bindingReady) {
+        // Wake & drain ready tasks FIRST so pending control ACKs or pending operation receipts NEVER delay or block Agent wake!
+        await this.drainEarlyTasksForInstance(instKey, signal).catch(() => {})
         await this.retryPendingControlAcks(instKey, signal).catch(() => {})
         await this.workerMcp.reconcilePendingOperations(instKey, signal).catch(() => {})
-        await this.drainEarlyTasksForInstance(instKey, signal)
       } else if (lease.protocolMode !== 'v1.1') {
         await this.workerMcp.reconcilePendingLocalUploadProposals(instKey, signal).catch(() => {})
       }
@@ -2108,7 +2139,21 @@ export class OpsWorkOrderController {
     await this.reconcileMasterPendingTasks(signal, { fromZero: false }).catch(() => {})
 
     for (const stoppedLease of this.host.leases.listRestartEligible(cfg.envScope)) {
-      await this.reconcileStoppedLeaseRestart(stoppedLease, signal)
+      try {
+        await this.reconcileStoppedLeaseRestart(stoppedLease, signal)
+      } catch (error) {
+        if (error instanceof OpsApiError && !OpsWorkOrderController.isTOrgOutageError(error)) {
+          this.host.logger?.warn(
+            'Skipped stopped-lease restart check for %s (%d %s): %s',
+            stoppedLease.woId,
+            error.status,
+            error.code,
+            error.rawMessage,
+          )
+          continue
+        }
+        throw error
+      }
     }
     return { dispatched, messages }
   }
@@ -2277,6 +2322,8 @@ export class OpsWorkOrderController {
     })
     const restartedRun = eligible[0]!
     const newRunId = String(restartedRun.run_id ?? '').trim()
+    const restartKey = `${woId}|${newRunId}`
+    if (this.ignoredRestartRuns.has(restartKey)) return
     await this.handleControlEvent({
       seqId: 0,
       event: 'agent.worker_restart_requested',
@@ -2849,15 +2896,29 @@ export class OpsWorkOrderController {
 
   private async processPendingInboxTasksUnlocked(instanceKey: string, signal?: AbortSignal): Promise<number> {
     let dispatchedCount = 0
+    const skippedInPass = new Set<string>()
     while (true) {
-      const lease = this.host.leases.getByInstanceKey(instanceKey)
+      let lease = this.host.leases.getByInstanceKey(instanceKey)
       if (!lease || lease.workerRole !== 'worker' || lease.status !== 'active' || !isLeaseBindingReady(lease)) {
         break
       }
       if (lease.adminOverrideStopped || lease.removedFromOrder) break
 
-      const pending = this.workerMcp.listPendingInboxTasks(instanceKey)
+      const pending = this.workerMcp
+        .listPendingInboxTasks(instanceKey)
+        .filter(it => !skippedInPass.has(`${it.taskRef}:${it.taskRevision}`))
       if (pending.length === 0) break
+
+      // Drop stale inbox items from abnormal/superseded old rounds immediately so they NEVER head-of-line block waking!
+      const item = pending[0]!
+      if (item.runId && lease.runId && item.runId !== lease.runId) {
+        this.workerMcp.updateInboxTask(instanceKey, item.taskRef, item.taskRevision, {
+          state: 'expired',
+          lastAttemptAt: new Date().toISOString(),
+          lastError: `stale_old_run:${item.runId}`,
+        })
+        continue
+      }
 
       // Step 2: Verify ACTUAL Ticket + real workspace directory on disk BEFORE calling `claim_task`!
       const ws = await this.isWorkspaceReadyForLease(lease)
@@ -2866,13 +2927,60 @@ export class OpsWorkOrderController {
         break
       }
 
-      // Step 5 & 6 (21-03): Serialize per session — NEVER claim or proxy-seal another task while an earlier task is still `claimed`!
-      const item = pending[0]!
+      // Step 5 & 6 (21-03): Serialize per session while an earlier task is genuinely `claimed`.
+      // However, if the Worker turn is NOT running (idle after abnormal exit / prior round / T auto-transition),
+      // verify `activeTaskRef` against Center via read-only `get_task` so an abnormal/already-closed old task NEVER blocks waking!
       const busyWithOtherClaimedTask = lease.activeTaskState === 'claimed'
         && Boolean(lease.activeTaskRef)
         && lease.activeTaskRef !== item.taskRef
       if (busyWithOtherClaimedTask) {
-        break
+        let stillClaimedRemotely = true
+        if (!this.host.isTurnRunning(lease.ticketId) && lease.workerToken) {
+          try {
+            const prevInfo = await this.host.leases.clientForInstance(instanceKey).mcpGetTask(
+              lease.woId,
+              lease.runId,
+              { task_ref: lease.activeTaskRef!, revision: lease.activeTaskRevision ?? 1 },
+              signal,
+            )
+            const remoteState = String(prevInfo.state ?? '').trim().toLowerCase()
+            if (remoteState && remoteState !== 'claimed') {
+              stillClaimedRemotely = false
+              const mappedLeaseState = remoteState === 'waiting_approval'
+                ? 'waiting_approval'
+                : remoteState === 'done'
+                  ? 'done'
+                  : remoteState === 'failed'
+                    ? 'failed'
+                    : 'idle'
+              lease = this.host.leases.updateControlStateByKey(instanceKey, { activeTaskState: mappedLeaseState }) ?? lease
+              if (remoteState === 'done' || remoteState === 'failed' || remoteState === 'cancelled' || remoteState === 'canceled' || remoteState === 'expired') {
+                this.workerMcp.updateInboxTask(
+                  instanceKey,
+                  lease.activeTaskRef!,
+                  lease.activeTaskRevision ?? 1,
+                  { state: remoteState === 'done' ? 'done' : remoteState === 'failed' ? 'failed' : 'expired' },
+                )
+              }
+            }
+          } catch (prevErr) {
+            if (
+              prevErr instanceof OpsApiError
+              && (
+                prevErr.status === 400
+                || prevErr.status === 404
+                || prevErr.status === 410
+                || (prevErr.status === 409 && (prevErr.code === 'version_conflict' || prevErr.code === 'stale_run' || prevErr.code === 'task_expired'))
+              )
+            ) {
+              stillClaimedRemotely = false
+              lease = this.host.leases.updateControlStateByKey(instanceKey, { activeTaskState: 'idle' }) ?? lease
+            }
+          }
+        }
+        if (stillClaimedRemotely) {
+          break
+        }
       }
 
       // 21-03: If an approval continuation's hold was already superseded/revoked locally before claim, hold for verification (0 wakes)!
@@ -2934,7 +3042,13 @@ export class OpsWorkOrderController {
           // Step 5 & v1.2 §8: ONLY explicit `410 task_expired` (or Center authoritative terminal state) exits the queue!
           // 401 (reconnect/identity check), 403 (stop action), 409 (reconcile binding/hold/version/deferred/anchor),
           // and 429 (wait) MUST NEVER blindly mark the task `expired`!
-          if (error.status === 410 || error.code === 'task_expired') {
+          if (
+            error.status === 410
+            || error.status === 404
+            || (error.status === 400 && error.code === 'invalid_parameters')
+            || error.code === 'task_expired'
+            || error.code === 'task_not_found'
+          ) {
             const existingState = this.workerMcp.getInboxTask(instanceKey, item.taskRef, item.taskRevision)?.state
             if (existingState !== 'done' && existingState !== 'failed') {
               this.workerMcp.updateInboxTask(instanceKey, item.taskRef, item.taskRevision, {
@@ -2964,6 +3078,11 @@ export class OpsWorkOrderController {
             lastError: `${error.status} ${error.code}: ${error.rawMessage}`.slice(0, 300),
           })
           this.host.logger?.warn('[ops-v11] Task %s retained in inbox on %d %s (not expired): %s', item.taskRef, error.status, error.code, error.rawMessage)
+          // Do not let a single bad/old 409 task head-of-line block newer valid tasks behind it in the same pass!
+          if (!OpsWorkOrderController.isTOrgOutageError(error)) {
+            skippedInPass.add(`${item.taskRef}:${item.taskRevision}`)
+            continue
+          }
           break
         }
         // Transient Center/network failure: keep durable `inbox`/`claimed` record for next retry!
@@ -3810,7 +3929,8 @@ export class OpsWorkOrderController {
               },
             )
           } catch (error) {
-            if (error instanceof OpsApiError && (error.status === 403 || error.status === 409)) {
+            if (error instanceof OpsApiError && (error.status === 403 || error.status === 404 || error.status === 409)) {
+              if (targetRunId) this.ignoredRestartRuns.add(`${woId}|${targetRunId}`)
               this.host.logger?.warn('Restart renewal for %s refused by server (%d %s): %s', woId, error.status, error.code, error.message)
               return
             }
@@ -3932,7 +4052,8 @@ export class OpsWorkOrderController {
               },
             )
           } catch (error) {
-            if (error instanceof OpsApiError && (error.status === 403 || error.status === 409)) {
+            if (error instanceof OpsApiError && (error.status === 403 || error.status === 404 || error.status === 409)) {
+              if (targetRunId) this.ignoredRestartRuns.add(`${woId}|${targetRunId}`)
               this.host.logger?.warn('Fresh restart takeover for %s refused by server (%d %s): %s', woId, error.status, error.code, error.message)
               return
             }
@@ -4090,8 +4211,16 @@ export class OpsWorkOrderController {
       const existingKb = this.host.leases.listByWo(woId, cfg.envScope).find(r => r.workerRole === 'kb_summary' && r.status === 'active')
       if (existingKb) continue
       if (this.host.store.get(KV.ops.kbCompletedByJob(jobId))) continue
-      await this.handleArchiveSummaryEvent(job, signal)
-      triggered++
+      try {
+        await this.handleArchiveSummaryEvent(job, signal)
+        triggered++
+      } catch (error) {
+        if (error instanceof OpsApiError && !OpsWorkOrderController.isTOrgOutageError(error)) {
+          this.host.logger?.warn('Skipped archive summary job %s (%s) on %d %s: %s', jobId, woId, error.status, error.code, error.rawMessage)
+          continue
+        }
+        throw error
+      }
     }
     return triggered
   }
@@ -4351,6 +4480,8 @@ async function watchWorkerEventStreams(ctx: Context, source: SourceContext, sign
       for (const lease of leases.listActive(cfg.envScope)) {
         if (lease.workerRole !== 'worker' || !lease.workerToken) continue
         if (lease.status !== 'active' && lease.status !== 'paused') continue
+        // Never open a T SSE stream with a pre-migration M `opsworker_*` token before `adoptLegacyLeasesOnT` adopts it
+        if (lease.tAdopted !== true && lease.workerToken.startsWith('opsworker_')) continue
         desired.set(leaseKeyOf(lease), lease.workerToken)
       }
 
@@ -4400,6 +4531,7 @@ async function watchSyncAndControl(ctx: Context, source: SourceContext, signal: 
       continue
     }
     try {
+      await opsController.ensureLegacyMigrationOnce(signal)
       await opsController.pollActiveLeaseControls(signal)
       const nowMs = Date.now()
       if (nowMs - lastHeartbeat >= HEARTBEAT_INTERVAL_MS) {
@@ -4426,11 +4558,15 @@ async function watchSyncAndControl(ctx: Context, source: SourceContext, signal: 
       }
     } catch (error) {
       failures++
-      opsController.recordTOutage(error)
+      if (OpsWorkOrderController.isTOrgOutageError(error)) {
+        opsController.recordTOutage(error)
+      }
       if (!signal.aborted) {
         source.report('ops', {
           state: 'error',
-          detail: opsController.formatOutageDetail(`T 同步失败 (${failures}x)`),
+          detail: OpsWorkOrderController.isTOrgOutageError(error)
+            ? opsController.formatOutageDetail(`T 同步失败 (${failures}x)`)
+            : `T 同步失败 (${failures}x): ${error instanceof Error ? error.message : String(error)}`,
           at: new Date().toISOString(),
         })
       }

@@ -1561,10 +1561,21 @@ export class WorkerLeaseManager {
         opts.signal,
       )
     } catch (error) {
-      if (error instanceof OpsApiError && (error.status === 409 && (error.code === 'stale_binding' || error.code === 'worker_stopped'))) {
-        this.updateControlStateByKey(instanceKey, { status: 'stopped', workerToken: '' })
-      } else if (error instanceof OpsApiError) {
-        this.recordLeaseGuardErrorByKey(instanceKey, error)
+      if (error instanceof OpsApiError) {
+        const isTerminalNotFound = error.status === 404
+          && (error.code === 'not_found' || error.code === 'worker_lease_not_found' || error.code === 'work_order_not_found' || error.code === 'http_error')
+        const isTerminalConflict = error.status === 409 && (error.code === 'stale_binding' || error.code === 'worker_stopped')
+        if (isTerminalConflict || isTerminalNotFound) {
+          this.updateControlStateByKey(instanceKey, {
+            status: existing.workerRole === 'kb_summary' ? 'completed' : 'stopped',
+            workerToken: '',
+            activeHold: null,
+            grantSnapshot: null,
+            ...(isTerminalNotFound && !existing.tAdopted ? { removedFromOrder: true } : {}),
+          })
+        } else {
+          this.recordLeaseGuardErrorByKey(instanceKey, error)
+        }
       }
       throw error
     }
@@ -1677,7 +1688,10 @@ export class WorkerLeaseManager {
   /**
    * Criterion 07: Smoothly adopts active/paused legacy Worker leases onto Agent Center T after client upgrade.
    * - Already stopped/revoked/completed instances are strictly skipped and NEVER resurrected.
-   * - Instances marked stopped on T (`409 stale_binding` / `worker_stopped`) are converged locally to `stopped`.
+   * - Pre-migration ephemeral `kb_summary` passes are retired locally (`completed`) instead of hitting M legacy adoption;
+   *   any genuinely pending archive summary is cleanly dispatched fresh via `reconcilePendingArchives`.
+   * - Instances missing or stopped on T/M (`404 not_found` / `409 stale_binding` / `worker_stopped` / `403`)
+   *   are converged locally to `stopped`/`completed` so they never loop or pollute active outage lists.
    * - Transient T outages (`503`/network) leave local state intact and surface in `failed` for retry on recovery.
    */
   async adoptLegacyLeasesOnT(signal?: AbortSignal): Promise<{
@@ -1704,11 +1718,30 @@ export class WorkerLeaseManager {
       if (lease.tAdopted === true && lease.workerToken && !lease.workerToken.startsWith('opsworker_')) {
         continue
       }
+      // Pre-migration ephemeral `kb_summary` leases are short-lived 30m passes that cannot be adopted via legacy M leases;
+      // retire them cleanly so stale Dec-12 kb_summary entries never block sync or appear as affected active tasks.
+      if (lease.workerRole === 'kb_summary') {
+        this.updateControlStateByKey(key, {
+          status: 'completed',
+          workerToken: '',
+          activeHold: null,
+          grantSnapshot: null,
+        })
+        stopped.push(key)
+        continue
+      }
       try {
         const next = await this.renewLeaseInPlace(key, { ticketId: lease.ticketId, signal })
         adopted.push(leaseKeyOf(next))
       } catch (error) {
-        if (error instanceof OpsApiError && (error.code === 'stale_binding' || error.code === 'worker_stopped')) {
+        if (
+          error instanceof OpsApiError
+          && (
+            (error.status === 409 && (error.code === 'stale_binding' || error.code === 'worker_stopped'))
+            || (error.status === 404 && (error.code === 'not_found' || error.code === 'worker_lease_not_found' || error.code === 'work_order_not_found' || error.code === 'http_error'))
+            || (error.status === 403 && (error.code === 'agent_membership_revoked' || error.code === 'agent_must_reinvite' || error.code === 'denied'))
+          )
+        ) {
           stopped.push(key)
         } else {
           failed.push({ instanceKey: key, woId: lease.woId, error: error instanceof Error ? error.message : String(error) })

@@ -1057,4 +1057,196 @@ describe('D -> T Full Work-Order Migration End-to-End against REAL Python Agent 
     const stats = await realT.ctrl({ action: 'stats' })
     expect(stats.direct_d_to_m_calls).toBe(0)
   })
+
+  it('Stale legacy kb_summary/404 leases, pending receipts, and abnormal old rounds never block sync or waking an active Worker', async () => {
+    const d = createDHost()
+
+    // 1. Seed pre-migration stale Dec-12 kb_summary leases (matching real prod incident WO-20261212-009 / -010)
+    const mkOldKb = (woId: string, runId: string): PersistedWorkerLease => ({
+      envScope: 'prod',
+      instanceKey: `prod|${woId}|kb:${woId}:KB1|legacy:${runId}`,
+      woId,
+      ticketId: `tk-old-${woId}`,
+      leaseId: `lease-${runId}`,
+      runId,
+      workerActorId: `kb:${woId}:KB1`,
+      workerSuffix: 'KB1',
+      workerDisplayName: 'DSH SuperAgent #KB1',
+      workerRole: 'kb_summary',
+      workerToken: 'opsworker_dec12_stale_tok',
+      protocolMode: 'legacy',
+      bindingStatus: 'legacy',
+      status: 'active',
+      divisionVersion: 1,
+      adminOverrideStopped: false,
+      removedFromOrder: false,
+      expiresAt: '2026-12-12T10:00:00Z',
+      updatedAt: '2026-12-12T09:30:00Z',
+    })
+    const kb009 = mkOldKb('WO-20261212-009', 'kb-WO-20261212-009-KB1-1137b807')
+    const kb010 = mkOldKb('WO-20261212-010', 'kb-WO-20261212-010-KB1-80b96ed8')
+    d.leases.save(kb009)
+    d.leases.save(kb010)
+
+    // Seed a vanished pre-migration legacy `worker` lease whose adoption gets 404 not_found
+    const vanishedLegacy: PersistedWorkerLease = {
+      envScope: 'prod',
+      instanceKey: 'prod|WO-VANISHED-404|worker:WO-VANISHED-404:W1|legacy:wl-gone',
+      woId: 'WO-VANISHED-404',
+      ticketId: 'tk-vanished-404',
+      leaseId: 'wl-gone',
+      runId: 'run-gone-404',
+      workerActorId: 'worker:WO-VANISHED-404:W1',
+      workerSuffix: 'W1',
+      workerDisplayName: 'DSH SuperAgent #W1',
+      workerRole: 'worker',
+      workerToken: 'opsworker_gone_404',
+      protocolMode: 'legacy',
+      bindingStatus: 'legacy',
+      status: 'active',
+      divisionVersion: 1,
+      adminOverrideStopped: false,
+      removedFromOrder: false,
+      expiresAt: '2026-12-12T10:00:00Z',
+      updatedAt: '2026-12-12T09:30:00Z',
+    }
+    d.leases.save(vanishedLegacy)
+
+    // Spy on masterClient.dispatchWorker to return authentic M 404 not_found for WO-VANISHED-404 and WO-OLD-STOP
+    const origDispatch = d.masterClient.dispatchWorker.bind(d.masterClient)
+    d.masterClient.dispatchWorker = async (woId, opts, sig) => {
+      if (woId === 'WO-VANISHED-404' || opts?.targetRunId === 'run-abnormal-old-404') {
+        throw new OpsApiError(404, 'not_found', '未找到待接管的旧版 Worker 租约或轮次')
+      }
+      return origDispatch(woId, opts, sig)
+    }
+
+    const adoption = await d.leases.adoptLegacyLeasesOnT()
+    expect(adoption.failed).toHaveLength(0)
+    expect(adoption.stopped).toContain(kb009.instanceKey!)
+    expect(adoption.stopped).toContain(kb010.instanceKey!)
+    expect(adoption.stopped).toContain(vanishedLegacy.instanceKey!)
+
+    // Old kb_summary & vanished 404 leases are cleanly retired and absent from active / restart-eligible / outage lists!
+    expect(d.leases.getByInstanceKey(kb009.instanceKey!)?.status).toBe('completed')
+    expect(d.leases.getByInstanceKey(kb010.instanceKey!)?.status).toBe('completed')
+    expect(d.leases.getByInstanceKey(vanishedLegacy.instanceKey!)?.status).toBe('stopped')
+    expect(d.leases.getByInstanceKey(vanishedLegacy.instanceKey!)?.removedFromOrder).toBe(true)
+    expect(d.leases.listActive('prod')).toHaveLength(0)
+    expect(d.leases.listRestartEligible('prod').some(r => r.woId === 'WO-VANISHED-404')).toBe(false)
+    expect(d.controller.getOutageReport().affectedTasks).toHaveLength(0)
+
+    // 2. Dispatch a healthy real Worker on WO-100, then inject:
+    //    - an abnormal old-round pending control ACK
+    //    - an unconfirmed `unknown` operation receipt
+    //    - a stale old-round inbox task at head-of-line
+    //    - a stale `activeTaskState='claimed'` pointing to a non-existent old task (turn is NOT running)
+    const disp = await d.controller.ensureDispatchedWorkOrder('WO-100', '抗旧轮次与待确认回执唤醒测试', '', {
+      workerSuffix: 'W1',
+      allowMultipleInstances: true,
+    })
+    const lease = d.leases.getByInstanceKey(disp.instanceKey)!
+    const wClient = d.leases.clientForInstance(disp.instanceKey)
+
+    d.store.set(KV.ops.pendingControlAcksByInstance(disp.instanceKey), [{
+      commandId: 'cmd_old_round_999',
+      runId: 'run_old_aborted_round',
+      status: 'paused',
+      done_summary: '',
+      current_progress: '',
+      remaining_items: '',
+      blockers: '',
+      suggestion: '',
+      ask_division: true,
+      attempts: 3,
+      lastError: '404 old run',
+      updatedAt: '2026-12-12T00:00:00Z',
+    }])
+    d.store.set(KV.ops.operationsByInstance(disp.instanceKey), {
+      op_unconfirmed_old_1: {
+        operationId: 'op_unconfirmed_old_1',
+        taskRef: 'tsk_old_ghost',
+        taskRevision: 1,
+        releaseId: 'rel_old',
+        tool: 'ops_post_message',
+        source: 'order',
+        catalogRevision: 'cat_old',
+        argsDigest: 'abc',
+        status: 'unknown',
+        updatedAt: '2026-12-12T00:00:00Z',
+      },
+    })
+    d.workerMcp.enqueueTaskEvent(disp.instanceKey, {
+      eventId: 'evt_stale_old_run',
+      taskRef: 'tsk_stale_old_run',
+      taskRevision: 1,
+      triggerReason: 'direct_mention',
+      actorId: lease.workerActorId,
+      instanceId: lease.instanceId!,
+      runId: 'run_old_aborted_round',
+      workOrderId: 'WO-100',
+    })
+    d.leases.updateControlStateByKey(disp.instanceKey, {
+      activeTaskRef: 'tsk_nonexistent_old',
+      activeTaskRevision: 1,
+      activeTaskState: 'claimed',
+    })
+
+    // 3. Also test that an abnormal 404 restart event does NOT throw or poison T outage status!
+    await d.controller.handleControlEvent({
+      seqId: 0,
+      event: 'agent.worker_restart_requested',
+      hubInstanceId: '',
+      envScope: 'prod',
+      runId: 'run-abnormal-old-404',
+      workOrderId: 'WO-100',
+      commandId: '',
+      action: 'restart',
+      actorId: lease.workerActorId,
+      data: { run_id: 'run-abnormal-old-404', worker_suffix: 'W1' },
+    })
+    expect(d.controller.getOutageReport().degraded).toBe(false)
+    expect(OpsWorkOrderController.isTOrgOutageError(new OpsApiError(404, 'not_found', 'old'))).toBe(false)
+    expect(OpsWorkOrderController.isTOrgOutageError(new OpsApiError(503, 'unavailable', 't down'))).toBe(true)
+
+    // 4. Now send a fresh REAL T `@` mention -> MUST wake the active Worker IMMEDIATELY despite all pending receipts & old rounds!
+    const trig = await realT.ctrl({
+      action: 'trigger',
+      work_order_id: 'WO-100',
+      agent_id: lease.agentId,
+      trigger_action: 'mention',
+      event_ref: 'evt_wake_despite_old_receipts',
+      text: '@W1 请立刻响应最新指令',
+    })
+    expect([200, 202]).toContain(trig.status)
+    const polled = await wClient.pollEvents({ afterId: 0, limit: 10 })
+    const mEv = (polled.events ?? []).find(e => e.type === 'agent.mentioned')!
+    expect(mEv).toBeDefined()
+
+    await d.controller.handleDirectedOrgEvent(disp.instanceKey, {
+      seqId: mEv.id,
+      event: mEv.type,
+      eventId: mEv.event_id,
+      hubInstanceId: '',
+      envScope: 'prod',
+      runId: lease.runId,
+      workOrderId: 'WO-100',
+      commandId: '',
+      action: 'mentioned',
+      instanceId: lease.instanceId,
+      taskRef: mEv.task_ref,
+      taskRevision: mEv.revision,
+      triggerReason: mEv.trigger_reason,
+      data: { ...mEv },
+    })
+
+    // Worker woke cleanly! Stale old-round inbox task expired; old-round pending ACK cleaned on retry; zero T outage!
+    expect(d.started).toEqual([disp.ticketId])
+    expect(d.workerMcp.getInboxTask(disp.instanceKey, 'tsk_stale_old_run', 1)?.state).toBe('expired')
+    expect(d.leases.getByInstanceKey(disp.instanceKey)?.activeTaskRef).toBe(mEv.task_ref)
+    await d.controller.retryPendingControlAcks(disp.instanceKey)
+    expect(d.controller.getPendingControlAcks(disp.instanceKey)).toHaveLength(0)
+    expect(d.controller.getOutageReport().degraded).toBe(false)
+    d.assertZeroDirectMCalls()
+  })
 })
