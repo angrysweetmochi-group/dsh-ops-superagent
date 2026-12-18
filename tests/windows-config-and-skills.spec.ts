@@ -439,8 +439,9 @@ describe('Task 5: 16 native ops/F2 Worker tools, external MCP/Skill pass-through
         kbSubmittedCalls.push({ woId, ticketId, cleanupDir })
       },
     }, ticket)
-    expect(tools).toHaveLength(35)
+    expect(tools).toHaveLength(36)
     const byName = new Map(tools.map(t => [t.name, t]))
+    expect(byName.has('ops_reply_progress')).toBe(true)
     for (const onDemandTool of ['ops_list_messages', 'ops_list_files', 'ops_checklist_items_list', 'ops_plan_items_list', 'ops_get_worker_context']) {
       expect(byName.has(onDemandTool)).toBe(true)
     }
@@ -558,6 +559,10 @@ describe('Task 5: 16 native ops/F2 Worker tools, external MCP/Skill pass-through
     // Switch to kb_summary mode: F2, ops_post_message, Checklist & Plan writes must be blocked, while submit_knowledge_summary uploads real snapshotEvents
     // and defers workspace cleanup via callback (never deleting cwd mid-turn)
     await leases.ensureKbSummaryLease('WO-20261214-010', 't-10')
+    const kbTools = opsWorkerTools({ leases, workerMcp, archiver, stateDir: dir, cleanupWorkspaceOnClose: () => true }, ticket)
+    expect(kbTools.some(t => t.name === 'ops_reply_progress')).toBe(false)
+    await expect(byName.get('ops_reply_progress')!.execute({ message: 'should block in kb_summary' }, execCtx))
+      .rejects.toThrow(/kb_summary_readonly_mode/)
     await expect(byName.get('ops_post_message')!.execute({ text: 'should block' }, execCtx))
       .rejects.toThrow(/kb_summary_readonly_mode/)
     await expect(byName.get('f2_machine_get_access')!.execute({ division_version: 2 }, execCtx))

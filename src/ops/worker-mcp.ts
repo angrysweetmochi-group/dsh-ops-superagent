@@ -909,6 +909,15 @@ export function normalizeOperationStatus(
     return { status: 'succeeded', stopPolling: true, inProgress: false, ...(reasonStr ? { reason: reasonStr } : {}), ...base }
   }
 
+  // T `ops_reply_progress` returns `{ ok: true, chat_posted, progress_updated, throttled, non_terminal: true }` without a `status` field.
+  if (
+    opts.tool === 'ops_reply_progress'
+    && raw.ok === true
+    && (raw.chat_posted !== undefined || raw.throttled !== undefined || raw.progress_updated !== undefined)
+  ) {
+    return { status: 'succeeded', stopPolling: true, inProgress: false, ...(reasonStr ? { reason: reasonStr } : {}), ...base }
+  }
+
   // Missing or unrecognized status (including `{"ok":true}` without status or bare `job_id`): mark `unknown`!
   return {
     status: 'unknown',

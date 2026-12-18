@@ -356,6 +356,7 @@ const NATIVE_OPS_TOOL_NAMES = new Set([
   'ops_archive_context',
   'ops_submit_knowledge_summary',
   'ops_post_message',
+  'ops_reply_progress',
   'ops_report_work',
   'ops_report_progress',
   'ops_upload_artifact',
@@ -1034,6 +1035,54 @@ export function opsWorkerTools(host: OpsWorkerToolsHost, ticket: Ticket): Tool[]
             signal,
             { strictUnified: true },
           )
+        } catch (error) {
+          return await handleToolControlError(host, lease, error, signal)
+        }
+      },
+    }),
+
+    tool({
+      name: 'ops_reply_progress',
+      description: '轮次执行中向工单对话流发送大白话进度回复并同步刷新心跳与侧边栏进度条（严格非终态，不会结束当前任务或关闭 run，不能替代 ops_finish_task；服务端内置 60 秒软节流与 5 分钟同文去重，返回 throttled=true 时只需继续执行任务，切勿报错、重试刷屏或切回 waiting）。适用于预计耗时超过 2~3 分钟的操作前、阶段里程碑/卡点发现时，或连续执行超过 3~5 分钟未向工单发言时。',
+      schema: z.object({
+        message: z.string().trim().min(1).max(2000).describe('向工单对话流发送的进度说明（1~2000 字符；面向现场操作员默认用通俗大白话说明正在做什么/发现什么/卡在哪里）'),
+        stage: z.enum(['working', 'waiting_tool', 'waiting_approval', 'retrying', 'blocked']).optional().describe('可选阶段标签（默认 working；非 working 时服务端自动加简洁标签）'),
+        step: z.number().int().min(0).max(1000).optional().describe('可选当前步数（0~1000 整数）'),
+        total: z.number().int().min(1).max(1000).optional().describe('可选总步数（1~1000 整数）'),
+        next_step: z.string().trim().max(400).optional().describe('可选下一步计划（≤400 字符，非空时自动追加在消息末尾）'),
+        request_id: z.string().trim().min(1).max(128).optional().describe('可选幂等请求 ID（≤128 字符，重试时沿用原号防重发）'),
+      }).strict(),
+      execute: async (args, signal) => {
+        const lease = requireLease(host, ticketId, woId)
+        assertActiveWorkRun(lease, '发送轮次内进度回复')
+        const instKey = leaseKeyOf(lease)
+        const payload: {
+          message: string
+          stage?: 'working' | 'waiting_tool' | 'waiting_approval' | 'retrying' | 'blocked'
+          step?: number
+          total?: number
+          next_step?: string
+          request_id?: string
+        } = {
+          message: args.message,
+          ...(args.stage !== undefined ? { stage: args.stage } : {}),
+          ...(args.step !== undefined ? { step: args.step } : {}),
+          ...(args.total !== undefined ? { total: args.total } : {}),
+          ...(args.next_step ? { next_step: args.next_step } : {}),
+          ...(args.request_id ? { request_id: args.request_id } : {}),
+        }
+        try {
+          if (lease.protocolMode === 'v1.1' && host.workerMcp && lease.activeTaskRef) {
+            let catalog = host.workerMcp.getCachedCatalog(instKey)
+            if (!catalog) {
+              catalog = await host.workerMcp.refreshCatalog(instKey, { force: true, signal })
+            }
+            if (host.workerMcp.hasOrderCatalogTool(instKey, 'ops_reply_progress')) {
+              return await host.workerMcp.executeOrderAlias(instKey, 'ops_reply_progress', payload, signal)
+            }
+          }
+          // Fallback to T's `/org/work-orders/{wo}/progress-reply` HTTP endpoint (strictly T, zero direct M calls).
+          return await clientForLease(host, lease).replyProgress(woId, payload, signal)
         } catch (error) {
           return await handleToolControlError(host, lease, error, signal)
         }

@@ -1244,6 +1244,25 @@ export class OpsApiClient {
     })
   }
 
+  replyProgress(
+    woId: string,
+    payload: {
+      message: string
+      stage?: 'working' | 'waiting_tool' | 'waiting_approval' | 'retrying' | 'blocked'
+      step?: number
+      total?: number
+      next_step?: string
+      request_id?: string
+    },
+    signal?: AbortSignal,
+  ) {
+    return this.request<Record<string, unknown>>(
+      'POST',
+      `/org/work-orders/${encodeURIComponent(woId)}/progress-reply`,
+      { body: payload, signal },
+    )
+  }
+
   reportHeartbeat(
     runIdOrPayload: string | {
       action_text?: string

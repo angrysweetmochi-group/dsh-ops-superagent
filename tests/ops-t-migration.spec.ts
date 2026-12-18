@@ -1797,4 +1797,119 @@ describe('D -> T Full Work-Order Migration End-to-End against REAL Python Agent 
       d.controller.dispose()
     }
   })
+
+  it('T->D mid-turn progress reply (ops_reply_progress) E2E against REAL Python T: non-terminal chat post, 60s soft-throttle, HTTP idempotent replay, and kb_summary exclusion', async () => {
+    const d = createDHost()
+    try {
+      const disp = await d.controller.ensureDispatchedWorkOrder('WO-100', '长程进度回复实测', '', {
+        workerSuffix: 'W1',
+        allowMultipleInstances: true,
+      })
+      const lease = d.leases.getByInstanceKey(disp.instanceKey)!
+      const wClient = d.leases.clientForInstance(disp.instanceKey)
+      const sig = new AbortController().signal
+
+      // 1. Trigger a mention task so Worker holds an active claimed task on REAL T
+      await realT.ctrl({
+        action: 'trigger',
+        work_order_id: 'WO-100',
+        agent_id: lease.agentId,
+        trigger_action: 'mention',
+        event_ref: 'evt_prog_reply_1',
+        text: '@W1 请批量下载对比这批原图，并中途汇报进展',
+      })
+      const evs = await wClient.pollEvents({ afterId: 0, limit: 20 })
+      const ev = (evs.events ?? []).find(e => e.event_id === 'evt_prog_reply_1')!
+      expect(ev).toBeDefined()
+      await d.controller.handleDirectedOrgEvent(disp.instanceKey, {
+        seqId: ev.id,
+        event: ev.type,
+        eventId: ev.event_id,
+        hubInstanceId: '',
+        envScope: 'prod',
+        runId: lease.runId,
+        workOrderId: 'WO-100',
+        commandId: '',
+        action: 'mentioned',
+        instanceId: lease.instanceId,
+        taskRef: ev.task_ref,
+        taskRevision: ev.revision,
+        triggerReason: ev.trigger_reason,
+        data: { ...ev },
+      })
+      expect(d.leases.getByInstanceKey(disp.instanceKey)!.activeTaskState).toBe('claimed')
+
+      const tools = d.makeTools(disp.ticketId)
+      expect(tools.has('ops_reply_progress')).toBe(true)
+
+      // 2. First `ops_reply_progress` via v1.1 MCP -> posts normal chat message, updates sidebar, keeps task `claimed` (non-terminal!)
+      const r1 = (await tools.get('ops_reply_progress')!.execute({
+        message: '正在下载并核对前两批相机原图',
+        stage: 'working',
+        step: 1,
+        total: 3,
+        next_step: '对比正常图与误报图的亮度差异',
+        request_id: 'prply_e2e_1',
+      }, sig)) as Record<string, unknown>
+      expect(r1.ok).toBe(true)
+      expect(r1.chat_posted).toBe(true)
+      expect(r1.progress_updated).toBe(true)
+      expect(r1.throttled).toBe(false)
+      expect(r1.non_terminal).toBe(true)
+      expect(r1.status).not.toBe('unknown')
+      expect(d.leases.getByInstanceKey(disp.instanceKey)!.activeTaskState).toBe('claimed')
+
+      // Verify REAL T task stays `claimed` (non-terminal!)
+      const remoteMid = await wClient.mcpGetTask('WO-100', lease.runId, { task_ref: ev.task_ref!, revision: ev.revision ?? 1 })
+      expect(String(remoteMid.state ?? '').toLowerCase()).toBe('claimed')
+
+      // 3. Immediate second call within 60s -> soft-throttled (`200 OK`, `throttled: true`, `chat_posted: false`, NO error!)
+      const r2 = (await tools.get('ops_reply_progress')!.execute({
+        message: '继续核对第三批原图',
+        step: 2,
+        total: 3,
+        request_id: 'prply_e2e_2',
+      }, sig)) as Record<string, unknown>
+      expect(r2.ok).toBe(true)
+      expect(r2.throttled).toBe(true)
+      expect(r2.chat_posted).toBe(false)
+      expect(r2.progress_updated).toBe(true)
+      expect(Number(r2.retry_after_sec)).toBeGreaterThan(0)
+      expect(r2.non_terminal).toBe(true)
+      expect(d.leases.getByInstanceKey(disp.instanceKey)!.activeTaskState).toBe('claimed')
+
+      // 4. Direct HTTP `replyProgress` with same `request_id` replays idempotently without throwing or duplicating!
+      const rReplay = await wClient.replyProgress('WO-100', {
+        message: '正在下载并核对前两批相机原图',
+        stage: 'working',
+        step: 1,
+        total: 3,
+        next_step: '对比正常图与误报图的亮度差异',
+        request_id: 'prply_e2e_1',
+      }, sig)
+      expect(rReplay.ok).toBe(true)
+      expect(rReplay.idempotent_replay).toBe(true)
+
+      // 5. Final conclusion via `ops_post_message` + `ops_finish_task(outcome="done")` seals cleanly
+      await tools.get('ops_post_message')!.execute({ text: '已全部核对完毕，建议先清洁光源玻璃后复测。' }, sig)
+      const fin = (await tools.get('ops_finish_task')!.execute({ outcome: 'done', summary: '长程对比完成并已回复' }, sig)) as Record<string, unknown>
+      expect(fin.ok).toBe(true)
+      expect(d.leases.getByInstanceKey(disp.instanceKey)!.activeTaskState).toBe('done')
+
+      // 6. `kb_summary` role MUST NOT expose `ops_reply_progress` and REAL T rejects HTTP `replyProgress` with 403!
+      const kbLease = await d.leases.ensureKbSummaryLease('WO-100', 'tk-kb-prply')
+      const kbTools = opsWorkerTools(
+        { leases: d.leases, workerMcp: d.workerMcp, archiver: d.archiver, stateDir: d.dir, cleanupWorkspaceOnClose: () => false },
+        { id: 'tk-kb-prply', mandate: { basis: { meta: { workOrderId: 'WO-100' } } } } as never,
+      )
+      expect(kbTools.some(t => t.name === 'ops_reply_progress')).toBe(false)
+      await expect(
+        d.leases.clientForInstance(leaseKeyOf(kbLease)).replyProgress('WO-100', { message: 'kb_summary should be rejected' }, sig),
+      ).rejects.toMatchObject({ status: 403 })
+
+      d.assertZeroDirectMCalls()
+    } finally {
+      d.controller.dispose()
+    }
+  })
 })
