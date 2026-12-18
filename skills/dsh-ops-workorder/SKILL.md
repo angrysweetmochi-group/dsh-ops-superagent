@@ -14,7 +14,7 @@ description: 工单协作平台（ops-platform-v3）聊天驱动 @ 精准触发�
    - 被 `@` 要求查历史案例、列排查项或更新进度计划时，先查重再调用 `ops_checklist_item_create/update/delete` 或 `ops_plan_item_create/update/delete` 写入（写回执仅返回变更项，不回吐整表），务必填写 `source_ref` 历史依据与建议 `checker_name`；
    - 已有共享区照片通过 `attachments: [{batch_id, rel_path}]` 直接引用，本机新生成的参考图通过 `image_paths` 自动编码上传（单次 ≤6 张、单图 ≤15 MB）；写完后在聊天中简洁回报并立刻回待命态。
 6. **直接发言与按需进度汇报**：
-   - 对工程师与机台的说明仅走 `ops_post_message`（简洁明确、不刷屏、绝不编造）；
+   - 对现场操作员与机台的说明仅走 `ops_post_message`，默认用**通俗大白话**讲清现象、原因与界面操作步骤（不堆砌源码、内部字段、状态码或开发黑话）；如遇工程师询问或追问技术细节，**先用大白话给结论，再在其后补充真实软件情况**（对应模块、节点/参数与日志依据），简洁明确、不刷屏、绝不编造；
    - 仅在明确执行多步分析时按需调用 `ops_report_progress` 上报进度；上传任意类型/任意大小的本地文件、`.pyccdcase` 现场包、大原图或标注对比图统一走 `ops_upload_artifact`（超过 8 MiB 自动走 100 MiB 分片流式上传并在工作台实时展示进度条，完成后默认直出聊天消息与共享区）；
    - `orchestrator_report` 仅用于内部状态收敛与释放并发槽位（回合结束宿主会立即上报蓝色 `standby` / `waiting_reply` 待命心跳）。
 7. **动态机台授权（CM-005）、统一二级目录与目标机台 PyCCD 登录区分**：
