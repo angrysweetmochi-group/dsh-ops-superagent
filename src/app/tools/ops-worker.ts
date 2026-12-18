@@ -86,6 +86,7 @@ export interface OpsWorkerToolsHost {
   cleanupWorkspaceOnClose(): boolean
   largeFileThresholdBytes?: () => number
   onKnowledgeSummarySubmitted?: (woId: string, ticketId: string, cleanupDir?: string) => void | Promise<void>
+  onWorkerChatSpoken?: (ticketId: string, kind: 'reply_progress' | 'post_message') => void
 }
 
 const HALTED_LEASE_STATUSES = new Set(['paused', 'stopped', 'revoked', 'completed'])
@@ -1008,7 +1009,7 @@ export function opsWorkerTools(host: OpsWorkerToolsHost, ticket: Ticket): Tool[]
             // preserving idempotent `event_id` = `request_id`; otherwise use `ops_post_message` in `boundary_order` / `order`.
             if (host.workerMcp.hasOrderCatalogTool(instKey, 'ops_report_work')) {
               try {
-                return await host.workerMcp.executeOrderAlias(
+                const res = await host.workerMcp.executeOrderAlias(
                   instKey,
                   'ops_report_work',
                   {
@@ -1018,6 +1019,8 @@ export function opsWorkerTools(host: OpsWorkerToolsHost, ticket: Ticket): Tool[]
                   },
                   signal,
                 )
+                host.onWorkerChatSpoken?.(ticketId, 'post_message')
+                return res
               } catch (err) {
                 // Only fall over to T's `ops_post_message` MCP tool when M boundary client is unconfigured (never direct M!)
                 if (!(err instanceof OpsApiError && err.status === 503 && host.workerMcp.hasOrderCatalogTool(instKey, 'ops_post_message'))) {
@@ -1026,7 +1029,7 @@ export function opsWorkerTools(host: OpsWorkerToolsHost, ticket: Ticket): Tool[]
               }
             }
           }
-          return await executeOrderActionSinglePath(
+          const res = await executeOrderActionSinglePath(
             host,
             lease,
             'ops_post_message',
@@ -1035,6 +1038,8 @@ export function opsWorkerTools(host: OpsWorkerToolsHost, ticket: Ticket): Tool[]
             signal,
             { strictUnified: true },
           )
+          host.onWorkerChatSpoken?.(ticketId, 'post_message')
+          return res
         } catch (error) {
           return await handleToolControlError(host, lease, error, signal)
         }
@@ -1072,17 +1077,22 @@ export function opsWorkerTools(host: OpsWorkerToolsHost, ticket: Ticket): Tool[]
           ...(args.request_id ? { request_id: args.request_id } : {}),
         }
         try {
+          let res: Record<string, unknown>
           if (lease.protocolMode === 'v1.1' && host.workerMcp && lease.activeTaskRef) {
             let catalog = host.workerMcp.getCachedCatalog(instKey)
             if (!catalog) {
               catalog = await host.workerMcp.refreshCatalog(instKey, { force: true, signal })
             }
             if (host.workerMcp.hasOrderCatalogTool(instKey, 'ops_reply_progress')) {
-              return await host.workerMcp.executeOrderAlias(instKey, 'ops_reply_progress', payload, signal)
+              res = await host.workerMcp.executeOrderAlias(instKey, 'ops_reply_progress', payload, signal) as Record<string, unknown>
+              if (res?.chat_posted !== false) host.onWorkerChatSpoken?.(ticketId, 'reply_progress')
+              return res
             }
           }
           // Fallback to T's `/org/work-orders/{wo}/progress-reply` HTTP endpoint (strictly T, zero direct M calls).
-          return await clientForLease(host, lease).replyProgress(woId, payload, signal)
+          res = await clientForLease(host, lease).replyProgress(woId, payload, signal)
+          if (res?.chat_posted !== false) host.onWorkerChatSpoken?.(ticketId, 'reply_progress')
+          return res
         } catch (error) {
           return await handleToolControlError(host, lease, error, signal)
         }

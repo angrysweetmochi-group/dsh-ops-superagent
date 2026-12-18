@@ -63,8 +63,101 @@ export const OpsSourceConfigSchema = z.object({
 export type OpsSourceConfig = z.infer<typeof OpsSourceConfigSchema>
 
 const HEARTBEAT_INTERVAL_MS = 45_000
+const AUTO_PROGRESS_FIRST_SILENCE_MS = 90_000
+const AUTO_PROGRESS_REPEAT_SILENCE_MS = 120_000
+const AUTO_PROGRESS_LONG_STEP_MS = 90_000
 const BUSY_RETRY_DELAYS_MS = [5_000, 10_000, 20_000] as const
 const MAX_BUSY_RETRY_ATTEMPTS = 6
+
+const BOOKKEEPING_TOOLS = new Set([
+  'orchestrator_report',
+  'ops_report_progress',
+  'ops_finish_task',
+  'ops_get_run_state',
+  'ops_ack_control',
+])
+
+/**
+ * Translates an internal Worker/Subagent tool invocation into a plain-language Chinese (`大白话`)
+ * activity description safe to display to on-site operators (never leaks file paths, commands, or tokens).
+ */
+export function describeWorkerToolActivityPlain(
+  toolName: string,
+  args?: unknown,
+): { label: string; stage: 'working' | 'waiting_tool' | 'retrying' } | null {
+  const name = String(toolName ?? '').trim().toLowerCase()
+  if (!name || BOOKKEEPING_TOOLS.has(name)) return null
+  const rec = args && typeof args === 'object' && !Array.isArray(args)
+    ? (args as Record<string, unknown>)
+    : undefined
+  if (name === 'ops_get_work_order' || name === 'ops_list_messages' || name === 'ops_list_files' || name === 'ops_get_worker_context') {
+    return { label: '查阅工单记录和附件清单', stage: 'working' }
+  }
+  if (name === 'ops_download_file') {
+    return { label: '拉取工单里的现场文件与图片', stage: 'waiting_tool' }
+  }
+  if (name === 'ops_upload_artifact') {
+    return { label: '向工单上传分析结果和附图', stage: 'working' }
+  }
+  if (name.startsWith('ops_checklist_item') || name.startsWith('ops_plan_item') || name === 'ops_update_summary') {
+    return { label: '更新工单排查清单和处理计划', stage: 'working' }
+  }
+  if (
+    name === 'ops_list_order_machines'
+    || name === 'ops_hub_catalog'
+    || name === 'ops_hub_describe'
+    || name === 'f2_machine_get_access'
+    || name === 'f2_machine_list_software'
+    || name === 'f2_machine_search_tools'
+    || name === 'f2_machine_describe_tool'
+  ) {
+    return { label: '核对目标机台状态和可用检查项', stage: 'working' }
+  }
+  if (name === 'ops_hub_execute' || name === 'f2_machine_call_tool') {
+    const innerTool = String(rec?.tool ?? '').trim().toLowerCase()
+    if (innerTool.includes('capture')) return { label: '采集目标机台现场截图', stage: 'waiting_tool' }
+    if (innerTool.includes('upload')) return { label: '从目标机台回传现场资料到工单', stage: 'waiting_tool' }
+    if (innerTool.startsWith('flow.') || innerTool.includes('flow')) return { label: '核对目标机台 PyCCD 流程配置', stage: 'waiting_tool' }
+    if (innerTool.startsWith('page.') || innerTool.startsWith('ui.') || innerTool.startsWith('app.') || innerTool.startsWith('settings.')) {
+      return { label: '查看目标机台运行状态与页面信息', stage: 'waiting_tool' }
+    }
+    return { label: '执行目标机台只读检查', stage: 'waiting_tool' }
+  }
+  if (name === 'ops_lookup_operation' || name === 'f2_machine_read_job_result') {
+    return { label: '等待并核对目标机台返回结果', stage: 'waiting_tool' }
+  }
+  if (name.includes('knowledge') || name === 'skill_search' || name === 'skill_read' || name === 'skill_list') {
+    return { label: '查阅 PyCCD 知识库核对软件功能', stage: 'working' }
+  }
+  if (name.includes('pyccd') || name.includes('flow')) {
+    return { label: '核对 PyCCD 流程图与节点配置', stage: 'working' }
+  }
+  if (name === 'pwsh' || name === 'bash' || name === 'shell' || name === 'run_command') {
+    return { label: '在本机分析现场日志与图像数据', stage: 'working' }
+  }
+  if (name === 'subagent' || name === 'delegation') {
+    return { label: '并行深入分析现场数据', stage: 'working' }
+  }
+  if (name.includes('read') || name.includes('search') || name.includes('grep') || name.includes('list') || name.includes('glob')) {
+    return { label: '查阅本地文件与数据', stage: 'working' }
+  }
+  return { label: '继续核查当前问题', stage: 'working' }
+}
+
+interface ActiveTurnProgressState {
+  startedAtMs: number
+  lastChatSpokenAtMs: number
+  lastActivityAtMs: number
+  lastAutoChatAtMs: number
+  autoChatCount: number
+  toolCount: number
+  currentLabel: string
+  currentStage: 'working' | 'waiting_tool' | 'retrying'
+  currentStartedAtMs: number
+  recentLabels: string[]
+  retryCount: number
+  inFlightAutoReply: boolean
+}
 
 /** Client-side defense matching `ops-api/v3_db.py:is_platform_bug_order_row`. */
 export function isPlatformBugOrder(row: Record<string, unknown>): boolean {
@@ -324,6 +417,12 @@ export interface OpsControllerHost {
   killResidualJobs(ticketId: string): Promise<void>
   /** Optional override for `409/429 busy` backoff retry schedule (defaults to `[5000, 10000, 20000]` ms). */
   busyRetryDelaysMs?: readonly number[]
+  /** Optional silence threshold (ms) before the first host auto progress reply during a long turn (default 90s). */
+  autoProgressFirstSilenceMs?: number
+  /** Optional silence threshold (ms) between subsequent host auto progress replies during a long turn (default 120s). */
+  autoProgressRepeatSilenceMs?: number
+  /** Optional clock provider for deterministic tests (defaults to `Date.now`). */
+  nowMs?: () => number
   logger?: { info(msg: string, ...args: unknown[]): void; warn(msg: string, ...args: unknown[]): void }
 }
 
@@ -367,6 +466,7 @@ export class OpsWorkOrderController {
   private readonly inflightDispatches = new Set<string>()
   private readonly instanceLocks = new Map<string, Promise<unknown>>()
   private readonly busyRetryState = new Map<string, { timer?: ReturnType<typeof setTimeout>; attempts: number }>()
+  private readonly turnProgress = new Map<string, ActiveTurnProgressState>()
   private masterCatchupInFlight?: Promise<MasterCatchupResult>
   private masterCatchupNeedsRescan = false
   private masterCatchupStalledUntil = 0
@@ -612,6 +712,7 @@ export class OpsWorkOrderController {
 
   /** Cancels any pending busy-recovery retry timers held by this controller. */
   dispose(): void {
+    this.turnProgress.clear()
     for (const keyName of [...this.busyRetryState.keys()]) {
       this.clearBusyRetry(keyName)
     }
@@ -2547,10 +2648,197 @@ export class OpsWorkOrderController {
     return this.sendHeartbeatByKey(leaseKeyOf(lease), actionText, toolName, targetName, signal, activity)
   }
 
+  private nowTimestampMs(): number {
+    return this.host.nowMs ? this.host.nowMs() : Date.now()
+  }
+
+  private ensureTurnProgress(ticketId: string, nowMs = this.nowTimestampMs()): ActiveTurnProgressState {
+    let state = this.turnProgress.get(ticketId)
+    if (!state) {
+      state = {
+        startedAtMs: nowMs,
+        lastChatSpokenAtMs: nowMs,
+        lastActivityAtMs: nowMs,
+        lastAutoChatAtMs: 0,
+        autoChatCount: 0,
+        toolCount: 0,
+        currentLabel: '梳理问题并准备排查',
+        currentStage: 'working',
+        currentStartedAtMs: nowMs,
+        recentLabels: [],
+        retryCount: 0,
+        inFlightAutoReply: false,
+      }
+      this.turnProgress.set(ticketId, state)
+    }
+    return state
+  }
+
+  /** Tracks DSH session turn lifecycle events so long-running Workers expose dynamic live progress. */
+  recordWorkerTurnEvent(ticketId: string, eventType: string, _data?: Record<string, unknown>): void {
+    const nowMs = this.nowTimestampMs()
+    if (eventType === 'turn/start') {
+      this.turnProgress.set(ticketId, {
+        startedAtMs: nowMs,
+        lastChatSpokenAtMs: nowMs,
+        lastActivityAtMs: nowMs,
+        lastAutoChatAtMs: 0,
+        autoChatCount: 0,
+        toolCount: 0,
+        currentLabel: '梳理问题并准备排查',
+        currentStage: 'working',
+        currentStartedAtMs: nowMs,
+        recentLabels: [],
+        retryCount: 0,
+        inFlightAutoReply: false,
+      })
+      return
+    }
+    if (eventType === 'turn/end') {
+      this.turnProgress.delete(ticketId)
+      return
+    }
+    const state = this.ensureTurnProgress(ticketId, nowMs)
+    state.lastActivityAtMs = nowMs
+    if (eventType === 'llm/retry') {
+      state.retryCount += 1
+      state.currentStage = 'retrying'
+      state.currentLabel = '等待模型响应重试，任务未中断'
+      state.currentStartedAtMs = nowMs
+    } else if (eventType === 'step/start' && state.currentStage === 'retrying') {
+      state.currentStage = 'working'
+      state.currentLabel = '整理分析结果并继续下一步'
+      state.currentStartedAtMs = nowMs
+    }
+  }
+
+  /** Tracks each live tool invocation on a Worker (or its subagent) in plain Chinese for dynamic progress updates. */
+  recordWorkerToolActivity(ticketId: string, toolName: string, args?: unknown): void {
+    const nowMs = this.nowTimestampMs()
+    const state = this.ensureTurnProgress(ticketId, nowMs)
+    state.lastActivityAtMs = nowMs
+    const lower = String(toolName ?? '').trim().toLowerCase()
+    if (lower === 'ops_post_message' || lower === 'ops_reply_progress') {
+      return
+    }
+    const activity = describeWorkerToolActivityPlain(toolName, args)
+    if (!activity) return
+    state.toolCount += 1
+    if (state.currentLabel && state.currentLabel !== activity.label && state.currentLabel !== '梳理问题并准备排查') {
+      const filtered = state.recentLabels.filter(l => l !== state.currentLabel)
+      filtered.push(state.currentLabel)
+      state.recentLabels = filtered.slice(-3)
+    }
+    if (state.currentLabel !== activity.label) {
+      state.currentStartedAtMs = nowMs
+    }
+    state.currentLabel = activity.label
+    state.currentStage = activity.stage
+  }
+
+  /** Records that the model itself just posted a progress update or reply to chat, suppressing redundant host updates. */
+  recordWorkerChatSpoken(ticketId: string, _kind: 'reply_progress' | 'post_message'): void {
+    const nowMs = this.nowTimestampMs()
+    const state = this.ensureTurnProgress(ticketId, nowMs)
+    state.lastChatSpokenAtMs = nowMs
+    state.lastActivityAtMs = nowMs
+  }
+
+  /** Formats a live plain-language sidebar status text reflecting what the running Worker is doing right now. */
+  formatLiveSidebarAction(ticketId: string): string {
+    const nowMs = this.nowTimestampMs()
+    const state = this.turnProgress.get(ticketId)
+    if (!state) return 'DSH Worker 正在响应指令'
+    const elapsedMin = Math.max(1, Math.round((nowMs - state.startedAtMs) / 60_000))
+    const stepPart = state.toolCount > 0 ? `，已执行 ${state.toolCount} 步` : ''
+    const durPart = nowMs - state.startedAtMs >= 45_000 ? `（已持续约 ${elapsedMin} 分钟${stepPart}）` : (stepPart ? `（已执行 ${state.toolCount} 步）` : '')
+    return `正在${state.currentLabel}${durPart}`
+  }
+
   /**
-   * Sends periodic liveness heartbeats (45s cadence < 120s server threshold):
+   * Automatically posts a dynamic plain-language progress reply via T's non-terminal `ops_reply_progress`
+   * endpoint if a Worker turn runs for a long time without speaking in chat.
+   * Yields completely whenever the model itself has spoken recently; zero messages on short (<90s) tasks.
+   */
+  async maybeSendDynamicProgressReply(lease: PersistedWorkerLease, signal?: AbortSignal): Promise<boolean> {
+    if (
+      lease.workerRole !== 'worker'
+      || lease.status !== 'active'
+      || !lease.ticketId
+      || !lease.runId
+      || !lease.workerToken
+      || lease.activeTaskState === 'waiting_approval'
+      || !this.host.isTurnRunning(lease.ticketId)
+    ) {
+      return false
+    }
+    const ticketId = lease.ticketId
+    const nowMs = this.nowTimestampMs()
+    const state = this.ensureTurnProgress(ticketId, nowMs)
+    if (state.inFlightAutoReply) return false
+
+    const firstThreshold = this.host.autoProgressFirstSilenceMs ?? AUTO_PROGRESS_FIRST_SILENCE_MS
+    const repeatThreshold = this.host.autoProgressRepeatSilenceMs ?? AUTO_PROGRESS_REPEAT_SILENCE_MS
+    const silenceMs = nowMs - state.lastChatSpokenAtMs
+    const threshold = state.autoChatCount === 0 ? firstThreshold : repeatThreshold
+    if (silenceMs < threshold) return false
+
+    const elapsedMin = Math.max(1, Math.round((nowMs - state.startedAtMs) / 60_000))
+    const stepWaitMs = nowMs - state.currentStartedAtMs
+    const prevDone = state.recentLabels.at(-1)
+    let message: string
+    if (state.currentStage === 'retrying') {
+      message = `仍在处理中（已用时约 ${elapsedMin} 分钟）：当前正在${state.currentLabel}，恢复后会立刻继续排查并同步。`
+    } else if (state.toolCount === 0) {
+      message = `正在梳理问题与核查思路（已用时约 ${elapsedMin} 分钟），整理好后会马上同步进展或结论。`
+    } else if (stepWaitMs >= AUTO_PROGRESS_LONG_STEP_MS) {
+      const waitMin = Math.max(1, Math.round(stepWaitMs / 60_000))
+      message = `当前仍在等待这一步完成（已用时约 ${elapsedMin} 分钟，已执行 ${state.toolCount} 步检查）：正在${state.currentLabel}（本步已持续约 ${waitMin} 分钟），结果回来后会立刻继续分析并同步。`
+    } else if (prevDone && prevDone !== state.currentLabel) {
+      message = `仍在持续排查中（已用时约 ${elapsedMin} 分钟，已执行 ${state.toolCount} 步检查）：刚完成${prevDone}，当前正在${state.currentLabel}，有阶段结果会继续同步。`
+    } else {
+      message = `仍在持续排查中（已用时约 ${elapsedMin} 分钟，已执行 ${state.toolCount} 步检查）：当前正在${state.currentLabel}，有阶段结果会继续同步。`
+    }
+
+    const instKey = leaseKeyOf(lease)
+    const reqId = `prply_auto_${lease.instanceId || lease.leaseId}_${state.startedAtMs}_${state.autoChatCount + 1}`.slice(0, 128)
+    state.inFlightAutoReply = true
+    try {
+      const res = await this.host.leases.clientForInstance(instKey).replyProgress(
+        lease.woId,
+        {
+          message,
+          stage: state.currentStage,
+          ...(state.toolCount > 0 ? { step: Math.min(state.toolCount, 1000) } : {}),
+          request_id: reqId,
+        },
+        signal,
+      )
+      if (res && res.ok === true) {
+        state.lastAutoChatAtMs = nowMs
+        if (res.chat_posted !== false) {
+          state.lastChatSpokenAtMs = nowMs
+          state.autoChatCount += 1
+          return true
+        }
+        // Soft-throttled (`throttled: true`): back off quietly without throwing or disrupting the active turn.
+        const retrySec = Number(res.retry_after_sec ?? 0)
+        if (Number.isFinite(retrySec) && retrySec > 0) {
+          state.lastChatSpokenAtMs = Math.max(state.lastChatSpokenAtMs, nowMs - threshold + retrySec * 1000)
+        }
+      }
+      return false
+    } catch {
+      return false
+    } finally {
+      state.inFlightAutoReply = false
+    }
+  }
+
+  /** Sends periodic liveness heartbeats (45s cadence < 120s server threshold):
    * - 1 organization controller heartbeat (`POST /org/heartbeat`)
    * - 1 independent heartbeat per active Worker instance (`POST /org/heartbeat` with its own `worker_token`)
+   * - Dynamic live sidebar status & long-task automatic chat progress fallback via T `ops_reply_progress`
    * Preserves control heartbeats while standby or `waiting_approval` WITHOUT spinning up model inference or F2 renewals.
    */
   async sendActiveHeartbeats(signal?: AbortSignal): Promise<number> {
@@ -2571,8 +2859,8 @@ export class OpsWorkOrderController {
       if (lease.workerRole !== 'worker' || lease.status !== 'active' || !lease.runId || !lease.workerToken) continue
       const instKey = leaseKeyOf(lease)
       const running = Boolean(lease.ticketId && this.host.isTurnRunning(lease.ticketId))
-      const idleActivity = running
-        ? { activityState: 'working' as const, waitingFor: '', actionText: 'DSH Worker 正在响应指令' }
+      const idleActivity = running && lease.ticketId
+        ? { activityState: 'working' as const, waitingFor: '', actionText: this.formatLiveSidebarAction(lease.ticketId) }
         : resolveIdleHeartbeatActivity(lease.ticketId ? this.host.store.tickets.get(lease.ticketId) : undefined, lease)
       const ok = await this.sendHeartbeatByKey(
         instKey,
@@ -2583,6 +2871,9 @@ export class OpsWorkOrderController {
         { activityState: idleActivity.activityState, waitingFor: idleActivity.waitingFor },
       )
       if (ok) sent++
+      if (running) {
+        await this.maybeSendDynamicProgressReply(lease, signal).catch(() => false)
+      }
     }
     return sent
   }
@@ -2843,6 +3134,7 @@ export class OpsWorkOrderController {
    * Bound strictly to `ticketId -> instanceKey` so sibling Workers never interfere.
    */
   async handleWorkerIdle(ticketId: string, signal?: AbortSignal): Promise<void> {
+    this.turnProgress.delete(ticketId)
     const lease = this.host.leases.getByTicket(ticketId)
     const woId = lease?.woId ?? this.host.leases.woIdFor(ticketId)
     if (!woId) return

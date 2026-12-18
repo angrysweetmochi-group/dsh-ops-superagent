@@ -167,6 +167,12 @@ export class Runtime extends Service implements SourceHost {
         closing: () => this.closing(),
         environment,
         tools: (agent, ticket) => ticket ? executorTools(this.toolHost, ticket) : mainTools(this.toolHost, agent),
+        onWorkerToolActivity: (ticketId, toolName, args) => {
+          this.opsController?.recordWorkerToolActivity(ticketId, toolName, args)
+        },
+        onWorkerTurnEvent: (ticketId, eventType, data) => {
+          this.opsController?.recordWorkerTurnEvent(ticketId, eventType, data)
+        },
       })
       const policyChanged: EngineForSettings['policyChanged'] = (from, to, eff) => { this.engine.policyChanged(from, to, eff) }
       this.settings = new Settings({
@@ -302,6 +308,9 @@ export class Runtime extends Service implements SourceHost {
           },
           onKnowledgeSummarySubmitted: (woId, ticketId, cleanupDir) => {
             return this.opsController.markArchiveJobCompleted(woId, cleanupDir, ticketId)
+          },
+          onWorkerChatSpoken: (ticketId, kind) => {
+            this.opsController.recordWorkerChatSpoken(ticketId, kind)
           },
         },
         requestPass: () => { passes.request() },

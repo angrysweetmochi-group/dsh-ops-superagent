@@ -33,7 +33,7 @@ import { OpsApiClient, OpsApiError, type ControlEventEnvelope } from '../src/ops
 import { ContextArchiver } from '../src/ops/context-archive.ts'
 import { WorkerLeaseManager, leaseKeyOf } from '../src/ops/leases.ts'
 import { WorkerMcpSessionManager } from '../src/ops/worker-mcp.ts'
-import { OpsWorkOrderController, type OpsSourceConfig } from '../src/sources/ops.ts'
+import { OpsWorkOrderController, describeWorkerToolActivityPlain, type OpsSourceConfig } from '../src/sources/ops.ts'
 
 const PERSONAL_ASSISTANT_DIR = resolve(process.cwd(), '..', 'personal-assistant')
 
@@ -393,7 +393,10 @@ describe('D -> T Full Work-Order Migration End-to-End against REAL Python Agent 
     await realT?.stop()
   })
 
-  function createDHost() {
+  function createDHost(opts: {
+    isTurnRunning?: (ticketId: string) => boolean
+    nowMs?: () => number
+  } = {}) {
     const dir = mkdtempSync(join(tmpdir(), 'dsh-real-t-d-'))
     const skillsDir = join(dir, 'skills')
     mkdirSync(skillsDir, { recursive: true })
@@ -466,9 +469,10 @@ describe('D -> T Full Work-Order Migration End-to-End against REAL Python Agent 
       archiver,
       masterClient: () => masterClient,
       config: () => cfg,
-      isTurnRunning: () => false,
+      isTurnRunning: ticketId => opts.isTurnRunning ? opts.isTurnRunning(ticketId) : false,
       haltWorkerTurn: async (ticketId, reason) => { halted.push({ ticketId, reason }) },
       killResidualJobs: async () => {},
+      ...(opts.nowMs ? { nowMs: opts.nowMs } : {}),
     })
 
     const makeTools = (ticketId: string) => {
@@ -479,6 +483,7 @@ describe('D -> T Full Work-Order Migration End-to-End against REAL Python Agent 
         archiver,
         stateDir: dir,
         cleanupWorkspaceOnClose: () => false,
+        onWorkerChatSpoken: (tkId, kind) => controller.recordWorkerChatSpoken(tkId, kind),
       }, ticket).map(t => [t.name, t]))
     }
 
@@ -1906,6 +1911,101 @@ describe('D -> T Full Work-Order Migration End-to-End against REAL Python Agent 
       await expect(
         d.leases.clientForInstance(leaseKeyOf(kbLease)).replyProgress('WO-100', { message: 'kb_summary should be rejected' }, sig),
       ).rejects.toMatchObject({ status: 403 })
+
+      d.assertZeroDirectMCalls()
+    } finally {
+      d.controller.dispose()
+    }
+  })
+
+  it('Host dynamic long-task progress tracker: updates live sidebar heartbeat, auto-posts plain-language chat progress on silence >= 90s via REAL T, yields when model speaks, and stays silent on short/idle/kb_summary', async () => {
+    // Verify plain-language translator covers PyCCD KB, machine capture, local analysis, and hides bookkeeping tools
+    expect(describeWorkerToolActivityPlain('skill_search')).toEqual({ label: '查阅 PyCCD 知识库核对软件功能', stage: 'working' })
+    expect(describeWorkerToolActivityPlain('ops_hub_execute', { tool: 'ui.capture' })).toEqual({ label: '采集目标机台现场截图', stage: 'waiting_tool' })
+    expect(describeWorkerToolActivityPlain('pwsh', { command: 'secret_cmd' })).toEqual({ label: '在本机分析现场日志与图像数据', stage: 'working' })
+    expect(describeWorkerToolActivityPlain('orchestrator_report')).toBeNull()
+
+    let fakeNow = 1_760_000_000_000
+    let turnActive = true
+    const d = createDHost({
+      isTurnRunning: () => turnActive,
+      nowMs: () => fakeNow,
+    })
+    try {
+      const disp = await d.controller.ensureDispatchedWorkOrder('WO-200', '长任务动态进度汇报实测', '', {
+        workerSuffix: 'W1',
+        allowMultipleInstances: true,
+      })
+      const lease = d.leases.getByInstanceKey(disp.instanceKey)!
+      const wClient = d.leases.clientForInstance(disp.instanceKey)
+      const sig = new AbortController().signal
+
+      await realT.ctrl({
+        action: 'trigger',
+        work_order_id: 'WO-200',
+        agent_id: lease.agentId,
+        trigger_action: 'mention',
+        event_ref: 'evt_dyn_prog_1',
+        text: '@W1 请排查 WO-200 长时间批量检测误报问题',
+      })
+      const evs = await wClient.pollEvents({ afterId: 0, limit: 20 })
+      const ev = (evs.events ?? []).find(e => e.event_id === 'evt_dyn_prog_1')!
+      expect(ev).toBeDefined()
+      await d.controller.handleDirectedOrgEvent(disp.instanceKey, {
+        seqId: ev.id,
+        event: ev.type,
+        eventId: ev.event_id,
+        hubInstanceId: '',
+        envScope: 'prod',
+        runId: lease.runId,
+        workOrderId: 'WO-200',
+        commandId: '',
+        action: 'mentioned',
+        instanceId: lease.instanceId,
+        taskRef: ev.task_ref,
+        taskRevision: ev.revision,
+        triggerReason: ev.trigger_reason,
+        data: { ...ev },
+      })
+
+      // 1. Turn starts and performs early tool steps (< 90s): live sidebar reflects real activity, 0 auto-chat messages!
+      d.controller.recordWorkerTurnEvent(disp.ticketId, 'turn/start')
+      d.controller.recordWorkerToolActivity(disp.ticketId, 'ops_get_work_order', {})
+      d.controller.recordWorkerToolActivity(disp.ticketId, 'skill_search', { query: 'PyCCD 滤光' })
+      fakeNow += 45_000
+      expect(d.controller.formatLiveSidebarAction(disp.ticketId)).toContain('查阅 PyCCD 知识库核对软件功能')
+      const progressReqsBefore = d.requestedUrls.filter(r => r.url.includes('/progress-reply')).length
+      await d.controller.sendActiveHeartbeats(sig)
+      expect(d.requestedUrls.filter(r => r.url.includes('/progress-reply')).length).toBe(progressReqsBefore)
+
+      // 2. Worker switches to capturing machine screenshot and stays silent >= 90s -> host auto-posts dynamic plain-language progress!
+      d.controller.recordWorkerToolActivity(disp.ticketId, 'ops_hub_execute', { tool: 'ui.capture' })
+      fakeNow += 50_000 // total 95s since turn start
+      await d.controller.sendActiveHeartbeats(sig)
+      expect(d.requestedUrls.filter(r => r.url.includes('/progress-reply')).length).toBe(progressReqsBefore + 1)
+      expect(d.leases.getByInstanceKey(disp.instanceKey)!.activeTaskState).toBe('claimed')
+
+      const statsAfterAuto = await realT.ctrl({ action: 'stats' })
+      const postedMsgs = (statsAfterAuto.messages as Array<Record<string, unknown>>) ?? []
+      const autoMsg = [...postedMsgs].reverse().find(m => String(m.text ?? '').includes('采集目标机台现场截图'))
+      expect(autoMsg).toBeDefined()
+      expect(String(autoMsg!.text)).toContain('刚完成查阅 PyCCD 知识库核对软件功能')
+      expect(String(autoMsg!.text)).not.toContain('ops_hub_execute')
+      expect(String(autoMsg!.text)).not.toContain('skill_search')
+
+      // 3. When the model itself speaks (`recordWorkerChatSpoken`), host yields and sends 0 duplicate auto-messages within repeat threshold!
+      fakeNow += 60_000
+      d.controller.recordWorkerChatSpoken(disp.ticketId, 'reply_progress')
+      fakeNow += 80_000 // only 80s since model spoke (< 120s repeat threshold)
+      await d.controller.sendActiveHeartbeats(sig)
+      expect(d.requestedUrls.filter(r => r.url.includes('/progress-reply')).length).toBe(progressReqsBefore + 1)
+
+      // 4. Turn ends -> handleWorkerIdle clears tracker and sends 0 auto-progress replies while idle
+      turnActive = false
+      await d.controller.handleWorkerIdle(disp.ticketId, sig)
+      fakeNow += 300_000
+      const sentWhileIdle = await d.controller.maybeSendDynamicProgressReply(d.leases.getByInstanceKey(disp.instanceKey)!, sig)
+      expect(sentWhileIdle).toBe(false)
 
       d.assertZeroDirectMCalls()
     } finally {

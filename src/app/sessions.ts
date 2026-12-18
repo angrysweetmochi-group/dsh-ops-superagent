@@ -37,6 +37,10 @@ export interface SessionsHost {
   environment(ticket: Ticket): Variable[]
   /** Tools to register on the main Session (`ticket === undefined`) or on `ticket`'s worker Session. */
   tools(agent: Agent, ticket?: Ticket): Tool[]
+  /** Optional observer called whenever a live Worker (or its subagent) invokes a tool, for dynamic long-task progress tracking. */
+  onWorkerToolActivity?: (ticketId: string, toolName: string, args: unknown) => void
+  /** Optional observer called on Worker session lifecycle events (`turn/start`, `step/start`, `llm/retry`, `turn/end`). */
+  onWorkerTurnEvent?: (ticketId: string, eventType: string, data?: Record<string, unknown>) => void
 }
 
 /**
@@ -124,6 +128,14 @@ export class Sessions {
       if (!agent || !binding || binding.subagent) return
       this.retryHealth.observe(agent.id, event)
       this.updateModelHealth()
+      const ticketId = ticketOfSession(session.id)
+      const evType: string = event.type
+      if (ticketId && (evType === 'turn/start' || evType === 'step/start' || evType === 'llm/retry' || evType === 'turn/end')) {
+        const data = event.data && typeof event.data === 'object' && !Array.isArray(event.data)
+          ? (event.data as Record<string, unknown>)
+          : undefined
+        this.host.onWorkerTurnEvent?.(ticketId, evType, data)
+      }
     })
     ctx.on('agent/created', async ({ agent }) => { await this.decorate(agent); return undefined })
     // Opening a Session in DSH's Web UI before its first turn may select the default preset for it: select ours again. After
@@ -302,9 +314,11 @@ export class Sessions {
     const deny = DENIED_WORKER_TOOLS.filter(name => agent.ctx.tools.get(name, parent))
     const disposers: (() => void)[] = []
     if (deny.length) disposers.push(agent.ctx.tools.restrict({ deny }))
-    disposers.push(agent.ctx.tools.guard(() => {
+    disposers.push(agent.ctx.tools.guard(execution => {
       const current = store.tickets.get(ticketId)
-      return !current || !liveTicket(current) ? 'Ticket ended; new work needs a new authorized ticket' : undefined
+      if (!current || !liveTicket(current)) return 'Ticket ended; new work needs a new authorized ticket'
+      this.host.onWorkerToolActivity?.(ticketId, execution.name, execution.arguments)
+      return undefined
     }))
     return disposers
   }
