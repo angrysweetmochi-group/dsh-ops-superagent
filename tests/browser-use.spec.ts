@@ -164,6 +164,22 @@ describe('DSH browser-use integration (Playwright MCP)', () => {
       label: '通过宿主机浏览器查阅与操作网页',
       stage: 'waiting_tool',
     })
+    expect(describeWorkerToolActivityPlain('ops_hub_execute', { tool: 'browser.open' })).toEqual({
+      label: '通过目标机台无头浏览器核查网页',
+      stage: 'waiting_tool',
+    })
+    expect(describeWorkerToolActivityPlain('ops_hub_execute', { tool: 'browser.capture' })).toEqual({
+      label: '采集目标机台网页截图',
+      stage: 'waiting_tool',
+    })
+    expect(describeWorkerToolActivityPlain('ops_hub_execute', { tool: 'cua.start' })).toEqual({
+      label: '等待目标机台现场确认高级桌面协助',
+      stage: 'waiting_tool',
+    })
+    expect(describeWorkerToolActivityPlain('ops_hub_execute', { tool: 'cua.mouse' })).toEqual({
+      label: '在目标机台执行高级桌面协助操作',
+      stage: 'waiting_tool',
+    })
   })
 
   it('allows concurrent browser execution alongside an active CUA desktop holder while blocking kb_summary and paused Workers', async () => {

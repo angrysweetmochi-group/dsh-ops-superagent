@@ -115,6 +115,11 @@ export function describeWorkerToolActivityPlain(
   }
   if (name === 'ops_hub_execute' || name === 'f2_machine_call_tool') {
     const innerTool = String(rec?.tool ?? '').trim().toLowerCase()
+    if (innerTool === 'browser.capture') return { label: '采集目标机台网页截图', stage: 'waiting_tool' }
+    if (innerTool.startsWith('browser.')) return { label: '通过目标机台无头浏览器核查网页', stage: 'waiting_tool' }
+    if (innerTool === 'cua.start') return { label: '等待目标机台现场确认高级桌面协助', stage: 'waiting_tool' }
+    if (innerTool === 'cua.capture') return { label: '采集目标机台软件窗口截图', stage: 'waiting_tool' }
+    if (innerTool.startsWith('cua.')) return { label: '在目标机台执行高级桌面协助操作', stage: 'waiting_tool' }
     if (innerTool.includes('capture')) return { label: '采集目标机台现场截图', stage: 'waiting_tool' }
     if (innerTool.includes('upload')) return { label: '从目标机台回传现场资料到工单', stage: 'waiting_tool' }
     if (innerTool.startsWith('flow.') || innerTool.includes('flow')) return { label: '核对目标机台 PyCCD 流程配置', stage: 'waiting_tool' }
