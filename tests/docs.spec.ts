@@ -27,7 +27,7 @@ function walkFiles(dir: string): string[] {
 
 describe('documentation and repository hygiene', () => {
   it('numbers docs consecutively from 001', () => {
-    expect(numbered).toEqual(['001-architecture.md', '002-windows-deploy.md', '003-external-skills.md'])
+    expect(numbered).toEqual(['001-architecture.md', '002-windows-deploy.md', '003-external-skills.md', '004-browser-use.md'])
   })
 
   it('resolves every local Markdown link across README, SETUP, and docs', () => {

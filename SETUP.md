@@ -58,4 +58,5 @@ corepack pnpm check
 进一步阅读：
 - 详细部署参数与开机自启：[docs/002-windows-deploy.md](docs/002-windows-deploy.md)
 - 本地对话与安装外置 Skill：[docs/003-external-skills.md](docs/003-external-skills.md)
+- 宿主机浏览器工具手册：[docs/004-browser-use.md](docs/004-browser-use.md)
 - 完整架构与协议细节：[docs/001-architecture.md](docs/001-architecture.md)

@@ -108,6 +108,7 @@ ops-platform-v3 (HTTPS / WSS / SSE)
 - [docs/001-architecture.md](docs/001-architecture.md) — 系统架构、控制环协议、16 个工具清单与模块索引
 - [docs/002-windows-deploy.md](docs/002-windows-deploy.md) — Windows（及 Linux）部署、服务脚本退出码与运维排障
 - [docs/003-external-skills.md](docs/003-external-skills.md) — 本地主控对话、Subagent 与共享外置 Skill / MCP 接入指南
+- [docs/004-browser-use.md](docs/004-browser-use.md) — 宿主机浏览器工具（Browser Use · Playwright MCP）24 项工具清单、配置与排障手册
 - [examples/profile.cordis.patch.yml](examples/profile.cordis.patch.yml) — Profile 配置示例
 
 ## 与工单平台（`ops-platform-v3`）兼容说明
