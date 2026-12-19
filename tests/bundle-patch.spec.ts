@@ -31,6 +31,8 @@ it('defines ops-only bundle entries, native Windows CUA rows, and the worker pre
     'dsh-ops-superagent-computer-use',
     'dsh-ops-superagent-cua-windows',
     'dsh-ops-superagent-cua-animations',
+    'dsh-ops-superagent-browser-use',
+    'dsh-ops-superagent-browser-playwright',
     'dsh-ops-superagent-worker-preset',
     'dsh-ops-superagent-router-preset',
   ])
@@ -38,10 +40,19 @@ it('defines ops-only bundle entries, native Windows CUA rows, and the worker pre
   const computerUseRow = rows.find(row => row.id === 'dsh-ops-superagent-computer-use')
   const cuaWindowsRow = rows.find(row => row.id === 'dsh-ops-superagent-cua-windows')
   const cuaAnimRow = rows.find(row => row.id === 'dsh-ops-superagent-cua-animations')
+  const browserUseRow = rows.find(row => row.id === 'dsh-ops-superagent-browser-use')
+  const browserPlaywrightRow = rows.find(row => row.id === 'dsh-ops-superagent-browser-playwright')
   expect(computerUseRow?.name).toBe('@deepseek-ai/dsh-computer-use')
   expect(cuaWindowsRow?.name).toBe('@deepseek-ai/dsh-cua-windows')
   expect(cuaAnimRow?.name).toBe('@deepseek-ai/dsh-cua-animations')
   expect(cuaAnimRow?.config).toEqual({ timeoutMs: 10000 })
+  expect(browserUseRow?.name).toBe('@deepseek-ai/dsh-browser-use')
+  expect(browserPlaywrightRow?.name).toBe('dsh-ops-superagent/browser-use')
+  expect(browserPlaywrightRow?.config).toMatchObject({
+    mode: 'launch',
+    headless: true,
+    toolCallTimeoutMs: 60000,
+  })
   expect(cuaWindowsRow?.config).toMatchObject({
     agentPreset: 'ptc',
     blockSystemInput: false,

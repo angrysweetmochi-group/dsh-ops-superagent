@@ -10,7 +10,7 @@ const raw = {
 }
 export default defineConfig([
   {
-    entry: { index: 'src/index.ts', 'ops-watch': 'src/sources/ops.ts' },
+    entry: { index: 'src/index.ts', 'ops-watch': 'src/sources/ops.ts', 'browser-use': 'src/browser-use.ts' },
     outDir: 'lib',
     format: 'esm',
     fixedExtension: false,

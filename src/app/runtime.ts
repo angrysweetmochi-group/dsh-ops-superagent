@@ -208,6 +208,17 @@ export class Runtime extends Service implements SourceHost {
           }
           return undefined
         },
+        canUseBrowser: (ticketId) => {
+          const lease = leases.getByTicket(ticketId)
+          if (!lease) return undefined
+          if (lease.workerRole === 'kb_summary') {
+            return '当前处于工单结案总结只读模式（kb_summary），禁止使用宿主机浏览器工具。'
+          }
+          if (lease.status === 'paused' || lease.status === 'stopped' || lease.status === 'revoked') {
+            return `当前工单 Worker 处于 ${lease.status} 状态，禁止继续执行宿主机浏览器操作。`
+          }
+          return undefined
+        },
         onWorkerToolActivity: (ticketId, toolName, args) => {
           this.opsController?.recordWorkerToolActivity(ticketId, toolName, args)
         },

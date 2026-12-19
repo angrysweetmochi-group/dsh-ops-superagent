@@ -135,6 +135,15 @@ export function describeWorkerToolActivityPlain(
   if (name === 'cua' || name === 'cua_run_code' || name.startsWith('cua_') || (name.startsWith('mcp__') && name.includes('cua'))) {
     return { label: '在宿主机桌面界面查看并操作软件', stage: 'waiting_tool' }
   }
+  if (
+    name.startsWith('mcp__playwright-mcp__')
+    || name.startsWith('mcp__chrome-devtools-mcp__')
+    || (name.startsWith('mcp__') && (name.includes('playwright') || name.includes('browser-use') || name.includes('browser_use')))
+  ) {
+    if (name.includes('screenshot')) return { label: '通过宿主机浏览器截取网页画面', stage: 'waiting_tool' }
+    if (name.includes('navigate')) return { label: '通过宿主机浏览器打开网页核查信息', stage: 'waiting_tool' }
+    return { label: '通过宿主机浏览器查阅与操作网页', stage: 'waiting_tool' }
+  }
   if (name.includes('knowledge') || name === 'skill_search' || name === 'skill_read' || name === 'skill_list') {
     return { label: '查阅 PyCCD 知识库核对软件功能', stage: 'working' }
   }

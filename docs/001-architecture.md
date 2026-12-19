@@ -22,6 +22,10 @@
   - **免用户同意 / 零弹窗放行**：D 宿主机本机 CUA 及本地工具**不得设计成向工单用户索取电脑操作同意或键鼠交接确认**。`cordis.patch.yml` 关闭上游个人电脑导向的 `offerSkill`（`offerSkill: false`）并禁用系统输入审批（`blockSystemInput: false` / `requireSystemInputApproval: false`）；`approveWorkerCuaQuestions`（`src/app/desktop-slot.ts`）对持有工位的 Worker 自动以持久化 `'Always allow'`（及 `cua-first-use` 静默确认）放行，使所有工单 Worker 及其子智能体零阻碍复用本机软件；
   - **多 Worker 并发隔离与人工兜底**：多工单共享同一宿主机桌面通过 `DesktopWorkstationLock`（唯一工位限制，同一时刻仅 1 个活跃 Worker 及其子智能体持有）防键鼠/焦点冲突；主控 Router 与 `kb_summary`/暂停/停止态严禁调用 CUA；操作期间由 `@deepseek-ai/dsh-cua-animations` 展示官方蓝框与虚拟指针，并由 `DesktopEscMonitor`（`src/app/desktop-esc-monitor.ts`）提供物理 `ESC` 键一键紧急介入暂停；
   - **边界区分**：仅访问**远端现场机台**（通过 Agent 中心 T 与 F2 通道）才保留工单机台授权审批。
+- **D 宿主机浏览器自动化（`dsh-ops-superagent/browser-use` · 官方 Playwright MCP）**：
+  - 通过 `@deepseek-ai/dsh-browser-use` 与薄封装 `dsh-ops-superagent/browser-use`（`src/browser-use.ts`）挂载官方 `@deepseek-ai/dsh-experimental-browser-use-playwright-mcp`（`@playwright/mcp`），默认 `mode: launch` + `headless: true`（按 Session 独立隔离 Chromium，会话销毁自动释放）；
+  - 启动时自动探测本机已安装的 Google Chrome / Microsoft Edge（亦支持通过 `DSH_OPS_BROWSER_EXECUTABLE` 或 Profile `executablePath` 覆盖，若均不存在则回退 Playwright 自带 Chromium），Windows 机台零额外下载开箱即用；
+  - 遵循 Agent 独有电脑原则，零用户同意弹窗且**不占用桌面 CUA 唯一工位锁**，多个工单 Worker 可并发浏览网页；仅在 `kb_summary` 结案总结或 `paused`/`stopped`/`revoked` 态下禁止调用。
 
 ## 2. 控制状态机与挂起零驻留
 
@@ -58,7 +62,8 @@
 | `src/ops/context-archive.ts` | 真实会话事件抓取、密钥脱敏与 `<stateDir>/work` 安全目录清理 |
 | `src/sources/ops.ts` | `opsKind` 定义、`OpsWorkOrderController` 与后台长连接保活插件 |
 | `src/app/tools/ops-worker.ts` | 22 个原生工单（含 Checklist / 计划表附图）与 F2 只读诊断工具实现 |
-| `src/app/sessions.ts` | 黑名单工具裁剪、外置 Skill 扫描注入与会话创建管理 |
+| `src/app/sessions.ts` | 黑名单工具裁剪、外置 Skill 扫描注入、CUA 唯一工位锁与浏览器安全闸门 |
+| `src/browser-use.ts` | 官方 DSH Browser Use（Playwright MCP）薄封装与本机 Chrome/Edge 自动探测 |
 | `src/app/setup.ts` / `src/deployment.ts` | Windows/POSIX 路径校验、三步启动核验与 `botToken` 脱敏工具 |
 | `src/client/*` | DSH Web 侧边栏管理面板（概览、本地对话入口、来源、工单、提示词、部署） |
 | `prompts/*` & `skills/dsh-ops-workorder/SKILL.md` | 中文化主控/Worker 系统提示词与内置工单技能 |

@@ -8,6 +8,7 @@
 2. **DSH CLI（`@deepseek-ai/dsh@0.3.0-rc.4` 及以上）** 已安装并加入系统 `PATH`，且已完成大模型 Provider 凭据配置。
    - 升级命令示例：`npm install -g @deepseek-ai/dsh@0.3.0-rc.4`
    - 若启用 **D 宿主机原生 Windows Computer Use**（`cua_run_code`）：`@deepseek-ai/dsh-cua-windows@0.3.0-rc.4` 已内置预编译签名版 `native/bin/win-x64/dsh-cua-windows.exe`（无需额外编译 C#）；如需启用**官方窗口钴蓝发光边框与虚拟指针动画**（`@deepseek-ai/dsh-cua-animations`），请在装有 `.NET 10+ SDK` 的 Windows 机器上执行一次 `corepack pnpm run build:cua-animations`；**物理 `ESC` 紧急介入暂停**利用 Windows 内置 `.NET Framework 4.x` 自动就绪。部署机是 Agent 独有专用分析电脑（多 Worker 共用），已配置免用户同意/免键鼠交接自动放行（`offerSkill: false` + 持久化应用授权），仅需保持 **Windows 桌面处于交互式未锁屏状态**（不可作为 Session 0 无界面服务运行）。该能力默认仅向工单 Worker 按「唯一工位限制」开放，主控 Router 会话严格禁用。
+   - **D 宿主机浏览器自动化（Playwright MCP）**：已随本包默认挂载 `@deepseek-ai/dsh-browser-use` + `dsh-ops-superagent/browser-use`（底层调用官方 `@deepseek-ai/dsh-experimental-browser-use-playwright-mcp@0.3.0-rc.4`），默认以每会话独立无头模式运行，自动检测本机已安装的 Chrome 或 Edge（无需额外下载 Chromium，也支持设置环境变量 `DSH_OPS_BROWSER_EXECUTABLE` 自定义路径）。不占用桌面 CUA 唯一工位锁，多 Worker 可并发浏览网页。
 3. **工单平台主控机器人令牌**：在 `ops-platform-v3` 管理员页面签发 `bot:resolver`（DSH SuperAgent 主控智能体）令牌，确保其账号状态为 `enabled = true` 且 `publish_status = published`。
    - 切勿使用分流建单机器人（`bot:triage`）或单工单临时令牌（`opsworker_*`）。
    - 生产模式（`envScope = prod`）强制要求工单平台地址以 `https://` 开头。

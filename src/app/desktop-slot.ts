@@ -41,6 +41,27 @@ export function isComputerUseTool(toolName: string): boolean {
   return false
 }
 
+/**
+ * Returns `true` when `toolName` refers to a DSH browser-use MCP tool (`mcp__playwright-mcp__*`,
+ * `mcp__chrome-devtools-mcp__*`, or any `mcp__*browser*__*` server). Browser tools run in
+ * per-Session isolated headless Chromium and never share the desktop CUA workstation lock.
+ */
+export function isBrowserUseTool(toolName: string): boolean {
+  const name = String(toolName ?? '').trim().toLowerCase()
+  if (!name || !name.startsWith('mcp__')) return false
+  const server = name.split('__')[1] ?? ''
+  if (!server) return false
+  return (
+    server === 'playwright-mcp'
+    || server === 'chrome-devtools-mcp'
+    || server.includes('playwright')
+    || server.includes('chrome-devtools')
+    || server.includes('browser-use')
+    || server.includes('browser_use')
+    || server === 'browser'
+  )
+}
+
 /** Active owner of the D host desktop workstation slot. */
 export interface DesktopWorkstationHolder {
   readonly ticketId: string

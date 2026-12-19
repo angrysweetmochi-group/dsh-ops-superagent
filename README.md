@@ -22,6 +22,10 @@
    - **Agent 独有电脑免同意放行**：安装 DSH 的 D 宿主机是 Agent 自己独有的专用电脑（多 Worker 共用），已关闭面向个人电脑的 `offerSkill` 交互询问并启用持久化自动放行（`Always allow` + `requireSystemInputApproval: false`），操作本机软件绝不向工单用户弹窗索要同意或键鼠交接（远端现场机台仍归 T/F2 授权通道负责）；
    - **主控 Router 严格禁止**调用任何 Computer Use 工具；
    - **唯一工位限制（`DesktopWorkstationLock`）**：整台 D 宿主机同一时刻仅允许 1 个活跃工单 Worker（及其子智能体）独占桌面工位，其余并发工单调用 `cua_run_code` 时会被明确拦截并提示占用工单号；持有者本轮结束、暂停、停止或销毁时自动释放工位并清理键鼠输入（远端现场机台仍归 F2 通道负责）。
+7. **D 宿主机原生浏览器自动化（`@deepseek-ai/dsh-browser-use` + 官方 Playwright MCP · 按会话并发隔离）**：
+   - 通过 `dsh-ops-superagent/browser-use` 挂载官方 `@deepseek-ai/dsh-experimental-browser-use-playwright-mcp@0.3.0-rc.4`，为每个会话提供独立隔离的无头 Chromium（`mcp__playwright-mcp__*` 工具集）；
+   - **Windows 零额外下载开箱即用**：自动识别本机已安装的 Google Chrome 或 Microsoft Edge（也可通过环境变量 `DSH_OPS_BROWSER_EXECUTABLE` 或 Profile 配置指定 `executablePath` / `mode: attach`）；
+   - **免用户同意且多 Worker 可并发**：遵循 Agent 独有专用机原则，无任何弹窗审批，也**不占用桌面 CUA 唯一工位锁**（`kb_summary` 结案只读及暂停/停止态自动禁调）。
 
 ## 架构速览
 

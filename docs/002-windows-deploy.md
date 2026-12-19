@@ -111,6 +111,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File "D:\dsh-ops-superagent\s
    ```
    - `build:cua-animations` 需在 Windows 上安装 `.NET 10+ SDK`（如 `winget install --id Microsoft.DotNet.SDK.10 --exact`，编译目标为系统内置 `.NET Framework 4.8`）。若暂未安装 `.NET 10+ SDK`，CUA 功能本身不受影响，仅不显示蓝框与虚拟指针动画。
    - 物理 **`ESC` 紧急介入暂停** 监听程序采用 Windows 系统自带 `.NET Framework 4.x` (`csc.exe`) 自动编译并缓存在 `<stateDir>\bin\`，**无需额外安装 SDK**。
+   - **浏览器自动化（Playwright MCP）**随 `corepack pnpm install --frozen-lockfile` 与 `corepack pnpm build` 一并就绪，默认自动调用本机已安装的 Chrome 或 Microsoft Edge（免下载独立浏览器内核）；如需指定浏览器路径可设置环境变量 `DSH_OPS_BROWSER_EXECUTABLE`，或直接在 Profile `cordis.patch.yml` 对 `dsh-ops-superagent-browser-playwright` 覆盖 `executablePath` / `headless` / `mode: attach`。
    - 如需在升级前先做本地自检，可运行 `corepack pnpm check`（执行 `tsc --noEmit` + 全量单测 + 构建）。
    - 如果此前更换过仓库路径或升级 Node 后全局 `dsh` profile 需重新关联插件，可执行一次：
      ```powershell

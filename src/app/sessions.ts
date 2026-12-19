@@ -16,6 +16,7 @@ import {
   COMPUTER_USE_TOOL_NAMES,
   DesktopWorkstationLock,
   approveWorkerCuaQuestions,
+  isBrowserUseTool,
   isComputerUseTool,
 } from './desktop-slot.ts'
 import type { Effects } from './effects.ts'
@@ -53,6 +54,8 @@ export interface SessionsHost {
   desktopSlot?: DesktopWorkstationLock
   /** Optional extra guard run before acquiring the host desktop lock (e.g. blocks `kb_summary` or paused/revoked leases). */
   canUseDesktopWorkstation?: (ticketId: string, toolName: string) => string | undefined
+  /** Optional guard for isolated per-Session browser-use tools (e.g. blocks `kb_summary` or paused/stopped/revoked leases). */
+  canUseBrowser?: (ticketId: string, toolName: string) => string | undefined
 }
 
 /**
@@ -381,6 +384,9 @@ export class Sessions {
         const workOrderId = current.execution?.name || current.title || ticketId
         const acquired = this.desktopSlot.acquire(ticketId, workOrderId)
         if (!acquired.ok) return acquired.reason
+      } else if (isBrowserUseTool(execution.name)) {
+        const browserDenial = this.host.canUseBrowser?.(ticketId, execution.name)
+        if (browserDenial) return browserDenial
       }
       this.host.onWorkerToolActivity?.(ticketId, execution.name, execution.arguments)
       return undefined

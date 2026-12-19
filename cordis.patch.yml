@@ -32,6 +32,17 @@
       disabled: !!js process.platform !== 'win32'
       config:
         timeoutMs: 10000
+    # Official DSH browser-use subsystem (per-Session isolated headless Chromium via Playwright MCP).
+    # Auto-detects installed Chrome/Edge on Windows/macOS/Linux so zero separate Chromium download is needed.
+    # Runs concurrently across work-order Workers without contending for the exclusive desktop CUA lock.
+    - id: dsh-ops-superagent-browser-use
+      name: '@deepseek-ai/dsh-browser-use'
+    - id: dsh-ops-superagent-browser-playwright
+      name: dsh-ops-superagent/browser-use
+      config:
+        mode: launch
+        headless: true
+        toolCallTimeoutMs: 60000
     # Dedicated Worker preset (WORKER_PRESET in src/presets.ts): 1 work order = 1 persistent Worker session.
     # Foreground shell commands move to a background job after 5 s so pause/stop and human follow-ups are never blocked.
     - id: dsh-ops-superagent-worker-preset
