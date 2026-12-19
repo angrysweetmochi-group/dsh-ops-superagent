@@ -23,6 +23,13 @@
         screenshotTarget:
           longEdge: 2048
           maxBytes: 2097152
+    # Official visual feedback overlay (cobalt-blue window border + virtual pointer & click ripple)
+    # when Computer Use operates on Windows. Gracefully no-ops if native animator exe is not built yet.
+    - id: dsh-ops-superagent-cua-animations
+      name: '@deepseek-ai/dsh-cua-animations'
+      disabled: !!js process.platform !== 'win32'
+      config:
+        timeoutMs: 10000
     # Dedicated Worker preset (WORKER_PRESET in src/presets.ts): 1 work order = 1 persistent Worker session.
     # Foreground shell commands move to a background job after 5 s so pause/stop and human follow-ups are never blocked.
     - id: dsh-ops-superagent-worker-preset

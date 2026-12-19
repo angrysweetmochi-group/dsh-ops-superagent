@@ -43,6 +43,7 @@ import { ContextArchiver } from '../ops/context-archive.ts'
 import { WorkerLeaseManager } from '../ops/leases.ts'
 import { WorkerMcpSessionManager } from '../ops/worker-mcp.ts'
 import { Sessions } from './sessions.ts'
+import { DesktopEscMonitor } from './desktop-esc-monitor.ts'
 import { DesktopWorkstationLock } from './desktop-slot.ts'
 import { loadModelCatalog } from './model-catalog.ts'
 import { Settings } from './settings.ts'
@@ -68,6 +69,7 @@ export class Runtime extends Service implements SourceHost {
   readonly commands: Commands
   readonly sessions: Sessions
   readonly desktopSlot: DesktopWorkstationLock
+  readonly desktopEscMonitor: DesktopEscMonitor
   readonly settings: Settings
   readonly executor: DshExecutor
   readonly assessor: MasterAssessor
@@ -159,6 +161,29 @@ export class Runtime extends Service implements SourceHost {
       const archiver = this.archiver = new ContextArchiver(ctx, leases)
 
       const desktopSlot = this.desktopSlot = new DesktopWorkstationLock()
+      const desktopEscMonitor = this.desktopEscMonitor = new DesktopEscMonitor({
+        stateDir: machine.stateDir,
+        logger: ctx.logger,
+        onEscPressed: () => {
+          const holder = this.desktopSlot.holder()
+          if (!holder) return
+          ctx.logger.warn(
+            'dsh-ops-superagent: physical ESC pressed on host desktop; interrupting Worker %s (%s)',
+            holder.workOrderId,
+            holder.ticketId,
+          )
+          this.desktopSlot.pauseByEsc(holder.ticketId, 'operator_esc_intervene')
+          this.sessions.cleanupCuaRuntime(holder.ticketId, 'environment')
+          void this.opsController.handleDesktopEscIntervene(holder.ticketId, holder.workOrderId, this.lifetime)
+            .catch(error => {
+              ctx.logger.warn('dsh-ops-superagent: ESC emergency pause failed for %s: %s', holder.ticketId, String(error))
+            })
+        },
+      })
+      this.disposers.push(desktopSlot.onChange(holder => {
+        if (holder) desktopEscMonitor.arm()
+        else desktopEscMonitor.disarm()
+      }))
       const sessions = this.sessions = new Sessions({
         context: ctx,
         store,
@@ -245,6 +270,9 @@ export class Runtime extends Service implements SourceHost {
         outbox,
         prepareTicket: (ticket, outcome) => executor.prepare(ticket, outcome),
         emit: event => {
+          if (event.type === 'ticket.resumed') {
+            desktopSlot.clearEscPause(event.data.ticketId)
+          }
           const notice = this.quiet ? undefined : eventNotice(event, id => store.tickets.get(id))
           if (notice) sessions.notify(...notice)
           const followed = !this.quiet && (event.type === 'trigger.received' || event.type === 'ticket.resumed' || event.type === 'trigger.followup')
@@ -268,6 +296,8 @@ export class Runtime extends Service implements SourceHost {
           this.sessions.releaseDesktopWorkstation(ticketId, 'environment')
         },
         killResidualJobs: ticketId => executor.killResidualJobs(ticketId),
+        clearDesktopEscPause: ticketId => { desktopSlot.clearEscPause(ticketId) },
+        isDesktopPausedByEsc: ticketId => Boolean(desktopSlot.isPausedByEsc(ticketId)),
         logger: ctx.logger,
       })
 
@@ -444,6 +474,7 @@ export class Runtime extends Service implements SourceHost {
       await Promise.allSettled([passes, this.effects.drain(), ...agents.map(agent => agent.whenIdle())])
       await this.executor.shutdown()
       this.executor.dispose()
+      this.desktopEscMonitor.dispose()
       this.desktopSlot.forceReleaseAll()
       this.sessions.dispose()
       for (const dispose of this.disposers.reverse()) dispose()

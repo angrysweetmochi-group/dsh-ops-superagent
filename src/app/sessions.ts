@@ -189,6 +189,15 @@ export class Sessions {
   ): boolean {
     const released = this.desktopSlot.release(ticketId)
     if (!released) return false
+    this.cleanupCuaRuntime(ticketId, cleanup, knownAgent)
+    return true
+  }
+  /** Best-effort releases held CUA inputs or resets the persistent `cua_run_code` process for `ticketId`. */
+  cleanupCuaRuntime(
+    ticketId: string,
+    cleanup: 'inputs' | 'environment' = 'environment',
+    knownAgent?: Agent,
+  ): void {
     const programs = this.ctx.get?.('cuaPrograms')
     const agent = knownAgent ?? this.ctx.agents?.get?.(workerSessionId(ticketId) as SessionId)
     if (programs && agent) {
@@ -197,7 +206,6 @@ export class Sessions {
         this.ctx.logger?.warn?.('dsh-ops-superagent: CUA cleanup (%s) failed for %s: %s', cleanup, ticketId, String(error))
       })
     }
-    return true
   }
   /** Resolves or creates session `id` in workspace `cwd`, initializes its role model, decorates it with prompts/skills/tools, sets `danger-full-access` permissions, and renames it to `title`. */
   async ensure(id: string, cwd: string, title: string, role: 'orchestrator' | 'worker'): Promise<Agent> {

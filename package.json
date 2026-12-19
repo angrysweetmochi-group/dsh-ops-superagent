@@ -58,6 +58,7 @@
   },
   "scripts": {
     "build": "tsdown",
+    "build:cua-animations": "node scripts/build-cua-animations.mjs",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "check": "tsc --noEmit && vitest run && tsdown"
@@ -68,6 +69,7 @@
   },
   "packageManager": "pnpm@11.7.0",
   "dependencies": {
+    "@deepseek-ai/dsh-cua-animations": "0.3.0-rc.4",
     "proper-lockfile": "4.1.2",
     "zod": "4.6.6"
   },

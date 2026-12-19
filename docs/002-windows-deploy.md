@@ -100,24 +100,30 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File "D:\dsh-ops-superagent\s
    dsh --version      # 应显示 0.3.0-rc.4
    ```
    - `@deepseek-ai/dsh@0.3.0-rc.4` 在 Windows x64 上会自动附带预编译签名的 `@deepseek-ai/dsh-cua-windows`（`native/bin/win-x64/dsh-cua-windows.exe`），无需手工编译 C#。
-4. **拉取最新代码、同步依赖并构建插件**
+4. **拉取最新代码、同步依赖并构建插件与官方桌面动画覆盖层**
    ```powershell
    cd D:\dsh-ops-superagent
    git pull --ff-only origin main
    corepack pnpm install --frozen-lockfile
    corepack pnpm build
+   # 编译官方 @deepseek-ai/dsh-cua-animations 原生窗口蓝框与虚拟指针动画 exe（仅首次或升级后执行一次）：
+   corepack pnpm run build:cua-animations
    ```
+   - `build:cua-animations` 需在 Windows 上安装 `.NET 10+ SDK`（如 `winget install --id Microsoft.DotNet.SDK.10 --exact`，编译目标为系统内置 `.NET Framework 4.8`）。若暂未安装 `.NET 10+ SDK`，CUA 功能本身不受影响，仅不显示蓝框与虚拟指针动画。
+   - 物理 **`ESC` 紧急介入暂停** 监听程序采用 Windows 系统自带 `.NET Framework 4.x` (`csc.exe`) 自动编译并缓存在 `<stateDir>\bin\`，**无需额外安装 SDK**。
    - 如需在升级前先做本地自检，可运行 `corepack pnpm check`（执行 `tsc --noEmit` + 全量单测 + 构建）。
    - 如果此前更换过仓库路径或升级 Node 后全局 `dsh` profile 需重新关联插件，可执行一次：
      ```powershell
      dsh plugin --profile ops-superagent add link:D:\dsh-ops-superagent
      ```
-5. **重启并验收（含 Computer Use 运行前提）**
+5. **重启并验收（含 Computer Use 蓝框提示与物理 ESC 暂停）**
    - 双击 `DSH工单启动器.vbs` 点击 **「▶ 启动」**；
    - 核对启动器徽章为绿色 **「● 运行正常」**，`http://127.0.0.1:3082` 面板内「工单 Superagent → 运行态与组件健康」无报错；
    - **Windows Computer Use 注意事项**：
      - 部署机需保持 **交互式已登录、未锁屏的 Windows 桌面**（不可作为 Session 0 后台服务运行，锁屏后截屏与前台输入会不可用）；
-     - 宿主机 Computer Use（`cua_run_code`）仅向工单 Worker 按 **「唯一工位限制」** 开放（同一时刻仅允许 1 张工单占用宿主机桌面，本轮结束/暂停/停止自动释放），主控 Router 会话与 `kb_summary` 结案总结模式均严格禁用；
+     - 操作期间目标窗口会出现**官方钴蓝色发光边框与虚拟指针/点击波纹**，让现场人员明确知道电脑正在被 Agent 操作；
+     - **随时按物理 `ESC` 键介入暂停**：宿主仅在 Worker 占用桌面期间挂载底层键盘监听（自动忽略 CUA 自身发出的模拟 `Escape` 按键）；现场人员按下物理 `ESC` 会立刻中止本轮操作、清理残留键鼠输入与蓝框提示、在工单中播报暂停通知并锁定桌面工位，直到人员确认桌面并在工单内重新 `@` 指令后恢复；
+     - 宿主机 Computer Use（`cua_run_code`）仅向工单 Worker 按 **「唯一工位限制」** 开放（同一时刻仅允许 1 张工单占用宿主机桌面），主控 Router 会话与 `kb_summary` 结案总结模式均严格禁用；
      - 远端现场机台诊断仍由 F2 机台通道负责，与本机 Computer Use 互不混淆。
 
 ### 6.2 日常同大版本小升级（已在 DSH `0.3.0-rc.4` 上）

@@ -16,10 +16,11 @@
    - 自动抓取本机 Worker 真实对话记录（`snapshotEvents()` / `sessionController.inspect()`），经密钥正则脱敏后随总结稿一并回传工单归档目录，并在成功后按配置清理临时目录。
 5. **完整保留本地对话、Subagent 委派与共享外置 Skill**：
    - 管理员可在 DSH Web 面板点击「打开主控本地对话」，直接指挥主控安装外部 Skill（放入 `<skillsDir>` 后全部 Worker 自动继承）或调用本机已挂载 MCP 工具（采用黑名单裁剪，不拦截第三方 MCP 与 Windows PowerShell）。
-6. **D 宿主机原生 Windows Computer Use（仅 Worker 开放 · 唯一工位独占锁）**：
-   - 基于 DSH `0.3.0-rc.4` 原生挂载 `@deepseek-ai/dsh-computer-use` 与 `@deepseek-ai/dsh-cua-windows`（自带预编译 `dsh-cua-windows.exe`，Windows 下开箱即用，非 Windows 平台自动禁用）；
+6. **D 宿主机原生 Windows Computer Use（仅 Worker 开放 · 唯一工位独占锁 · 官方蓝框动画 + 物理 ESC 介入暂停）**：
+   - 基于 DSH `0.3.0-rc.4` 原生挂载 `@deepseek-ai/dsh-computer-use`、`@deepseek-ai/dsh-cua-windows`（自带预编译 `dsh-cua-windows.exe`）与官方视觉反馈插件 **`@deepseek-ai/dsh-cua-animations`**（在被操作窗口上绘制钴蓝色发光边框、虚拟指针与点击波纹，鼠标可穿透，让现场人员一眼知道电脑正在被 Agent 操作）；
+   - **全局物理 `ESC` 紧急介入暂停**：仅当有 Worker 占用宿主机桌面时自动挂载底层键盘监听（自动过滤 CUA 自身模拟的 `Escape`，只响应现场人员真实的物理键盘 `ESC`）；按下 `ESC` 后立即中止当前操作、释放残留键鼠与蓝框提示、在工单内发大白话暂停通知并锁定桌面，直到对方在工单内重新 `@` 继续；
    - **主控 Router 严格禁止**调用任何 Computer Use 工具；
-   - **唯一工位限制（`DesktopWorkstationLock`）**：整台 D 宿主机同一时刻仅允许 1 个活跃工单 Worker（及其子智能体）独占桌面工位，其余并发工单调用 `cua_run_code` 时会被明确拦截并提示占用工单号；持有者本轮结束、暂停、停止或销毁时自动释放工位并清理键鼠输入，同时支持无人工弹窗阻塞的会话级应用授权（远端现场机台仍归 F2 通道负责）。
+   - **唯一工位限制（`DesktopWorkstationLock`）**：整台 D 宿主机同一时刻仅允许 1 个活跃工单 Worker（及其子智能体）独占桌面工位，其余并发工单调用 `cua_run_code` 时会被明确拦截并提示占用工单号；持有者本轮结束、暂停、停止或销毁时自动释放工位并清理键鼠输入（远端现场机台仍归 F2 通道负责）。
 
 ## 架构速览
 
@@ -80,16 +81,19 @@ ops-platform-v3 (HTTPS / WSS / SSE)
    npm install -g @deepseek-ai/dsh@0.3.0-rc.4
    dsh --version   # 确认输出 0.3.0-rc.4
    ```
-4. **拉取仓库最新代码、安装依赖并构建**：
+4. **拉取仓库最新代码、安装依赖、构建插件与官方桌面视觉动画层**：
    ```powershell
    cd D:\dsh-ops-superagent
    git pull --ff-only origin main
    corepack pnpm install --frozen-lockfile
    corepack pnpm build
+   # 编译官方 @deepseek-ai/dsh-cua-animations 蓝框/虚拟指针动画 exe（需安装 .NET 10+ SDK；未装时 CUA 仍可用但无蓝框动画）：
+   corepack pnpm run build:cua-animations
    ```
+   > 若部署机尚未安装 `.NET 10+ SDK`，先运行一次 `winget install --id Microsoft.DotNet.SDK.10 --exact`（或 `.NET 11 SDK`），重开终端后再执行 `corepack pnpm run build:cua-animations` 即可。**物理 `ESC` 紧急介入暂停**组件使用 Windows 系统自带 `.NET Framework 4.x`，无需额外安装 SDK，首次触发自动编译缓存。
 5. **重新启动并核验**：
    - 双击 `DSH工单启动器.vbs` 点击 **「▶ 启动」**（如需在工单内使用宿主机桌面 Computer Use，请保持部署机 Windows 处于**交互式未锁屏桌面**，不要作为 Session 0 无界面服务运行）。
-   - 核对启动器顶部显示绿色 **「● 运行正常」**、工单平台显示主控机器人在线即可。
+   - 核对启动器顶部显示绿色 **「● 运行正常」**、工单平台显示主控机器人在线；Worker 操作桌面时可看到钴蓝边框与虚拟指针，随时按物理 **`ESC`** 键即可立刻介入暂停并释放桌面。
 
 > 详细升级注意事项、日常小版本更新与回滚命令见 [docs/002-windows-deploy.md](docs/002-windows-deploy.md#6-升级与回滚)。
 

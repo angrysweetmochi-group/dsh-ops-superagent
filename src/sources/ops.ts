@@ -424,6 +424,10 @@ export interface OpsControllerHost {
   isTurnRunning(ticketId: string): boolean
   haltWorkerTurn(ticketId: string, reason: string): Promise<void>
   killResidualJobs(ticketId: string): Promise<void>
+  /** Clears any active operator `ESC` desktop pause latch when a fresh human instruction wakes `ticketId`. */
+  clearDesktopEscPause?: (ticketId: string) => void
+  /** Returns true while `ticketId` is paused due to a local operator pressing `ESC` on the D host desktop. */
+  isDesktopPausedByEsc?: (ticketId: string) => boolean
   /** Optional override for `409/429 busy` backoff retry schedule (defaults to `[5000, 10000, 20000]` ms). */
   busyRetryDelaysMs?: readonly number[]
   /** Optional silence threshold (ms) before the first host auto progress reply during a long turn (default 90s). */
@@ -3115,6 +3119,7 @@ export class OpsWorkOrderController {
         const ticket = this.host.store.tickets.get(ticketId)
         if (ticket && (liveTicket(ticket) || ticket.ended?.by !== 'human')) {
           this.deliveredMentionKeys.add(dedupKey)
+          this.host.clearDesktopEscPause?.(ticketId)
           this.host.engine.deliverDirect(ticketId, trig, 'mention_only')
           deliveredCount++
           maxSeq = seq
@@ -3136,6 +3141,70 @@ export class OpsWorkOrderController {
       return deliveredCount
     })
     return deliveredFromPoll
+  }
+
+  /**
+   * Emergency intervention handler triggered when an on-site operator physically presses `ESC` on
+   * the D host keyboard while a Worker holds the exclusive desktop workstation lock.
+   * Immediately halts the active turn, seals any open claimed Center task so the queue never
+   * deadlocks, updates live sidebar status, and posts a plain-language pause confirmation into chat.
+   */
+  async handleDesktopEscIntervene(
+    ticketId: string,
+    workOrderId: string,
+    signal?: AbortSignal,
+  ): Promise<{ intervened: boolean; workOrderId: string; sealedTask?: boolean; notifiedChat?: boolean }> {
+    this.turnProgress.delete(ticketId)
+    await this.host.haltWorkerTurn(ticketId, 'operator_esc_intervene').catch(() => {})
+    const lease = this.host.leases.getByTicket(ticketId)
+    const woId = lease?.woId || workOrderId
+    if (!lease || !woId) {
+      return { intervened: true, workOrderId: woId || ticketId }
+    }
+    const instKey = leaseKeyOf(lease)
+    let sealedTask = false
+    let notifiedChat = false
+    await this.withInstanceLock(instKey, async () => {
+      this.workerMcp.invalidateInstance(instKey)
+      const fresh = this.host.leases.getByInstanceKey(instKey) ?? lease
+      if (fresh.activeTaskRef && fresh.protocolMode === 'v1.1' && isLeaseBindingReady(fresh)) {
+        try {
+          await this.workerMcp.finishTask(instKey, {
+            taskRef: fresh.activeTaskRef,
+            taskRevision: fresh.activeTaskRevision ?? 1,
+            outcome: 'done',
+            summary: '现场操作人员在宿主机按下 ESC 紧急介入暂停，已立即停止桌面操作并释放键鼠与桌面工位，等待人工确认后继续。',
+            signal,
+          })
+          sealedTask = true
+        } catch (err) {
+          this.host.logger?.warn('[ops-esc] Failed to finish open task %s on %s: %s', fresh.activeTaskRef, instKey, String(err))
+        }
+      }
+      await this.sendHeartbeatByKey(
+        instKey,
+        '现场已按 ESC 人工介入暂停，已释放桌面与键鼠',
+        'DSH-Worker',
+        woId,
+        signal,
+        { activityState: 'waiting_reply', waitingFor: '等待人工确认桌面后在工单内 @ 继续' },
+      ).catch(() => {})
+      if (fresh.workerRole !== 'kb_summary' && fresh.status !== 'stopped' && fresh.status !== 'revoked') {
+        try {
+          const reqId = key('esc-intervene', instKey, String(this.host.nowMs ? this.host.nowMs() : Date.now()))
+          await this.host.leases.clientForInstance(instKey).postMessage(
+            woId,
+            '⏸️ **已响应宿主机人工 ESC 介入暂停**\n\n现场操作人员已在宿主机按下 `ESC` 键，我已立刻停止当前桌面操作，并释放了鼠标、键盘与宿主机桌面工位，目前已暂停待命。\n\n请先确认电脑桌面当前画面；准备好让我继续时，直接在工单里 `@` 我即可。',
+            reqId,
+            signal,
+          )
+          notifiedChat = true
+        } catch (err) {
+          this.host.logger?.warn('[ops-esc] Failed to post ESC pause notice for %s: %s', woId, String(err))
+        }
+      }
+    })
+    return { intervened: true, workOrderId: woId, sealedTask, notifiedChat }
   }
 
   /**
@@ -3169,6 +3238,9 @@ export class OpsWorkOrderController {
         // Protection 1 (P0): Auto-seal orphaned `claimed` task when turn ended naturally without calling `ops_finish_task`
         if (fresh.protocolMode === 'v1.1' && isLeaseBindingReady(fresh)) {
           await this.reconcileIdleClaimedTaskUnlocked(freshKey, { signal })
+        }
+        if (this.host.isDesktopPausedByEsc?.(ticketId)) {
+          return
         }
         const afterGuard = this.host.leases.getByTicket(ticketId) ?? fresh
         // R2-05 / 21-01: If any inbox tasks waited while this instance was busy, process next pending task now
@@ -3890,6 +3962,7 @@ export class OpsWorkOrderController {
         lastError: undefined,
       })
 
+      this.host.clearDesktopEscPause?.(postLease.ticketId)
       const deliveredTicket = this.host.engine.deliverDirect(postLease.ticketId, trig, item.triggerReason)
       const verifiedTicket = deliveredTicket ?? this.host.store.tickets.get(postLease.ticketId)
       const confirmedInTicket = Boolean(
@@ -4149,6 +4222,7 @@ export class OpsWorkOrderController {
         if (Number.isFinite(seq) && seq > prevSeq) {
           this.setLastSeq(instKey, woId, seq)
         }
+        this.host.clearDesktopEscPause?.(lease.ticketId)
         this.host.engine.deliverDirect(lease.ticketId, trig, 'mention_only')
         this.host.logger?.info('[ops-sse] Woke %s (%s) on agent.mentioned seq=%d from %s', woId, lease.workerActorId || canonicalWorkerId, seq, senderName)
         await this.sendHeartbeatByKey(instKey, '收到 @ 指令，正在读取最新上下文并响应', 'DSH-Worker', woId, signal, {
@@ -4572,6 +4646,7 @@ export class OpsWorkOrderController {
           new Date().toISOString(),
           { divisionVersion: nextDiv, ...(agentTask ? { agentTask } : {}), ...(humanTask ? { humanTask } : {}) },
         )
+        this.host.clearDesktopEscPause?.(lease.ticketId)
         this.host.engine.deliverDirect(lease.ticketId, trig, `division_version=${nextDiv}`)
       })
       return
@@ -4829,6 +4904,7 @@ export class OpsWorkOrderController {
           new Date().toISOString(),
           { toolsChanged: true, instanceKey: instKey },
         )
+        this.host.clearDesktopEscPause?.(lease.ticketId)
         this.host.engine.deliverDirect(lease.ticketId, trig)
       }
     }

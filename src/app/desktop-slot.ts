@@ -46,19 +46,41 @@ export interface DesktopWorkstationHolder {
   readonly callCount: number
 }
 
+/** Recorded operator `ESC` emergency intervention latch for a specific ticket. */
+export interface DesktopWorkstationPaused {
+  readonly ticketId: string
+  readonly workOrderId: string
+  readonly pausedAt: string
+  readonly reason: string
+}
+
 /** Result returned by {@link DesktopWorkstationLock.acquire}. */
 export type DesktopWorkstationAcquireResult =
   | { readonly ok: true; readonly holder: DesktopWorkstationHolder }
-  | { readonly ok: false; readonly holder: DesktopWorkstationHolder; readonly reason: string }
+  | { readonly ok: false; readonly holder?: DesktopWorkstationHolder; readonly reason: string }
 
 /**
  * Process-wide exclusive lock guarding the D host desktop for work-order Workers.
  * Re-entrant for the same `ticketId` (including the Worker's own subagents), mutually exclusive
- * across distinct tickets, and automatically released when the holding turn goes idle, pauses,
- * stops, or disposes.
+ * across distinct tickets, automatically released when the holding turn goes idle, pauses,
+ * stops, or disposes, and supports instant operator `ESC` intervention pausing.
  */
 export class DesktopWorkstationLock {
   private current: DesktopWorkstationHolder | undefined
+  private readonly pausedByEsc = new Map<string, DesktopWorkstationPaused>()
+  private readonly listeners = new Set<(holder: DesktopWorkstationHolder | undefined) => void>()
+
+  /** Subscribes to holder ownership transitions (free <-> held, or owner changed). Returns the disposer. */
+  onChange(listener: (holder: DesktopWorkstationHolder | undefined) => void): () => void {
+    this.listeners.add(listener)
+    return () => { this.listeners.delete(listener) }
+  }
+
+  private notify(): void {
+    for (const listener of [...this.listeners]) {
+      try { listener(this.current) } catch { /* observer errors never break lock invariants */ }
+    }
+  }
 
   /** Returns the current desktop holder, or `undefined` when the desktop workstation is free. */
   holder(): DesktopWorkstationHolder | undefined {
@@ -70,15 +92,59 @@ export class DesktopWorkstationLock {
     return this.current?.ticketId === ticketId
   }
 
+  /** Returns the active operator `ESC` pause record for `ticketId`, if any. */
+  isPausedByEsc(ticketId: string): DesktopWorkstationPaused | undefined {
+    return this.pausedByEsc.get(ticketId)
+  }
+
+  /**
+   * Latches an operator `ESC` desktop pause for `ticketId` and immediately releases the desktop lock
+   * if `ticketId` currently holds it. Blocks further CUA calls for `ticketId` until a new human `@`
+   * / task clears the latch via {@link clearEscPause}.
+   */
+  pauseByEsc(
+    ticketId: string,
+    reason = 'operator_esc_intervene',
+    nowIso: string = new Date().toISOString(),
+  ): DesktopWorkstationPaused {
+    const existingHolder = this.current?.ticketId === ticketId ? this.current : undefined
+    const workOrderId = existingHolder?.workOrderId || this.pausedByEsc.get(ticketId)?.workOrderId || ticketId
+    const record: DesktopWorkstationPaused = {
+      ticketId,
+      workOrderId,
+      pausedAt: nowIso,
+      reason,
+    }
+    this.pausedByEsc.set(ticketId, record)
+    if (existingHolder) {
+      this.current = undefined
+      this.notify()
+    }
+    return record
+  }
+
+  /** Clears the operator `ESC` desktop pause latch for `ticketId` (called on a fresh human `@` / task wake). */
+  clearEscPause(ticketId: string): boolean {
+    return this.pausedByEsc.delete(ticketId)
+  }
+
   /**
    * Attempts to acquire (or re-enter) the exclusive host desktop lock for `ticketId`.
-   * Rejects any other ticket while an active Worker owns the desktop.
+   * Rejects ESC-paused tickets and any other ticket while an active Worker owns the desktop.
    */
   acquire(ticketId: string, workOrderId: string, nowIso: string = new Date().toISOString()): DesktopWorkstationAcquireResult {
     const normalizedTicket = String(ticketId ?? '').trim()
     const normalizedWo = String(workOrderId ?? '').trim() || normalizedTicket
     if (!normalizedTicket) {
       throw new Error('DesktopWorkstationLock.acquire requires a non-empty ticketId')
+    }
+    const escPaused = this.pausedByEsc.get(normalizedTicket)
+    if (escPaused) {
+      return {
+        ok: false,
+        holder: this.current,
+        reason: '现场操作人员已按下 ESC 紧急介入暂停本工单的宿主机桌面操作，桌面与键鼠已释放。请停止继续操作桌面，等待操作人员确认画面并在工单中重新 @ 指令后再继续。',
+      }
     }
     if (this.current === undefined) {
       this.current = {
@@ -88,6 +154,7 @@ export class DesktopWorkstationLock {
         lastUsedAt: nowIso,
         callCount: 1,
       }
+      this.notify()
       return { ok: true, holder: this.current }
     }
     if (this.current.ticketId === normalizedTicket) {
@@ -117,12 +184,16 @@ export class DesktopWorkstationLock {
     if (this.current?.ticketId !== ticketId) return undefined
     const released = this.current
     this.current = undefined
+    this.notify()
     return released
   }
 
-  /** Unconditionally clears the desktop lock (used during host runtime shutdown). */
+  /** Unconditionally clears the desktop lock and ESC pause latches (used during host runtime shutdown). */
   forceReleaseAll(): void {
+    const hadHolder = this.current !== undefined
     this.current = undefined
+    this.pausedByEsc.clear()
+    if (hadHolder) this.notify()
   }
 }
 

@@ -30,14 +30,18 @@ it('defines ops-only bundle entries, native Windows CUA rows, and the worker pre
     'dsh-ops-superagent-ops',
     'dsh-ops-superagent-computer-use',
     'dsh-ops-superagent-cua-windows',
+    'dsh-ops-superagent-cua-animations',
     'dsh-ops-superagent-worker-preset',
     'dsh-ops-superagent-router-preset',
   ])
   expect(rows.find(row => row.id === 'dsh-ops-superagent-ops')?.name).toBe('dsh-ops-superagent/ops-watch')
   const computerUseRow = rows.find(row => row.id === 'dsh-ops-superagent-computer-use')
   const cuaWindowsRow = rows.find(row => row.id === 'dsh-ops-superagent-cua-windows')
+  const cuaAnimRow = rows.find(row => row.id === 'dsh-ops-superagent-cua-animations')
   expect(computerUseRow?.name).toBe('@deepseek-ai/dsh-computer-use')
   expect(cuaWindowsRow?.name).toBe('@deepseek-ai/dsh-cua-windows')
+  expect(cuaAnimRow?.name).toBe('@deepseek-ai/dsh-cua-animations')
+  expect(cuaAnimRow?.config).toEqual({ timeoutMs: 10000 })
   expect(cuaWindowsRow?.config).toMatchObject({
     agentPreset: 'ptc',
     blockSystemInput: false,

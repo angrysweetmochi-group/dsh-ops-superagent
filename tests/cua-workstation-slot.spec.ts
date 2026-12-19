@@ -16,9 +16,13 @@
  *    `cuaPrograms.releaseInputs` / `cuaPrograms.release` and immediately lets Worker B acquire the desktop lock.
  * 8. `describeWorkerToolActivityPlain` translates CUA tool calls into operator-friendly plain Chinese.
  */
+import { spawnSync } from 'node:child_process'
+import { EventEmitter } from 'node:events'
 import { mkdtempSync, rmSync } from 'node:fs'
+import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { PassThrough } from 'node:stream'
 import { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { ToolCallId } from '@deepseek-ai/dsh-llm'
@@ -30,6 +34,11 @@ import ToolRuntime from '@deepseek-ai/dsh-tools'
 import type { AskUserQuestionAnswer, AskUserQuestionItem } from '@deepseek-ai/dsh-user-questions'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
+  DesktopEscMonitor,
+  ensureCuaEscMonitorExecutable,
+  type EscMonitorProcess,
+} from '../src/app/desktop-esc-monitor.ts'
+import {
   DesktopWorkstationLock,
   approveWorkerCuaQuestions,
   isComputerUseTool,
@@ -40,7 +49,11 @@ import { Store } from '../src/app/store.ts'
 import { Engine, type Policy, type SourceScope, type Trigger } from '../src/core/index.ts'
 import { ticketExecution, workerSessionId } from '../src/executor/dsh.ts'
 import { HealthBoard } from '../src/infra/health.ts'
-import { describeWorkerToolActivityPlain } from '../src/sources/ops.ts'
+import { OpsApiClient } from '../src/ops/client.ts'
+import { ContextArchiver } from '../src/ops/context-archive.ts'
+import { WorkerLeaseManager, parseDispatchLease } from '../src/ops/leases.ts'
+import { WorkerMcpSessionManager } from '../src/ops/worker-mcp.ts'
+import { OpsWorkOrderController, describeWorkerToolActivityPlain } from '../src/sources/ops.ts'
 
 const cleanups: Array<() => Promise<void>> = []
 
@@ -420,5 +433,206 @@ describe('D-host Windows Computer Use workstation isolation & exclusive lock', (
       stage: 'working',
     })
     expect(describeWorkerToolActivityPlain('cua_get_api_reference')).toBeNull()
+  })
+
+  it('arms physical ESC monitor only while CUA is held, latches ESC pause on press, and resumes after fresh @ clear', async () => {
+    const h = await createCuaHarness()
+    const ticketA = h.createTicket('WO-20261219-ESC-A')
+    const workerA = await h.spawnAgent(workerSessionId(ticketA.id))
+
+    const spawned: Array<{ stdout: PassThrough; stdin: PassThrough; killed: boolean; quitSent: boolean; proc: EscMonitorProcess }> = []
+    const escHits: number[] = []
+    const monitor = new DesktopEscMonitor({
+      stateDir: tmpdir(),
+      debounceMs: 1000,
+      onEscPressed: ts => {
+        escHits.push(ts)
+        const holder = h.desktopSlot.holder()
+        if (!holder) return
+        h.desktopSlot.pauseByEsc(holder.ticketId, 'operator_esc_intervene')
+        h.sessions.cleanupCuaRuntime(holder.ticketId, 'environment')
+      },
+      spawnProcess: () => {
+        const stdout = new PassThrough()
+        const stdin = new PassThrough()
+        const ee = new EventEmitter()
+        const rec = {
+          stdout,
+          stdin,
+          killed: false,
+          quitSent: false,
+          proc: Object.assign(ee, {
+            stdout,
+            stdin,
+            kill: () => {
+              rec.killed = true
+              ee.emit('exit', 0)
+              return true
+            },
+          }) as unknown as EscMonitorProcess,
+        }
+        stdin.on('data', chunk => {
+          if (chunk.toString('utf8').includes('quit')) {
+            rec.quitSent = true
+            ee.emit('exit', 0)
+          }
+        })
+        spawned.push(rec)
+        return rec.proc
+      },
+    })
+    const offChange = h.desktopSlot.onChange(holder => {
+      if (holder) monitor.arm()
+      else monitor.disarm()
+    })
+    cleanups.push(async () => {
+      offChange()
+      monitor.dispose()
+    })
+
+    // Monitor stays disarmed before any CUA call.
+    expect(monitor.armed).toBe(false)
+    expect(spawned).toHaveLength(0)
+
+    // Worker A calls CUA -> lock acquired -> ESC monitor arms automatically.
+    expect((await h.callTool(workerA, 'cua_run_code', { code: 'cua.listApps()' })).isError).toBe(false)
+    expect(monitor.armed).toBe(true)
+    expect(spawned).toHaveLength(1)
+
+    // Physical ESC pressed twice rapidly -> debounced to 1 intervention; lock releases, CUA env cleans up, monitor disarms!
+    spawned[0]!.stdout.write('{"event":"esc_pressed","ts":5000}\n{"event":"esc_pressed","ts":5150}\n')
+    expect(escHits).toEqual([5000])
+    expect(h.desktopSlot.holder()).toBeUndefined()
+    expect(h.desktopSlot.isPausedByEsc(ticketA.id)?.reason).toBe('operator_esc_intervene')
+    expect(h.releaseEnv).toHaveBeenCalledWith(workerA)
+    expect(monitor.armed).toBe(false)
+    expect(spawned[0]!.quitSent).toBe(true)
+
+    // Subsequent stray CUA retry on Worker A is strictly blocked until a fresh human @ clears ESC pause.
+    const blockedRes = await h.callTool(workerA, 'cua_run_code', { code: 'cua.listApps()' })
+    expect(blockedRes.isError).toBe(true)
+    expect(blockedRes.error?.message).toContain('ESC')
+    expect(monitor.armed).toBe(false)
+
+    // After a fresh human @ clears ESC pause, Worker A can resume CUA cleanly.
+    expect(h.desktopSlot.clearEscPause(ticketA.id)).toBe(true)
+    const resumedRes = await h.callTool(workerA, 'cua_run_code', { code: 'cua.listApps()' })
+    expect(resumedRes.isError).toBe(false)
+    expect(monitor.armed).toBe(true)
+    expect(spawned).toHaveLength(2)
+  })
+
+  it('OpsWorkOrderController.handleDesktopEscIntervene halts turn, updates heartbeat, posts plain-Chinese pause notice, and blocks idle auto-drain', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'dsh-cua-esc-ctrl-'))
+    const postedMessages: string[] = []
+    const heartbeats: Array<Record<string, unknown>> = []
+    const server = createServer((req, res) => {
+      let raw = ''
+      req.on('data', c => { raw += c })
+      req.on('end', () => {
+        const body = raw ? JSON.parse(raw) as Record<string, unknown> : {}
+        const url = req.url || '/'
+        if (url.includes('/messages')) {
+          postedMessages.push(String(body.text ?? ''))
+          res.writeHead(200, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({ ok: true, seq: 99 }))
+          return
+        }
+        if (url.includes('/heartbeat')) {
+          heartbeats.push(body)
+          res.writeHead(200, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({ ok: true }))
+          return
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ ok: true }))
+      })
+    })
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', () => resolve()))
+    const addr = server.address()
+    if (!addr || typeof addr === 'string') throw new Error('failed to bind loopback server')
+    const baseUrl = `http://127.0.0.1:${addr.port}/personal-assistant/center/v1`
+
+    const store = new Store(join(dir, 'state.sqlite'))
+    const masterClient = () => new OpsApiClient({
+      baseUrl,
+      token: 'opsbot_esc_test',
+      envScope: 'demo',
+      analysisHost: 'DSH-ESC-TEST',
+      timeoutMs: 5000,
+    })
+    const leases = new WorkerLeaseManager(store, masterClient)
+    const workerMcp = new WorkerMcpSessionManager(store, leases)
+    const archiver = new ContextArchiver(
+      { agents: { get: () => undefined }, sessionController: { inspect: async () => ({ events: [] }) } } as never,
+      leases,
+    )
+    const desktopSlot = new DesktopWorkstationLock()
+    const haltedReasons: string[] = []
+    const controller = new OpsWorkOrderController({
+      store,
+      engine: {
+        dispatchDirect: () => { throw new Error('unused') },
+        deliverDirect: () => ({} as never),
+        wakeForSummary: () => ({} as never),
+        stopTicket: () => ({} as never),
+      },
+      leases,
+      workerMcp,
+      archiver,
+      stateDir: dir,
+      masterClient,
+      config: () => ({
+        baseUrl,
+        botToken: 'opsbot_esc_test',
+        envScope: 'demo',
+        analysisHost: 'DSH-ESC-TEST',
+        autoClaimPool: false,
+        pollSeconds: 16,
+        controlPollSeconds: 16,
+        cleanupWorkspaceOnClose: false,
+      }),
+      isTurnRunning: () => false,
+      haltWorkerTurn: async (_tid, reason) => { haltedReasons.push(reason) },
+      killResidualJobs: async () => {},
+      clearDesktopEscPause: tid => { desktopSlot.clearEscPause(tid) },
+      isDesktopPausedByEsc: tid => Boolean(desktopSlot.isPausedByEsc(tid)),
+    })
+
+    const woId = 'WO-20261219-ESC-E2E'
+    const ticketId = 'tk-esc-e2e'
+    const lease = parseDispatchLease(woId, ticketId, 'worker', {
+      lease_id: 'wl-esc-1',
+      run_id: 'run-esc-1',
+      worker_token_once: 'opsworker_esc_test_tok',
+      worker_suffix: 'W1',
+      env_scope: 'demo',
+    }, { envScope: 'demo' })
+    leases.save(lease)
+    desktopSlot.acquire(ticketId, woId)
+    desktopSlot.pauseByEsc(ticketId, 'operator_esc_intervene')
+
+    const result = await controller.handleDesktopEscIntervene(ticketId, woId)
+    expect(result.intervened).toBe(true)
+    expect(result.notifiedChat).toBe(true)
+    expect(haltedReasons).toEqual(['operator_esc_intervene'])
+    expect(postedMessages.some(msg => msg.includes('ESC') && msg.includes('已暂停待命'))).toBe(true)
+    expect(heartbeats.some(hb => String(hb.activity_state ?? hb.status ?? '') === 'waiting_reply' || String(hb.action ?? hb.current_action ?? '').includes('ESC'))).toBe(true)
+
+    cleanups.push(async () => {
+      store.close()
+      await new Promise<void>(resolve => server.close(() => resolve()))
+      rmSync(dir, { recursive: true, force: true })
+    })
+  })
+
+  it.runIf(process.platform === 'win32')('compiles real Windows DshCuaEscMonitor.exe via built-in csc.exe and passes WH_KEYBOARD_LL --self-test', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'dsh-cua-esc-bin-'))
+    cleanups.push(async () => { rmSync(dir, { recursive: true, force: true }) })
+    const exe = ensureCuaEscMonitorExecutable(dir)
+    expect(exe).toBeTruthy()
+    const run = spawnSync(exe!, ['--self-test'], { encoding: 'utf8', windowsHide: true, timeout: 10_000 })
+    expect(run.status).toBe(0)
+    expect(run.stdout).toContain('"self_test_ok"')
   })
 })
