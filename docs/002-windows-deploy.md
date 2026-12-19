@@ -73,12 +73,82 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File "D:\dsh-ops-superagent\s
 
 ## 6. 升级与回滚
 
+### 6.1 跨大版本升级：v0.2.x（DSH `0.2.1-alpha.2`）→ v0.3.0（DSH `0.3.0-rc.4` + Windows Computer Use）
+
+> **数据兼容性**：升级过程不会清空 `D:\dsh-ops-state\orchestrator.sqlite`、`D:\dsh-ops-state\skills` 或 `%USERPROFILE%\.dsh\profiles\ops-superagent\cordis.patch.yml`，原有工单记录、令牌配置与外置 Skill 全部保留。建议升级前顺手备份 `D:\dsh-ops-state\orchestrator.sqlite` 以便随时回滚。
+
+1. **停止当前服务**
+   - 在「DSH 工单智能体前台启动器」点击 **「■ 停止」**（若最小化在托盘，右键托盘图标选「显示主窗口」或「退出启动器」）；
+   - 或命令行执行：
+     ```powershell
+     .\scripts\dsh-ops-superagent.ps1 stop -Profile ops-superagent
+     ```
+2. **检查并升级 Node.js（关键）**
+   - `@deepseek-ai/dsh@0.3.0-rc.4` 官方要求 **`Node.js ^24.22.3`（或 `>=26.13.1`）**。
+   - 在 PowerShell 中执行 `node -v`；若仍为 Node 22.x，请升级至 Node 24 LTS（可使用 `winget` 或官方 `.msi` 安装包）：
+     ```powershell
+     winget install --id OpenJS.NodeJS.LTS --exact --accept-source-agreements --accept-package-agreements
+     ```
+   - **升级 Node.js 后必须重新打开 PowerShell 窗口**，并确认：
+     ```powershell
+     node -v          # 应 >= v24.22.3
+     corepack enable
+     ```
+3. **升级全局 DSH CLI 到 `0.3.0-rc.4`**
+   ```powershell
+   npm install -g @deepseek-ai/dsh@0.3.0-rc.4
+   dsh --version      # 应显示 0.3.0-rc.4
+   ```
+   - `@deepseek-ai/dsh@0.3.0-rc.4` 在 Windows x64 上会自动附带预编译签名的 `@deepseek-ai/dsh-cua-windows`（`native/bin/win-x64/dsh-cua-windows.exe`），无需手工编译 C#。
+4. **拉取最新代码、同步依赖并构建插件**
+   ```powershell
+   cd D:\dsh-ops-superagent
+   git pull --ff-only origin main
+   corepack pnpm install --frozen-lockfile
+   corepack pnpm build
+   ```
+   - 如需在升级前先做本地自检，可运行 `corepack pnpm check`（执行 `tsc --noEmit` + 全量单测 + 构建）。
+   - 如果此前更换过仓库路径或升级 Node 后全局 `dsh` profile 需重新关联插件，可执行一次：
+     ```powershell
+     dsh plugin --profile ops-superagent add link:D:\dsh-ops-superagent
+     ```
+5. **重启并验收（含 Computer Use 运行前提）**
+   - 双击 `DSH工单启动器.vbs` 点击 **「▶ 启动」**；
+   - 核对启动器徽章为绿色 **「● 运行正常」**，`http://127.0.0.1:3082` 面板内「工单 Superagent → 运行态与组件健康」无报错；
+   - **Windows Computer Use 注意事项**：
+     - 部署机需保持 **交互式已登录、未锁屏的 Windows 桌面**（不可作为 Session 0 后台服务运行，锁屏后截屏与前台输入会不可用）；
+     - 宿主机 Computer Use（`cua_run_code`）仅向工单 Worker 按 **「唯一工位限制」** 开放（同一时刻仅允许 1 张工单占用宿主机桌面，本轮结束/暂停/停止自动释放），主控 Router 会话与 `kb_summary` 结案总结模式均严格禁用；
+     - 远端现场机台诊断仍由 F2 机台通道负责，与本机 Computer Use 互不混淆。
+
+### 6.2 日常同大版本小升级（已在 DSH `0.3.0-rc.4` 上）
+
 在前台启动器点击 **「■ 停止」** 后拉取更新并重建（也可直接在启动器点击 **「构建插件 (pnpm build)」** 后点击 **「▶ 启动」**）：
 
 ```powershell
-git pull --ff-only
+cd D:\dsh-ops-superagent
+git pull --ff-only origin main
 corepack pnpm install --frozen-lockfile
 corepack pnpm build
+```
+
+### 6.3 异常回滚（退回 v0.2.x / DSH `0.2.1-alpha.2`）
+
+如部署机遇到意外兼容问题需要立即退回升级前版本：
+
+```powershell
+# 1. 先停止前台启动器
+.\scripts\dsh-ops-superagent.ps1 stop -Profile ops-superagent
+
+# 2. 退回升级前提交（例如 v0.2.x 最后一个提交 14786aa）
+cd D:\dsh-ops-superagent
+git checkout 14786aa
+corepack pnpm install --frozen-lockfile
+corepack pnpm build
+
+# 3. 退回全局 DSH CLI
+npm install -g @deepseek-ai/dsh@0.2.1-alpha.2
+
+# 4. 重新启动前台启动器
 ```
 
 ## 7. Linux / macOS 部署

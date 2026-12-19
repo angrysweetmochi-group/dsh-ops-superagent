@@ -60,6 +60,39 @@ ops-platform-v3 (HTTPS / WSS / SSE)
 
 > 如需在无界面服务器或 CI 中通过命令行控制，仓库同样保留 [scripts/dsh-ops-superagent.ps1](scripts/dsh-ops-superagent.ps1)（Windows）与 [scripts/dsh-ops-superagent](scripts/dsh-ops-superagent)（Linux/macOS）。
 
+## 从旧版升级（v0.2.x → v0.3.0 · DSH `0.3.0-rc.4` + Windows Computer Use）
+
+本次 `v0.3.0` 将底层 DSH 框架由 `0.2.1-alpha.2` 升级至 **`0.3.0-rc.4`**，并原生接入 D 宿主机 Windows Computer Use（仅工单 Worker 可用、唯一工位独占锁、主控 Router 禁用）。**原有 `stateDir`（SQLite 状态库）、共享 `skillsDir` 及 Web 面板已填凭据均可直接保留，无需重新配置。**
+
+按顺序在 Agent 部署机（Windows）执行以下 5 步即可完成升级：
+
+1. **先停止正在运行的服务**：在「DSH 工单智能体前台启动器」中点击 **「■ 停止」**（或命令行执行 `.\scripts\dsh-ops-superagent.ps1 stop -Profile ops-superagent`）。
+2. **升级 Node.js 至 `24.22.3+`**（`@deepseek-ai/dsh@0.3.0-rc.4` 官方运行要求 `^24.22.3 || >=26.13.1`）：
+   ```powershell
+   node -v   # 若低于 v24.22.3，请升级 Node.js 24 LTS 后重开终端：
+   winget install --id OpenJS.NodeJS.LTS --exact --accept-source-agreements --accept-package-agreements
+   # 升级后重新打开 PowerShell 确认：
+   node -v
+   corepack enable
+   ```
+3. **升级全局 DSH CLI 到 `0.3.0-rc.4`**（该版本在 Windows x64 下自带预编译签名 `dsh-cua-windows.exe`，无需手工编译 C#）：
+   ```powershell
+   npm install -g @deepseek-ai/dsh@0.3.0-rc.4
+   dsh --version   # 确认输出 0.3.0-rc.4
+   ```
+4. **拉取仓库最新代码、安装依赖并构建**：
+   ```powershell
+   cd D:\dsh-ops-superagent
+   git pull --ff-only origin main
+   corepack pnpm install --frozen-lockfile
+   corepack pnpm build
+   ```
+5. **重新启动并核验**：
+   - 双击 `DSH工单启动器.vbs` 点击 **「▶ 启动」**（如需在工单内使用宿主机桌面 Computer Use，请保持部署机 Windows 处于**交互式未锁屏桌面**，不要作为 Session 0 无界面服务运行）。
+   - 核对启动器顶部显示绿色 **「● 运行正常」**、工单平台显示主控机器人在线即可。
+
+> 详细升级注意事项、日常小版本更新与回滚命令见 [docs/002-windows-deploy.md](docs/002-windows-deploy.md#6-升级与回滚)。
+
 ## 文档导航
 
 - [SETUP.md](SETUP.md) — 首次接入与上线核验完整步骤
