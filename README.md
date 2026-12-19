@@ -19,6 +19,7 @@
 6. **D 宿主机原生 Windows Computer Use（仅 Worker 开放 · 唯一工位独占锁 · 官方蓝框动画 + 物理 ESC 介入暂停）**：
    - 基于 DSH `0.3.0-rc.4` 原生挂载 `@deepseek-ai/dsh-computer-use`、`@deepseek-ai/dsh-cua-windows`（自带预编译 `dsh-cua-windows.exe`）与官方视觉反馈插件 **`@deepseek-ai/dsh-cua-animations`**（在被操作窗口上绘制钴蓝色发光边框、虚拟指针与点击波纹，鼠标可穿透，让现场人员一眼知道电脑正在被 Agent 操作）；
    - **全局物理 `ESC` 紧急介入暂停**：仅当有 Worker 占用宿主机桌面时自动挂载底层键盘监听（自动过滤 CUA 自身模拟的 `Escape`，只响应现场人员真实的物理键盘 `ESC`）；按下 `ESC` 后立即中止当前操作、释放残留键鼠与蓝框提示、在工单内发大白话暂停通知并锁定桌面，直到对方在工单内重新 `@` 继续；
+   - **Agent 独有电脑免同意放行**：安装 DSH 的 D 宿主机是 Agent 自己独有的专用电脑（多 Worker 共用），已关闭面向个人电脑的 `offerSkill` 交互询问并启用持久化自动放行（`Always allow` + `requireSystemInputApproval: false`），操作本机软件绝不向工单用户弹窗索要同意或键鼠交接（远端现场机台仍归 T/F2 授权通道负责）；
    - **主控 Router 严格禁止**调用任何 Computer Use 工具；
    - **唯一工位限制（`DesktopWorkstationLock`）**：整台 D 宿主机同一时刻仅允许 1 个活跃工单 Worker（及其子智能体）独占桌面工位，其余并发工单调用 `cua_run_code` 时会被明确拦截并提示占用工单号；持有者本轮结束、暂停、停止或销毁时自动释放工位并清理键鼠输入（远端现场机台仍归 F2 通道负责）。
 

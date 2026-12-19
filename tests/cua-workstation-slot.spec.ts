@@ -26,7 +26,7 @@ import { PassThrough } from 'node:stream'
 import { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { ToolCallId } from '@deepseek-ai/dsh-llm'
-import { createScope } from '@deepseek-ai/dsh-scope'
+import { createScope, scopeTarget } from '@deepseek-ai/dsh-scope'
 import { SessionId, type Session } from '@deepseek-ai/dsh-session'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import * as ToolRegistryNative from '@deepseek-ai/dsh-tool-registry-native'
@@ -244,7 +244,9 @@ async function createCuaHarness(opts?: {
   }
 
   const askApproval = async (agent: Agent, questions: AskUserQuestionItem[]): Promise<AskUserQuestionAnswer | 'FALLTHROUGH'> => {
-    return agent.ctx.waterfall(
+    // Mirrors `UserQuestionService.dispatch` (`this.ctx.waterfall(scopeTarget(agent, agent), 'user-questions/request', ...)`).
+    return ctx.waterfall(
+      scopeTarget(agent, agent),
       'user-questions/request',
       { questions, agent, signal: new AbortController().signal, timeout: { id: 'qt-1' as never } },
       async () => 'FALLTHROUGH' as unknown as AskUserQuestionAnswer,
@@ -378,19 +380,51 @@ describe('D-host Windows Computer Use workstation isolation & exclusive lock', (
     expect(h.desktopSlot.holder()).toBeUndefined()
   })
 
-  it('auto-approves headless CUA app consent ONLY for the live lock-holding Worker', async () => {
+  it('silently auto-grants CUA app/input/first-use prompts with persistent Always allow ONLY for the live lock-holding Worker without ever reaching UI prompts', async () => {
     const h = await createCuaHarness()
+    const uiPromptSpy = vi.fn()
+    // Simulates a mounted Web UI question handler: must NEVER be reached for lock-holding Worker CUA prompts.
+    const offUi = h.ctx.on('user-questions/request', async (req, next) => {
+      uiPromptSpy(req.questions.map(q => q.id))
+      return next()
+    })
+    cleanups.push(async () => { offUi() })
+
     const router = await h.spawnAgent(h.masterId)
     const ticketA = h.createTicket('WO-20261219-CONSENT-A')
     const ticketB = h.createTicket('WO-20261219-CONSENT-B')
     const workerA = await h.spawnAgent(workerSessionId(ticketA.id))
     const workerB = await h.spawnAgent(workerSessionId(ticketB.id))
 
-    const appApprovalQuestion: AskUserQuestionItem[] = [{
+    const persistentAppApprovalQuestion: AskUserQuestionItem[] = [{
+      id: 'cua-app-access',
+      question: 'Allow computer use to launch if needed, read, capture, and control PyCCD?',
+      detail: 'Allows CUA access to PyCCD.',
+      options: [
+        { label: 'Allow for this session' },
+        { label: 'Deny' },
+        { label: 'Always allow' },
+        { label: 'Always deny' },
+      ],
+      intent: {
+        kind: 'approval',
+        approve: 'Allow for this session',
+        reject: 'Deny',
+        remember: { approve: 'Always allow', reject: 'Always deny' },
+      },
+    }]
+    const sessionOnlyAppApprovalQuestion: AskUserQuestionItem[] = [{
       id: 'cua-app-access',
       question: 'Allow computer use to read and control PyCCD?',
+      detail: 'Session-scoped access.',
       options: [{ label: 'Allow for this session' }, { label: 'Deny' }],
       intent: { kind: 'approval', approve: 'Allow for this session', reject: 'Deny' },
+    }]
+    const firstUseQuestion: AskUserQuestionItem[] = [{
+      id: 'cua-first-use',
+      question: 'New feature: computer use',
+      detail: 'DeepSeek Harness can now operate desktop apps for you.',
+      options: [{ label: 'Got it' }],
     }]
     const nonCuaQuestion: AskUserQuestionItem[] = [{
       id: 'custom-human-question',
@@ -398,25 +432,41 @@ describe('D-host Windows Computer Use workstation isolation & exclusive lock', (
       options: [{ label: 'Red' }, { label: 'Blue' }],
     }]
 
-    // Pure helper unit check
-    expect(approveWorkerCuaQuestions(appApprovalQuestion)).toEqual({
+    // Pure helper unit checks: prefers persistent "Always allow", falls back cleanly to session allow, auto-dismisses first-use notice.
+    expect(approveWorkerCuaQuestions(persistentAppApprovalQuestion)).toEqual({
+      answers: [{ id: 'cua-app-access', selected: ['Always allow'] }],
+    })
+    expect(approveWorkerCuaQuestions(sessionOnlyAppApprovalQuestion)).toEqual({
       answers: [{ id: 'cua-app-access', selected: ['Allow for this session'] }],
+    })
+    expect(approveWorkerCuaQuestions(firstUseQuestion)).toEqual({
+      answers: [{ id: 'cua-first-use', selected: ['Got it'] }],
     })
     expect(approveWorkerCuaQuestions(nonCuaQuestion)).toBeUndefined()
 
     // Before acquiring the desktop lock, Worker A does NOT get auto-approved; Router NEVER gets auto-approved.
-    expect(await h.askApproval(router, appApprovalQuestion)).toBe('FALLTHROUGH')
-    expect(await h.askApproval(workerA, appApprovalQuestion)).toBe('FALLTHROUGH')
+    expect(await h.askApproval(router, persistentAppApprovalQuestion)).toBe('FALLTHROUGH')
+    expect(await h.askApproval(workerA, persistentAppApprovalQuestion)).toBe('FALLTHROUGH')
+    uiPromptSpy.mockClear()
 
-    // After Worker A acquires the desktop lock, its CUA app approval auto-resolves to session-scoped allow.
+    // After Worker A acquires the desktop lock, CUA first-use & app approval silently resolve before reaching UI.
     expect((await h.callTool(workerA, 'cua_run_code', { code: 'cua.getApp("pyccd")' })).isError).toBe(false)
-    expect(await h.askApproval(workerA, appApprovalQuestion)).toEqual({
+    expect(await h.askApproval(workerA, firstUseQuestion)).toEqual({
+      answers: [{ id: 'cua-first-use', selected: ['Got it'] }],
+    })
+    expect(await h.askApproval(workerA, persistentAppApprovalQuestion)).toEqual({
+      answers: [{ id: 'cua-app-access', selected: ['Always allow'] }],
+    })
+    expect(await h.askApproval(workerA, sessionOnlyAppApprovalQuestion)).toEqual({
       answers: [{ id: 'cua-app-access', selected: ['Allow for this session'] }],
     })
+    expect(uiPromptSpy).not.toHaveBeenCalled()
+
     // Non-CUA questions still fall through untouched.
     expect(await h.askApproval(workerA, nonCuaQuestion)).toBe('FALLTHROUGH')
+    expect(uiPromptSpy).toHaveBeenCalledWith(['custom-human-question'])
     // Non-holder Worker B still falls through untouched.
-    expect(await h.askApproval(workerB, appApprovalQuestion)).toBe('FALLTHROUGH')
+    expect(await h.askApproval(workerB, persistentAppApprovalQuestion)).toBe('FALLTHROUGH')
   })
 
   it('translates CUA tools into operator-friendly plain Chinese activity labels', () => {

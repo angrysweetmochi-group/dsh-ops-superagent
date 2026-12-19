@@ -17,6 +17,11 @@
 - **会话执行层（`src/app/sessions.ts` & `src/executor/dsh.ts`）**：
   - 每个 Worker 运行在独立的 `<stateDir>/work/<folder_key>` 工作目录（与服务端 `vault/<folder_key>/` 严格同名）；
   - 工具权限采用 **黑名单裁剪（`restrict({ deny })`）**，仅拦截与自动化执行冲突的交互/自管工具（`ask_user`、`plugin_manager`、`schedule` 等），完整透传 Windows `pwsh`、外部挂载 MCP 工具与 `<skillsDir>` 共享外置 Skill。
+- **D 宿主机桌面 Computer Use 设计原则（Agent 独有电脑 · 长期架构约束）**：
+  - **宿主机归属前提**：部署 `dsh-ops-superagent` 的 Windows 宿主机是 **Agent 自己独有的专用分析电脑**（由多个工单 Worker 轮流共用），**不是**现场操作员或客户的个人电脑；
+  - **免用户同意 / 零弹窗放行**：D 宿主机本机 CUA 及本地工具**不得设计成向工单用户索取电脑操作同意或键鼠交接确认**。`cordis.patch.yml` 关闭上游个人电脑导向的 `offerSkill`（`offerSkill: false`）并禁用系统输入审批（`blockSystemInput: false` / `requireSystemInputApproval: false`）；`approveWorkerCuaQuestions`（`src/app/desktop-slot.ts`）对持有工位的 Worker 自动以持久化 `'Always allow'`（及 `cua-first-use` 静默确认）放行，使所有工单 Worker 及其子智能体零阻碍复用本机软件；
+  - **多 Worker 并发隔离与人工兜底**：多工单共享同一宿主机桌面通过 `DesktopWorkstationLock`（唯一工位限制，同一时刻仅 1 个活跃 Worker 及其子智能体持有）防键鼠/焦点冲突；主控 Router 与 `kb_summary`/暂停/停止态严禁调用 CUA；操作期间由 `@deepseek-ai/dsh-cua-animations` 展示官方蓝框与虚拟指针，并由 `DesktopEscMonitor`（`src/app/desktop-esc-monitor.ts`）提供物理 `ESC` 键一键紧急介入暂停；
+  - **边界区分**：仅访问**远端现场机台**（通过 Agent 中心 T 与 F2 通道）才保留工单机台授权审批。
 
 ## 2. 控制状态机与挂起零驻留
 

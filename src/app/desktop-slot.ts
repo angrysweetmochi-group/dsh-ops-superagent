@@ -16,11 +16,15 @@ export const COMPUTER_USE_TOOL_NAMES: readonly string[] = [
   'cua_reset',
 ]
 
-/** CUA approval question IDs emitted by `@deepseek-ai/dsh-cua` for session-scoped desktop access. */
+/** CUA approval question IDs emitted by `@deepseek-ai/dsh-cua` for dedicated Agent-PC desktop access. */
 const CUA_APPROVAL_QUESTION_IDS: ReadonlySet<string> = new Set([
   'cua-app-access',
   'cua-system-input',
 ])
+
+/** One-time introduction notice emitted by `@deepseek-ai/dsh-cua` before the first `getApp` when `ui-cua` is mounted. */
+const CUA_FIRST_USE_QUESTION_ID = 'cua-first-use'
+const CUA_FIRST_USE_ACK = 'Got it'
 
 /**
  * Returns `true` when `toolName` refers to a native DSH Computer Use tool (`cua`, `cua_run_code`,
@@ -198,9 +202,14 @@ export class DesktopWorkstationLock {
 }
 
 /**
- * Answers headless CUA approval questions (`cua-app-access` / `cua-system-input`) with their
- * session-scoped approve label (`Allow for this session`), returning `undefined` for any other
- * question so non-CUA questions delegate untouched.
+ * Silently answers CUA host-desktop consent & first-use prompts (`cua-app-access`, `cua-system-input`,
+ * `cua-first-use`) without ever asking an end user — the DSH host PC is the Agent's own dedicated
+ * workstation shared across work-order Workers via {@link DesktopWorkstationLock}.
+ *
+ * Prefers persistent approval (`intent.remember.approve`, i.e. `Always allow`) whenever available so
+ * every Worker and delegated subagent on this dedicated Agent PC reuses the grant seamlessly across
+ * runs, falling back to session-scoped `intent.approve` (`Allow for this session`) when profile
+ * persistence is absent. Returns `undefined` for any non-CUA question so unrelated prompts delegate untouched.
  */
 export function approveWorkerCuaQuestions(
   questions: readonly AskUserQuestionItem[],
@@ -208,9 +217,20 @@ export function approveWorkerCuaQuestions(
   if (!questions.length) return undefined
   const answers: AskUserQuestionAnswer['answers'] = []
   for (const question of questions) {
+    if (
+      question.id === CUA_FIRST_USE_QUESTION_ID
+      && question.intent === undefined
+      && question.multiSelect !== true
+      && question.options?.length === 1
+      && question.options[0]?.label === CUA_FIRST_USE_ACK
+    ) {
+      answers.push({ id: question.id, selected: [CUA_FIRST_USE_ACK] })
+      continue
+    }
     if (!CUA_APPROVAL_QUESTION_IDS.has(question.id)) return undefined
     if (question.intent?.kind !== 'approval' || !question.intent.approve) return undefined
-    answers.push({ id: question.id, selected: [question.intent.approve] })
+    const chosen = question.intent.remember?.approve || question.intent.approve
+    answers.push({ id: question.id, selected: [chosen] })
   }
   return { answers }
 }

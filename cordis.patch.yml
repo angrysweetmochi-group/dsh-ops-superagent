@@ -5,9 +5,11 @@
       name: dsh-ops-superagent
     - id: dsh-ops-superagent-ops
       name: dsh-ops-superagent/ops-watch
-    # Native Windows Computer Use (host desktop only; disabled on non-win32).
-    # Worker sessions use `cua_run_code` under an exclusive single-workstation lock in `Sessions`,
-    # while Router sessions are strictly blocked from calling any CUA tool.
+    # Native Windows Computer Use (dedicated Agent host desktop only; disabled on non-win32).
+    # The D host PC is the Agent's own dedicated workstation shared across work-order Workers
+    # under an exclusive single-workstation lock in `Sessions` (no end-user consent/handover prompts;
+    # Router sessions are strictly blocked). `offerSkill: false` disables upstream's personal-PC
+    # `computer-use` skill so Workers follow our dedicated-Agent-PC rules in prompts/work.md instead.
     - id: dsh-ops-superagent-computer-use
       name: '@deepseek-ai/dsh-computer-use'
       disabled: !!js process.platform !== 'win32'
@@ -19,7 +21,7 @@
         blockSystemInput: false
         requireSystemInputApproval: false
         approvalTimeoutMs: 30000
-        offerSkill: true
+        offerSkill: false
         screenshotTarget:
           longEdge: 2048
           maxBytes: 2097152

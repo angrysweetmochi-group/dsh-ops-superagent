@@ -46,7 +46,7 @@ it('defines ops-only bundle entries, native Windows CUA rows, and the worker pre
     agentPreset: 'ptc',
     blockSystemInput: false,
     requireSystemInputApproval: false,
-    offerSkill: true,
+    offerSkill: false,
     screenshotTarget: { longEdge: 2048, maxBytes: 2097152 },
   })
   expect(WORKER_PRESET).toBe('dsh-ops-superagent-worker')

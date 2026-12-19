@@ -386,7 +386,8 @@ export class Sessions {
       return undefined
     }))
     if (!isSubagent) {
-      // Headless session-scoped consent for authorized Workers currently holding the exclusive desktop workstation lock.
+      // Dedicated Agent-PC rule: D host is the Agent's own workstation shared by Workers, so CUA
+      // never prompts end users for app/input consent or first-use dismissal once this Worker holds the slot.
       disposers.push(agent.ctx.on('user-questions/request', async (request, next) => {
         if (request.agent && request.agent !== agent) return next()
         const current = store.tickets.get(ticketId)
