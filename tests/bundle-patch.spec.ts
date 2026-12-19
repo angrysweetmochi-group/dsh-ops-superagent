@@ -23,15 +23,28 @@ const flat = (rows: readonly Row[]): Row[] => rows.flatMap(row => [row, ...Array
 const presetOf = (rows: readonly Row[], id: string) => rows.map(row => row.config as { id?: string; order?: number; plugins: Row[] })
   .find(config => config?.id === id)!
 
-it('defines ops-only bundle entries and the worker preset with Windows pwsh + Linux bash 5s auto-backgrounding', async () => {
+it('defines ops-only bundle entries, native Windows CUA rows, and the worker preset with Windows pwsh + Linux bash 5s auto-backgrounding', async () => {
   const rows = await patched()
   expect(rows.map(row => row.id)).toEqual([
     'dsh-ops-superagent',
     'dsh-ops-superagent-ops',
+    'dsh-ops-superagent-computer-use',
+    'dsh-ops-superagent-cua-windows',
     'dsh-ops-superagent-worker-preset',
     'dsh-ops-superagent-router-preset',
   ])
   expect(rows.find(row => row.id === 'dsh-ops-superagent-ops')?.name).toBe('dsh-ops-superagent/ops-watch')
+  const computerUseRow = rows.find(row => row.id === 'dsh-ops-superagent-computer-use')
+  const cuaWindowsRow = rows.find(row => row.id === 'dsh-ops-superagent-cua-windows')
+  expect(computerUseRow?.name).toBe('@deepseek-ai/dsh-computer-use')
+  expect(cuaWindowsRow?.name).toBe('@deepseek-ai/dsh-cua-windows')
+  expect(cuaWindowsRow?.config).toMatchObject({
+    agentPreset: 'ptc',
+    blockSystemInput: false,
+    requireSystemInputApproval: false,
+    offerSkill: true,
+    screenshotTarget: { longEdge: 2048, maxBytes: 2097152 },
+  })
   expect(WORKER_PRESET).toBe('dsh-ops-superagent-worker')
   const preset = presetOf(rows, WORKER_PRESET)
   expect(preset).toBeDefined()

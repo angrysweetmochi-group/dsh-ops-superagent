@@ -20,8 +20,10 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import { Session, SessionId } from '@deepseek-ai/dsh-session'
+import { SessionId, type Session } from '@deepseek-ai/dsh-session'
+import { ToolCallId } from '@deepseek-ai/dsh-llm'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
+import * as ToolRegistryNative from '@deepseek-ai/dsh-tool-registry-native'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Prompts } from '../src/app/prompts.ts'
@@ -158,10 +160,14 @@ async function createRealToolRuntimeHarness(
   opts.mutateLease?.(lease)
   leases.save(lease)
 
-  // Real Cordis + SystemPrompt + ToolRuntime + Sessions registration pipeline
+  // Real Cordis + SystemPrompt + ToolRuntime + ToolRegistryNative + Sessions registration pipeline
   const ctx = new Context()
-  await ctx.plugin(SystemPrompt)
-  await ctx.plugin(ToolRuntime)
+  ctx.reflect.provide('sessionProjections', {
+    register: async () => ({ read: () => new Map(), dispose: () => {} }),
+  })
+  await ctx.plugin(SystemPrompt).await()
+  await ctx.plugin(ToolRuntime).await()
+  await ctx.plugin(ToolRegistryNative).await()
   ctx.reflect.provide('agents', { get: () => undefined })
   ctx.reflect.provide('sessionController', {
     resolveAgent: async () => ({ error: { code: 'session/not-found' } }),
@@ -199,7 +205,13 @@ async function createRealToolRuntimeHarness(
 
   const agentCtx = ctx.extend()
   const sessionId = SessionId(workerSessionId(ticket.id))
-  const session = Session.create(sessionId)
+  const session = {
+    id: sessionId,
+    header: { version: 2, id: sessionId, createdAt: Date.now(), isSeeded: false },
+    seq: 0,
+    snapshotEvents: () => [],
+    requestHeader: () => undefined,
+  } as unknown as Session
   const agent = {
     id: sessionId,
     status: 'idle',
@@ -210,32 +222,27 @@ async function createRealToolRuntimeHarness(
   // Trigger the real `Sessions.decorate(agent)` -> `Sessions.registerTool` -> `agent.ctx.tools.register`
   await ctx.parallel('agent/created', { agent, source: 'startup' })
 
-  const toolsService = (ctx as unknown as {
-    tools: {
-      execute: (exec: {
-        callId: string
-        name: string
-        arguments: Record<string, unknown>
-        agent: Agent
-        signal: AbortSignal
-      }) => Promise<{
-        isError: boolean
-        value?: Record<string, unknown>
-        error?: { message: string; info?: Record<string, unknown> }
-        content: Array<{ type: string; text?: string }>
-      }>
-    }
-  }).tools
-
   let callSeq = 0
-  const executeTool = (name: string, args: Record<string, unknown> = {}) =>
-    toolsService.execute({
-      callId: `call-${++callSeq}`,
-      name,
-      arguments: args,
+  const executeTool = async (name: string, args: Record<string, unknown> = {}) => {
+    const batch = await ctx.tools.execute({
+      calls: [{
+        type: 'tool-call',
+        id: ToolCallId(`call-${++callSeq}`),
+        name,
+        arguments: JSON.stringify(args),
+      }],
       agent,
       signal: new AbortController().signal,
     })
+    const first = batch.results[0]?.result
+    if (!first) throw new Error(`Tool "${name}" returned no batch outcome`)
+    return first as unknown as {
+      isError: boolean
+      value?: Record<string, unknown>
+      error?: { message: string; info?: Record<string, unknown> }
+      content: Array<{ type: string; text?: string }>
+    }
+  }
 
   const dispose = async () => {
     lifetime.abort()

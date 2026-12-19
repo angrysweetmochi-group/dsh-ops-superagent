@@ -43,6 +43,8 @@ import { ContextArchiver } from '../ops/context-archive.ts'
 import { WorkerLeaseManager } from '../ops/leases.ts'
 import { WorkerMcpSessionManager } from '../ops/worker-mcp.ts'
 import { Sessions } from './sessions.ts'
+import { DesktopWorkstationLock } from './desktop-slot.ts'
+import { loadModelCatalog } from './model-catalog.ts'
 import { Settings } from './settings.ts'
 import { sourceContextOf, type SourceContextDeps } from './source-context.ts'
 import type { ResourceHost } from './resources.ts'
@@ -65,6 +67,7 @@ export class Runtime extends Service implements SourceHost {
   readonly sources: SourceRegistry
   readonly commands: Commands
   readonly sessions: Sessions
+  readonly desktopSlot: DesktopWorkstationLock
   readonly settings: Settings
   readonly executor: DshExecutor
   readonly assessor: MasterAssessor
@@ -155,6 +158,7 @@ export class Runtime extends Service implements SourceHost {
       const workerMcp = this.workerMcp = new WorkerMcpSessionManager(store, leases)
       const archiver = this.archiver = new ContextArchiver(ctx, leases)
 
+      const desktopSlot = this.desktopSlot = new DesktopWorkstationLock()
       const sessions = this.sessions = new Sessions({
         context: ctx,
         store,
@@ -167,6 +171,18 @@ export class Runtime extends Service implements SourceHost {
         closing: () => this.closing(),
         environment,
         tools: (agent, ticket) => ticket ? executorTools(this.toolHost, ticket) : mainTools(this.toolHost, agent),
+        desktopSlot,
+        canUseDesktopWorkstation: (ticketId) => {
+          const lease = leases.getByTicket(ticketId)
+          if (!lease) return undefined
+          if (lease.workerRole === 'kb_summary') {
+            return '当前处于工单结案总结只读模式（kb_summary），禁止使用宿主机桌面 Computer Use 操作。'
+          }
+          if (lease.status === 'paused' || lease.status === 'stopped' || lease.status === 'revoked') {
+            return `当前工单 Worker 处于 ${lease.status} 状态，禁止继续执行宿主机桌面 Computer Use 操作。`
+          }
+          return undefined
+        },
         onWorkerToolActivity: (ticketId, toolName, args) => {
           this.opsController?.recordWorkerToolActivity(ticketId, toolName, args)
         },
@@ -201,7 +217,10 @@ export class Runtime extends Service implements SourceHost {
         environment,
         sourceLink: link,
         repliedTo: trigger => repliedTo({ store, sources }, trigger),
-        onWorkerIdle: ticketId => this.opsController.handleWorkerIdle(ticketId, this.lifetime),
+        onWorkerIdle: async ticketId => {
+          this.sessions.releaseDesktopWorkstation(ticketId, 'inputs')
+          await this.opsController.handleWorkerIdle(ticketId, this.lifetime)
+        },
       })
       this.assessor = new MasterAssessor({
         get engine() { return runtime.engine },
@@ -244,7 +263,10 @@ export class Runtime extends Service implements SourceHost {
         masterClient: () => this.opsClient(),
         config: () => this.opsConfig(),
         isTurnRunning: ticketId => executor.isTurnRunning(ticketId),
-        haltWorkerTurn: (ticketId, reason) => executor.haltWorkerTurn(ticketId, reason),
+        haltWorkerTurn: async (ticketId, reason) => {
+          await executor.haltWorkerTurn(ticketId, reason)
+          this.sessions.releaseDesktopWorkstation(ticketId, 'environment')
+        },
         killResidualJobs: ticketId => executor.killResidualJobs(ticketId),
         logger: ctx.logger,
       })
@@ -404,7 +426,7 @@ export class Runtime extends Service implements SourceHost {
       ticketEnvironment: ticket => runtime.ticketEnvironment(ticket),
       checkSetup: () => { setup.check() },
       requestPass: () => { passes.request() },
-      models: () => this.ctx.sessionController.modelCatalog(),
+      models: () => loadModelCatalog(this.ctx),
     }
   }
 
@@ -422,6 +444,7 @@ export class Runtime extends Service implements SourceHost {
       await Promise.allSettled([passes, this.effects.drain(), ...agents.map(agent => agent.whenIdle())])
       await this.executor.shutdown()
       this.executor.dispose()
+      this.desktopSlot.forceReleaseAll()
       this.sessions.dispose()
       for (const dispose of this.disposers.reverse()) dispose()
       await this.ctx.sessionPersistence.flush()

@@ -16,6 +16,10 @@
    - 自动抓取本机 Worker 真实对话记录（`snapshotEvents()` / `sessionController.inspect()`），经密钥正则脱敏后随总结稿一并回传工单归档目录，并在成功后按配置清理临时目录。
 5. **完整保留本地对话、Subagent 委派与共享外置 Skill**：
    - 管理员可在 DSH Web 面板点击「打开主控本地对话」，直接指挥主控安装外部 Skill（放入 `<skillsDir>` 后全部 Worker 自动继承）或调用本机已挂载 MCP 工具（采用黑名单裁剪，不拦截第三方 MCP 与 Windows PowerShell）。
+6. **D 宿主机原生 Windows Computer Use（仅 Worker 开放 · 唯一工位独占锁）**：
+   - 基于 DSH `0.3.0-rc.4` 原生挂载 `@deepseek-ai/dsh-computer-use` 与 `@deepseek-ai/dsh-cua-windows`（自带预编译 `dsh-cua-windows.exe`，Windows 下开箱即用，非 Windows 平台自动禁用）；
+   - **主控 Router 严格禁止**调用任何 Computer Use 工具；
+   - **唯一工位限制（`DesktopWorkstationLock`）**：整台 D 宿主机同一时刻仅允许 1 个活跃工单 Worker（及其子智能体）独占桌面工位，其余并发工单调用 `cua_run_code` 时会被明确拦截并提示占用工单号；持有者本轮结束、暂停、停止或销毁时自动释放工位并清理键鼠输入，同时支持无人工弹窗阻塞的会话级应用授权（远端现场机台仍归 F2 通道负责）。
 
 ## 架构速览
 

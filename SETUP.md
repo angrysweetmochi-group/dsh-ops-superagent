@@ -4,8 +4,10 @@
 
 ## 前置条件
 
-1. **Node.js >= 22.19**（内置原生 `fetch`、`WebSocket` 与 `node:sqlite`）及 `corepack`（`pnpm 11.x`）。
-2. **DSH CLI（`dsh`）** 已安装并加入系统 `PATH`，且已完成大模型 Provider 凭据配置。
+1. **Node.js `^24.22.3`（或 `>=26.13.1`）**（`@deepseek-ai/dsh@0.3.0-rc.4` 官方运行要求；本仓库开发/构建向下兼容 Node 22.19+）及 `corepack`（`pnpm 11.x`）。
+2. **DSH CLI（`@deepseek-ai/dsh@0.3.0-rc.4` 及以上）** 已安装并加入系统 `PATH`，且已完成大模型 Provider 凭据配置。
+   - 升级命令示例：`npm install -g @deepseek-ai/dsh@0.3.0-rc.4`
+   - 若启用 **D 宿主机原生 Windows Computer Use**（`cua_run_code`）：`@deepseek-ai/dsh-cua-windows@0.3.0-rc.4` 已内置预编译签名版 `native/bin/win-x64/dsh-cua-windows.exe`（无需额外编译 C#）；部署机需保持 **Windows 桌面处于交互式未锁屏状态**（不可作为 Session 0 无界面服务运行）。该能力默认仅向工单 Worker 按「唯一工位限制」开放，主控 Router 会话严格禁用。
 3. **工单平台主控机器人令牌**：在 `ops-platform-v3` 管理员页面签发 `bot:resolver`（DSH SuperAgent 主控智能体）令牌，确保其账号状态为 `enabled = true` 且 `publish_status = published`。
    - 切勿使用分流建单机器人（`bot:triage`）或单工单临时令牌（`opsworker_*`）。
    - 生产模式（`envScope = prod`）强制要求工单平台地址以 `https://` 开头。

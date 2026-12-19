@@ -4,9 +4,10 @@
  * Agent Center T (`POST /org/work-orders/{wo_id}/worker-context`), and safely cleans up temporary work directories.
  */
 import type { Context } from '@deepseek-ai/cordis'
-import type { SessionEvent, SessionId } from '@deepseek-ai/dsh-session'
+import type { SessionId } from '@deepseek-ai/dsh-session'
 import { rm } from 'node:fs/promises'
 import { relative, resolve } from 'node:path'
+import { readSessionEvents } from '../app/model-catalog.ts'
 import { workRoot } from '../infra/environment.ts'
 import type { WorkerLeaseManager } from './leases.ts'
 
@@ -98,23 +99,12 @@ function renderBlocks(content: unknown): { text: string; tools: string[] } {
 /** Extracts, redacts, archives, and cleans up per-work-order Worker conversation transcripts and workspaces. */
 export class ContextArchiver {
   constructor(
-    private readonly ctx: Pick<Context, 'agents' | 'sessionController'>,
+    private readonly ctx: Pick<Partial<Context>, 'agents' | 'sessionController' | 'sessionPersistence'>,
     private readonly leases: WorkerLeaseManager,
   ) {}
 
   async extractSnapshot(sessionId: string): Promise<ArchivedSessionSnapshot> {
-    let rawEvents: readonly SessionEvent[] = []
-    const liveAgent = this.ctx.agents?.get?.(sessionId as SessionId)
-    if (liveAgent?.session && typeof liveAgent.session.snapshotEvents === 'function') {
-      rawEvents = liveAgent.session.snapshotEvents()
-    } else if (this.ctx.sessionController && typeof this.ctx.sessionController.inspect === 'function') {
-      try {
-        const inspected = await this.ctx.sessionController.inspect(sessionId as SessionId)
-        rawEvents = inspected?.events ?? []
-      } catch {
-        rawEvents = []
-      }
-    }
+    const rawEvents = await readSessionEvents(this.ctx, sessionId as SessionId)
 
     const entries: ArchivedMessageEntry[] = []
     let toolCallsCount = 0

@@ -16,7 +16,12 @@ export async function initializeRoleModel(ctx: Context, agent: Agent, model: Rol
   if (!model) return
   if (agent.session.requestHeader() || agent.session.snapshotEvents().some(event => event.type === 'model/selection')) return
   const selected = await resolveRoleModel(ctx, model)
-  // Avoid selectModel because it mutates the global DSH default; inject the selection for the initial request only.
+  // Avoid selectModel because it mutates the global DSH default; prefer DSH 0.3's Agent.model.select() when available.
+  if (typeof agent.model?.select === 'function') {
+    agent.model.select(selected)
+    await ctx.sessionPersistence.flush()
+    return
+  }
   agent.session.append('model/selection', selected)
   let initial = true
   let assembled: ModelSelection | undefined

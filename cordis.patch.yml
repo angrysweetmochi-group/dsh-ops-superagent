@@ -5,6 +5,24 @@
       name: dsh-ops-superagent
     - id: dsh-ops-superagent-ops
       name: dsh-ops-superagent/ops-watch
+    # Native Windows Computer Use (host desktop only; disabled on non-win32).
+    # Worker sessions use `cua_run_code` under an exclusive single-workstation lock in `Sessions`,
+    # while Router sessions are strictly blocked from calling any CUA tool.
+    - id: dsh-ops-superagent-computer-use
+      name: '@deepseek-ai/dsh-computer-use'
+      disabled: !!js process.platform !== 'win32'
+    - id: dsh-ops-superagent-cua-windows
+      name: '@deepseek-ai/dsh-cua-windows'
+      disabled: !!js process.platform !== 'win32'
+      config:
+        agentPreset: ptc
+        blockSystemInput: false
+        requireSystemInputApproval: false
+        approvalTimeoutMs: 30000
+        offerSkill: true
+        screenshotTarget:
+          longEdge: 2048
+          maxBytes: 2097152
     # Dedicated Worker preset (WORKER_PRESET in src/presets.ts): 1 work order = 1 persistent Worker session.
     # Foreground shell commands move to a background job after 5 s so pause/stop and human follow-ups are never blocked.
     - id: dsh-ops-superagent-worker-preset

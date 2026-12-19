@@ -1,15 +1,23 @@
 /** Lifecycle, prompt/tool/skill decoration, message delivery, and budget retry tracking for orchestrator and worker DSH sessions. */
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
+import type {} from '@deepseek-ai/dsh-cua'
+import type {} from '@deepseek-ai/dsh-user-questions'
 import type { MessageId } from '@deepseek-ai/dsh-llm'
 import { scopeParentOf } from '@deepseek-ai/dsh-scope'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import { dirname } from 'node:path'
 import { z } from 'zod'
 import { key, liveTicket, type Ticket } from '../core/index.ts'
-import { mandateInstructions, ticketOfSession } from '../executor/dsh.ts'
+import { mandateInstructions, ticketOfSession, workerSessionId } from '../executor/dsh.ts'
 import type { HealthEntry } from '../infra/health.ts'
 import { AgentDelivery, messageId } from './delivery.ts'
+import {
+  COMPUTER_USE_TOOL_NAMES,
+  DesktopWorkstationLock,
+  approveWorkerCuaQuestions,
+  isComputerUseTool,
+} from './desktop-slot.ts'
 import type { Effects } from './effects.ts'
 import type { Variable } from './execution-environment.ts'
 import { RetryHealth } from './retry-health.ts'
@@ -41,6 +49,10 @@ export interface SessionsHost {
   onWorkerToolActivity?: (ticketId: string, toolName: string, args: unknown) => void
   /** Optional observer called on Worker session lifecycle events (`turn/start`, `step/start`, `llm/retry`, `turn/end`). */
   onWorkerTurnEvent?: (ticketId: string, eventType: string, data?: Record<string, unknown>) => void
+  /** Optional shared host desktop workstation lock ("唯一工位限制") enforcing single-Worker CUA occupancy. */
+  desktopSlot?: DesktopWorkstationLock
+  /** Optional extra guard run before acquiring the host desktop lock (e.g. blocks `kb_summary` or paused/revoked leases). */
+  canUseDesktopWorkstation?: (ticketId: string, toolName: string) => string | undefined
 }
 
 /**
@@ -70,8 +82,10 @@ export const DENIED_WORKER_TOOLS: readonly string[] = [
   'session_send', 'settings_update',
 ]
 
-/** Denylist for the local Router session: keeps full local chat, pwsh, fs write/edit, subagent, and external MCP/Skill installation. */
-export const DENIED_ROUTER_TOOLS: readonly string[] = []
+/** Denylist for the local Router session: keeps full local chat, pwsh, fs write/edit, subagent, and external Skill installation, while blocking host Computer Use (Worker-only). */
+export const DENIED_ROUTER_TOOLS: readonly string[] = [...COMPUTER_USE_TOOL_NAMES]
+
+const ROUTER_CUA_DENIED = '主控会话（Router）不负责执行宿主机桌面操作，Computer Use 仅向持有唯一工位的工单 Worker 开放。'
 
 /** Filters a denylist down to tools actually present in the parent scope (DSH `restrict` refuses unknown names). */
 export function selectDeniedTools(availableNames: Iterable<string>, denylist: readonly string[]): string[] {
@@ -107,9 +121,11 @@ export class Sessions {
   private readonly bindings = new Map<Agent, SessionBinding>()
   private readonly retryHealth = new RetryHealth()
   private readonly ctx: Context
+  readonly desktopSlot: DesktopWorkstationLock
   /** Registers ordered `relay` and `notice` effect handlers that deliver to the main Session. */
   constructor(private readonly host: SessionsHost) {
     this.ctx = host.context
+    this.desktopSlot = host.desktopSlot ?? new DesktopWorkstationLock()
     this.agentDelivery = new AgentDelivery(host.context)
     // Deliver relays and notices to the main Session in the order they were queued.
     host.effects.handle('relay', ({ text }, requestId) => this.prompt(host.masterId, requestId, text, 'steer'), { ordered: true })
@@ -119,6 +135,8 @@ export class Sessions {
   install(): void {
     const ctx = this.ctx
     ctx.on('agent/disposed', ({ agent }) => {
+      const ticketId = ticketOfSession(agent.id)
+      if (ticketId) this.releaseDesktopWorkstation(ticketId, 'environment', agent)
       this.release(agent)
       this.retryHealth.clear(agent.id); this.updateModelHealth()
     })
@@ -150,8 +168,36 @@ export class Sessions {
       })
     })
     ctx.on('agent/status', ({ agent, status }) => {
-      if (status === 'idle' && !this.host.closing()) { this.retryHealth.clear(agent.id); this.updateModelHealth() }
+      if (status === 'idle' && !this.host.closing()) {
+        this.retryHealth.clear(agent.id); this.updateModelHealth()
+        const binding = this.bindings.get(agent)
+        const ticketId = ticketOfSession(agent.id)
+        if (ticketId && binding && !binding.subagent) {
+          this.releaseDesktopWorkstation(ticketId, 'inputs', agent)
+        }
+      }
     })
+  }
+  /**
+   * Releases the exclusive host desktop workstation slot held by `ticketId` (if any) and best-effort
+   * releases any held CUA keyboard/mouse inputs or persistent `cua_run_code` process on that agent.
+   */
+  releaseDesktopWorkstation(
+    ticketId: string,
+    cleanup: 'inputs' | 'environment' = 'inputs',
+    knownAgent?: Agent,
+  ): boolean {
+    const released = this.desktopSlot.release(ticketId)
+    if (!released) return false
+    const programs = this.ctx.get?.('cuaPrograms')
+    const agent = knownAgent ?? this.ctx.agents?.get?.(workerSessionId(ticketId) as SessionId)
+    if (programs && agent) {
+      const op = cleanup === 'environment' ? programs.release(agent) : programs.releaseInputs(agent)
+      void op.catch((error: unknown) => {
+        this.ctx.logger?.warn?.('dsh-ops-superagent: CUA cleanup (%s) failed for %s: %s', cleanup, ticketId, String(error))
+      })
+    }
+    return true
   }
   /** Resolves or creates session `id` in workspace `cwd`, initializes its role model, decorates it with prompts/skills/tools, sets `danger-full-access` permissions, and renames it to `title`. */
   async ensure(id: string, cwd: string, title: string, role: 'orchestrator' | 'worker'): Promise<Agent> {
@@ -273,20 +319,24 @@ export class Sessions {
       this.bindSkills(binding, host.prompts.current())
     })
     binding.disposers.push(() => { skillScope.dispose().catch((error: unknown) => { this.ctx.logger.warn('dsh-superagent could not release a skill scope: %s', String(error)) }) })
-    await skillScope
+    await skillScope.await()
     // Bail out if the agent was disposed while awaiting the skill scope.
     if (this.bindings.get(agent) !== binding) return
     const register = this.registerTool(agent, binding)
     for (const tool of host.tools(agent, ticket)) register(tool.name, tool.description, tool.schema, tool.execute)
     if (master) {
-      // Main Router session keeps full local chat, pwsh/bash, fs write/edit, subagent, and external MCP/Skill installation.
+      // Main Router session keeps full local chat, pwsh/bash, fs write/edit, subagent, and external MCP/Skill installation,
+      // while Computer Use (`cua` / `cua_run_code` / `mcp__*cua*`) is strictly denied on Router.
       const parent = scopeParentOf(agent)
       const deny = DENIED_ROUTER_TOOLS.filter(name => agent.ctx.tools.get(name, parent))
       if (deny.length) binding.disposers.push(agent.ctx.tools.restrict({ deny }))
-      binding.disposers.push(agent.ctx.tools.guard(execution => noWait(execution, () => this.routed(agent))))
+      binding.disposers.push(agent.ctx.tools.guard(execution => {
+        if (isComputerUseTool(execution.name)) return ROUTER_CUA_DENIED
+        return noWait(execution, () => this.routed(agent))
+      }))
     } else {
-      // Executor Session uses denylist filtering so external MCP tools pass through while dangerous meta-tools stay blocked.
-      binding.disposers.push(...this.workOnly(agent, ticket!.id))
+      // Executor Session uses denylist filtering so external MCP tools & Windows CUA pass through under exclusive workstation guard.
+      binding.disposers.push(...this.workOnly(agent, ticket!.id, false))
     }
   }
   /**
@@ -308,7 +358,7 @@ export class Sessions {
    * (see the executor). Read inherited tools through the parent scope, which includes the preset's tools. The global view
    * misses preset tools; the agent's own view also includes local tools such as subagent, which restrict refuses to name.
    */
-  private workOnly(agent: Agent, ticketId: string): (() => void)[] {
+  private workOnly(agent: Agent, ticketId: string, isSubagent = false): (() => void)[] {
     const store = this.host.store
     const parent = scopeParentOf(agent)
     const deny = DENIED_WORKER_TOOLS.filter(name => agent.ctx.tools.get(name, parent))
@@ -317,9 +367,28 @@ export class Sessions {
     disposers.push(agent.ctx.tools.guard(execution => {
       const current = store.tickets.get(ticketId)
       if (!current || !liveTicket(current)) return 'Ticket ended; new work needs a new authorized ticket'
+      if (isComputerUseTool(execution.name)) {
+        const policyDenial = this.host.canUseDesktopWorkstation?.(ticketId, execution.name)
+        if (policyDenial) return policyDenial
+        const workOrderId = current.execution?.name || current.title || ticketId
+        const acquired = this.desktopSlot.acquire(ticketId, workOrderId)
+        if (!acquired.ok) return acquired.reason
+      }
       this.host.onWorkerToolActivity?.(ticketId, execution.name, execution.arguments)
       return undefined
     }))
+    if (!isSubagent) {
+      // Headless session-scoped consent for authorized Workers currently holding the exclusive desktop workstation lock.
+      disposers.push(agent.ctx.on('user-questions/request', async (request, next) => {
+        if (request.agent && request.agent !== agent) return next()
+        const current = store.tickets.get(ticketId)
+        if (!current || !liveTicket(current)) return next()
+        if (!this.desktopSlot.holds(ticketId)) return next()
+        if (this.host.canUseDesktopWorkstation?.(ticketId, 'cua_run_code')) return next()
+        const answer = approveWorkerCuaQuestions(request.questions)
+        return answer ?? next()
+      }, { prepend: true }))
+    }
     return disposers
   }
   /**
@@ -335,7 +404,7 @@ export class Sessions {
     }
     const ticketId = parent === undefined ? undefined : ticketOfSession(parent)
     if (ticketId === undefined || !this.host.store.tickets.get(ticketId)) return
-    this.bindings.set(agent, { disposers: this.workOnly(agent, ticketId), subagent: true })
+    this.bindings.set(agent, { disposers: this.workOnly(agent, ticketId, true), subagent: true })
   }
   /** Register built-in, team, and operator-installed external `<skillsDir>` skills into the agent's skill scope (hot-reloading when `<skillsDir>` changes). */
   private bindSkills(binding: SessionBinding, version: PromptVersion): void {
@@ -396,6 +465,9 @@ export class Sessions {
       try { dispose() } catch (error) { this.ctx.logger.warn('dsh-superagent could not release what it registered for a Session: %s', String(error)) }
     }
   }
-  /** Releases prompt sections, skills, and tools registered by `Sessions` across all decorated agents. */
-  dispose(): void { for (const agent of [...this.bindings.keys()]) this.release(agent) }
+  /** Releases prompt sections, skills, desktop workstation locks, and tools registered by `Sessions` across all decorated agents. */
+  dispose(): void {
+    this.desktopSlot.forceReleaseAll()
+    for (const agent of [...this.bindings.keys()]) this.release(agent)
+  }
 }

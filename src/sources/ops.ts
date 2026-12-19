@@ -126,6 +126,15 @@ export function describeWorkerToolActivityPlain(
   if (name === 'ops_lookup_operation' || name === 'f2_machine_read_job_result') {
     return { label: '等待并核对目标机台返回结果', stage: 'waiting_tool' }
   }
+  if (name === 'cua_get_api_reference') {
+    return null
+  }
+  if (name === 'cua_reset') {
+    return { label: '重置本机桌面自动化环境', stage: 'working' }
+  }
+  if (name === 'cua' || name === 'cua_run_code' || name.startsWith('cua_') || (name.startsWith('mcp__') && name.includes('cua'))) {
+    return { label: '在宿主机桌面界面查看并操作软件', stage: 'waiting_tool' }
+  }
   if (name.includes('knowledge') || name === 'skill_search' || name === 'skill_read' || name === 'skill_list') {
     return { label: '查阅 PyCCD 知识库核对软件功能', stage: 'working' }
   }
