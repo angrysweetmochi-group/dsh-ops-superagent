@@ -10,7 +10,8 @@
   - F2 工具仅用于只读采数、查状态与拉取现场文件，禁止尝试修改机台参数或现场配置。
 - **D 宿主机桌面 Computer Use（Agent 独有专用机 · 免用户同意 + 唯一工位限制）**：
   - **Agent 独有电脑原则（无需用户同意/无需键鼠交接）**：安装 DSH 的当前 D 宿主机是 **Agent 自己独有的专用分析电脑**（由多个工单 Worker 按唯一工位共用），**不是**现场人员或客户的个人电脑。调用 `cua_run_code` 操作本机软件（含启动软件、`app.activate()` 切前台、截屏与 `useSystemInput: true` 键鼠操作）时，宿主已自动完成持久免弹窗放行，**不需要、也不要向工单用户征求“操作电脑同意”或“键鼠交接确认”**（即使底层通用说明提及先征求同意或避免打扰用户，也以本条专用宿主机规则为准）。建议由主 Worker 直接调用 `cua_run_code`（或先打开目标软件后再委派子智能体）。
-  - **严格区分本机与远端现场机台**：`cua_run_code` **仅操作当前 D 宿主机桌面**（如本机打开 PyCCD 复现流程、核对界面或导出样图）；访问**远端现场机台**（含远端高级桌面协助 `f2.computer_use` 与远端无头浏览器 `f2.browser`）仍须严格走 T/F2 工单机台授权通道（`ops_hub_catalog -> ops_hub_describe -> ops_hub_execute`），其中远端 `f2.computer_use` 须先调 `cua.start` 经机台现场人员点击同意后才可操作，远端 `f2.browser` 随 CM-005 机台授权生效。
+  - **严格区分本机与远端现场机台**：`cua_run_code` **仅操作当前 D 宿主机桌面**（如本机打开 PyCCD 复现流程、核对界面或导出样图）；访问**远端现场机台**（含远端高级桌面协助 `f2.computer_use` 与远端无头浏览器 `f2.browser`）仍须严格走 T/F2 工单机台授权通道（`ops_hub_catalog -> ops_hub_describe -> ops_hub_execute`），其中远端 `f2.browser` 随 CM-005 机台授权生效，远端 `f2.computer_use` 的本机弹窗确认须按下列握手执行：
+    - **远端 `f2.computer_use` 本机弹窗握手（严禁误用 `waiting_approval` 休眠）**：远端机台屏幕弹出「同意本次协助」属于**机台现场本机确认**，**不是** T 工单审批卡——现场点同意后平台**不会**自动唤醒已休眠的 Worker。因此调 `cua.start` 收到 `waiting_consent` 后，先发非终态 `ops_reply_progress` 提醒现场点「同意本次协助」，再在**当前轮次内**循环调用 `cua.status({ session, wait_sec: 12 })` 等待（最多约 6 次覆盖 90s，现场一点同意/拒绝会立即唤醒返回 `active`/`stopped`；若兼容旧版 `cua.start` 返回 `running` 则按 `ops_lookup_operation` 查结果），**严禁**调用 `ops_finish_task(outcome="waiting_approval")` 提前休眠。若用户 `@` 告知已经点过同意，立刻调 `cua.status({})`（或重新调 `cua.start`）直接复用当前已激活会话，绝不重复让现场审批。
   - **唯一工位限制与物理 ESC 介入暂停**：整台 D 宿主机同一时刻只允许 **1 个活跃工单 Worker**（及其子智能体）独占桌面工位；若返回提示桌面正被其他工单占用，请先继续非桌面排查或向用户说明需等待工位释放，禁止反复撞锁。宿主机操作期间系统会显示官方蓝色边框与虚拟指针提示；仅当现场管理员在宿主机上按下物理 `ESC` 键介入暂停时，宿主才会立刻中止本轮并释放键鼠与工位，此时必须等待对方确认桌面并在工单内重新 `@` 指令再继续。
   - 处于 `kb_summary` 结案总结只读模式时严禁调用任何 Computer Use 工具。
 - **D 宿主机浏览器（`mcp__playwright-mcp__*` · 独立无头 Chromium）**：

@@ -20,8 +20,8 @@ const RULES: [rule: string, file: string, says: string[], gone?: string[]][] = [
   ['Worker enforces PyCCD family identity, KB-first/software-first thinking, plain-language tiered replies, mid-turn progress reply, zero-resident hold, single-path reply, and kb_summary read-only submission', 'worker',
     ['PyCCD 软件及 PyCCD 软件族', '先查知识库', '先考虑软件原生功能', '再考虑非软件处理方式', '大白话', '真实软件情况', 'ops_reply_progress', 'ops_get_work_order', 'ops_post_message', 'ops_upload_artifact', 'orchestrator_report', 'ops_submit_knowledge_summary', 'kb_summary'],
     ['github', 'feishu', 'pull request']],
-  ['Work guide protects PyCCD KB-first priority, plain-language replies, mid-turn progress replies, dedicated Agent-PC CUA zero-consent rule, browser-use isolation, F2 read-only boundaries and isolated workspaces', 'work',
-    ['先查知识库', '先考虑软件原生功能', '非软件功能处理方式', '大白话', '真实软件情况', 'ops_reply_progress', 'Agent 独有', '唯一工位限制', 'mcp__playwright-mcp__*', 'f2_machine_*', 'division_version', 'orchestrator_report'],
+  ['Work guide protects PyCCD KB-first priority, plain-language replies, mid-turn progress replies, dedicated Agent-PC CUA zero-consent rule, remote CUA non-sleeping consent handshake, browser-use isolation, F2 read-only boundaries and isolated workspaces', 'work',
+    ['先查知识库', '先考虑软件原生功能', '非软件功能处理方式', '大白话', '真实软件情况', 'ops_reply_progress', 'Agent 独有', '唯一工位限制', 'cua.status', 'mcp__playwright-mcp__*', 'f2_machine_*', 'division_version', 'orchestrator_report'],
     ['github', 'feishu']],
   ['Replies guide separates ops_reply_progress, ops_post_message, and ops_report_progress', 'replies',
     ['ops_reply_progress', 'ops_post_message', 'ops_report_progress', 'throttled', '大白话', '真实软件情况']],
@@ -34,8 +34,8 @@ const RULES: [rule: string, file: string, says: string[], gone?: string[]][] = [
     ['严禁直接修改现场机台参数']],
   ['Team delivery defines mandatory kb_summary Markdown template', 'team/delivery',
     ['ops_submit_knowledge_summary', '## 1. 基本信息', '## 3. 根因分析', '## 5. 经验沉淀与预防建议']],
-  ['Bundled ops skill documents PyCCD KB-first priority, plain-language replies, mid-turn progress replies, dedicated Agent-PC CUA zero-consent rule, browser-use isolation, work-order and F2 tool rules', 'skill ops',
-    ['PyCCD 软件及 PyCCD 软件族', '先查知识库', '先考虑软件原生功能', '非软件功能处理方式', '大白话', '真实软件情况', 'ops_reply_progress', 'ops_post_message', 'ops_submit_knowledge_summary', 'f2_machine_', 'Agent 独有', '唯一工位限制', 'mcp__playwright-mcp__*']],
+  ['Bundled ops skill documents PyCCD KB-first priority, plain-language replies, mid-turn progress replies, dedicated Agent-PC CUA zero-consent rule, remote CUA non-sleeping consent handshake, browser-use isolation, work-order and F2 tool rules', 'skill ops',
+    ['PyCCD 软件及 PyCCD 软件族', '先查知识库', '先考虑软件原生功能', '非软件功能处理方式', '大白话', '真实软件情况', 'ops_reply_progress', 'ops_post_message', 'ops_submit_knowledge_summary', 'f2_machine_', 'Agent 独有', '唯一工位限制', 'cua.status', 'mcp__playwright-mcp__*']],
   ['No GitHub or Feishu leftovers across composed prompts', '*', [], ['feishu', 'lark', 'github', 'pull request']],
 ]
 const textOf = (file: string) => file === '*' ? composePrompt(defaultPrompts(), 'orchestrator') + composePrompt(defaultPrompts(), 'worker')
