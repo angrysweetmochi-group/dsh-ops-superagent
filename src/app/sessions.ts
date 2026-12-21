@@ -21,6 +21,7 @@ import {
 } from './desktop-slot.ts'
 import type { Effects } from './effects.ts'
 import type { Variable } from './execution-environment.ts'
+import type { SessionUsageEventLike } from '../ops/token-usage.ts'
 import { RetryHealth } from './retry-health.ts'
 import { initializeRoleModel } from './role-models.ts'
 import { bundledSkills, scanExternalSkills } from './skill-files.ts'
@@ -50,6 +51,12 @@ export interface SessionsHost {
   onWorkerToolActivity?: (ticketId: string, toolName: string, args: unknown) => void
   /** Optional observer called on Worker session lifecycle events (`turn/start`, `step/start`, `llm/retry`, `turn/end`). */
   onWorkerTurnEvent?: (ticketId: string, eventType: string, data?: Record<string, unknown>) => void
+  /** Optional observer called when a Worker or Worker-subagent session is bound, seeding historical metadata without re-emitting usage. */
+  onWorkerSessionBound?: (ticketId: string, sessionId: string, snapshotEvents: readonly SessionUsageEventLike[]) => void
+  /** Optional observer called for Worker & Worker-subagent session events relevant to LLM token usage accounting. */
+  onWorkerSessionEvent?: (ticketId: string, sessionId: string, event: SessionUsageEventLike, meta: { subagent: boolean }) => void
+  /** Optional observer called when a decorated Agent session is disposed. */
+  onWorkerSessionDisposed?: (sessionId: string) => void
   /** Optional shared host desktop workstation lock ("唯一工位限制") enforcing single-Worker CUA occupancy. */
   desktopSlot?: DesktopWorkstationLock
   /** Optional extra guard run before acquiring the host desktop lock (e.g. blocks `kb_summary` or paused/revoked leases). */
@@ -62,7 +69,7 @@ export interface SessionsHost {
  * What Sessions registered for an agent it decorated: the releases of its prompt section, tools and skill scope, the scope
  * its skills are registered in, and the skills of one prompt revision; for a worker's subagent, only its tool limits.
  */
-interface SessionBinding { disposers: (() => void)[]; scope?: Context; skills?: { revision: number; externalKey: string; dispose: () => void }; subagent?: true }
+interface SessionBinding { disposers: (() => void)[]; scope?: Context; skills?: { revision: number; externalKey: string; dispose: () => void }; subagent?: true; parentTicketId?: string }
 
 import { ROUTER_PRESET, WORKER_PRESET } from '../presets.ts'
 export { ROUTER_PRESET, WORKER_PRESET }
@@ -140,22 +147,35 @@ export class Sessions {
     ctx.on('agent/disposed', ({ agent }) => {
       const ticketId = ticketOfSession(agent.id)
       if (ticketId) this.releaseDesktopWorkstation(ticketId, 'environment', agent)
+      this.host.onWorkerSessionDisposed?.(agent.id)
       this.release(agent)
       this.retryHealth.clear(agent.id); this.updateModelHealth()
     })
     ctx.on('session/event', (session, event) => {
       const agent = ctx.agents.get(session.id)
       const binding = agent && agent.session === session ? this.bindings.get(agent) : undefined
-      if (!agent || !binding || binding.subagent) return
+      if (!agent || !binding) return
+      const evType: string = event.type
+      const ownerTicketId = binding.subagent ? binding.parentTicketId : ticketOfSession(session.id)
+      if (
+        ownerTicketId
+        && (evType === 'assistant/message' || evType === 'step/start' || evType === 'request/context' || evType === 'request/header')
+      ) {
+        this.host.onWorkerSessionEvent?.(ownerTicketId, session.id, {
+          type: evType,
+          seq: event.seq,
+          time: event.time,
+          data: event.data,
+        }, { subagent: Boolean(binding.subagent) })
+      }
+      if (binding.subagent) return
       this.retryHealth.observe(agent.id, event)
       this.updateModelHealth()
-      const ticketId = ticketOfSession(session.id)
-      const evType: string = event.type
-      if (ticketId && (evType === 'turn/start' || evType === 'step/start' || evType === 'llm/retry' || evType === 'turn/end')) {
+      if (ownerTicketId && (evType === 'turn/start' || evType === 'step/start' || evType === 'llm/retry' || evType === 'turn/end')) {
         const data = event.data && typeof event.data === 'object' && !Array.isArray(event.data)
           ? (event.data as Record<string, unknown>)
           : undefined
-        this.host.onWorkerTurnEvent?.(ticketId, evType, data)
+        this.host.onWorkerTurnEvent?.(ownerTicketId, evType, data)
       }
     })
     ctx.on('agent/created', async ({ agent }) => { await this.decorate(agent); return undefined })
@@ -313,7 +333,9 @@ export class Sessions {
     if (!master && !ticket) { this.limitSubagent(agent); return }
     const binding: SessionBinding = { disposers: [] }
     this.bindings.set(agent, binding)
-    this.retryHealth.restore(agent.id, agent.session.snapshotEvents())
+    const snapshot = agent.session.snapshotEvents()
+    this.retryHealth.restore(agent.id, snapshot)
+    if (ticket) this.host.onWorkerSessionBound?.(ticket.id, agent.id, snapshot)
     if (agent.status === 'idle') this.retryHealth.clear(agent.id)
     this.updateModelHealth()
     // Disable variable interpolation so literal ${{ ... }} expressions in team prompts are preserved.
@@ -419,7 +441,9 @@ export class Sessions {
     }
     const ticketId = parent === undefined ? undefined : ticketOfSession(parent)
     if (ticketId === undefined || !this.host.store.tickets.get(ticketId)) return
-    this.bindings.set(agent, { disposers: this.workOnly(agent, ticketId, true), subagent: true })
+    this.bindings.set(agent, { disposers: this.workOnly(agent, ticketId, true), subagent: true, parentTicketId: ticketId })
+    const snapshot = typeof agent.session.snapshotEvents === 'function' ? agent.session.snapshotEvents() : []
+    this.host.onWorkerSessionBound?.(ticketId, agent.id, snapshot)
   }
   /** Register built-in, team, and operator-installed external `<skillsDir>` skills into the agent's skill scope (hot-reloading when `<skillsDir>` changes). */
   private bindSkills(binding: SessionBinding, version: PromptVersion): void {

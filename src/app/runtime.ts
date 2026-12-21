@@ -225,6 +225,15 @@ export class Runtime extends Service implements SourceHost {
         onWorkerTurnEvent: (ticketId, eventType, data) => {
           this.opsController?.recordWorkerTurnEvent(ticketId, eventType, data)
         },
+        onWorkerSessionBound: (ticketId, sessionId, snapshotEvents) => {
+          this.opsController?.seedWorkerTokenUsageSession(ticketId, sessionId, snapshotEvents)
+        },
+        onWorkerSessionEvent: (ticketId, sessionId, event, meta) => {
+          this.opsController?.recordWorkerSessionEvent(ticketId, sessionId, event, meta)
+        },
+        onWorkerSessionDisposed: sessionId => {
+          this.opsController?.clearWorkerTokenUsageSession(sessionId)
+        },
       })
       const policyChanged: EngineForSettings['policyChanged'] = (from, to, eff) => { this.engine.policyChanged(from, to, eff) }
       this.settings = new Settings({
@@ -485,6 +494,8 @@ export class Runtime extends Service implements SourceHost {
       await Promise.allSettled([passes, this.effects.drain(), ...agents.map(agent => agent.whenIdle())])
       await this.executor.shutdown()
       this.executor.dispose()
+      this.opsController.clearTokenUsageTimers()
+      await this.opsController.flushAllPendingTokenUsage(AbortSignal.timeout(3_000)).catch(() => {})
       this.desktopEscMonitor.dispose()
       this.desktopSlot.forceReleaseAll()
       this.sessions.dispose()

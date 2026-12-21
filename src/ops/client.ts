@@ -9,6 +9,7 @@ import { open, readFile, stat } from 'node:fs/promises'
 import { basename, extname } from 'node:path'
 import { Readable } from 'node:stream'
 import { setTimeout as delay } from 'node:timers/promises'
+import type { PersistedTokenUsageEvent } from '../kv.ts'
 
 export const AGENT_KIT_PROTOCOL_VERSION = '2'
 export const DEFAULT_T_CENTER_URL = 'https://110.42.211.132:8080/personal-assistant/center/v1'
@@ -1271,6 +1272,8 @@ export class OpsApiClient {
       activity_state?: WorkerActivityState
       waiting_for?: string
       upload_progress?: OpsUploadProgress
+      token_usage?: PersistedTokenUsageEvent
+      token_usage_events?: PersistedTokenUsageEvent[]
     } = {},
     payloadOrSignal?: {
       action_text?: string
@@ -1279,6 +1282,8 @@ export class OpsApiClient {
       activity_state?: WorkerActivityState
       waiting_for?: string
       upload_progress?: OpsUploadProgress
+      token_usage?: PersistedTokenUsageEvent
+      token_usage_events?: PersistedTokenUsageEvent[]
     } | AbortSignal,
     maybeSignal?: AbortSignal,
   ) {
@@ -1296,8 +1301,30 @@ export class OpsApiClient {
         activity_state: payload.activity_state ?? 'idle',
         ...(payload.waiting_for !== undefined ? { waiting_for: payload.waiting_for.slice(0, 80) } : {}),
         ...(payload.upload_progress ? { upload_progress: payload.upload_progress } : {}),
+        ...(payload.token_usage ? { token_usage: payload.token_usage } : {}),
+        ...(payload.token_usage_events && payload.token_usage_events.length > 0
+          ? { token_usage_events: payload.token_usage_events.slice(0, 100) }
+          : {}),
       },
       signal,
+    })
+  }
+
+  /**
+   * Reports one or more normalized LLM token usage events to Agent Center T (`POST /org/token-usage`),
+   * which signs and forwards them to M's `POST /internal/agent/v1/work.token_usage`.
+   */
+  reportTokenUsage(
+    events: readonly PersistedTokenUsageEvent[],
+    opts: { workOrderId?: string; signal?: AbortSignal } = {},
+  ) {
+    const cleanWo = (opts.workOrderId ?? '').trim()
+    return this.request<Record<string, unknown>>('POST', '/org/token-usage', {
+      body: {
+        ...(cleanWo ? { work_order_id: cleanWo } : {}),
+        events: events.slice(0, 100),
+      },
+      signal: opts.signal,
     })
   }
 

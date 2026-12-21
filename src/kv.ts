@@ -217,6 +217,34 @@ export interface PersistedMentionFallbackState {
   updatedAt: string
 }
 
+/** Contract-aligned LLM token usage telemetry event buffered for idempotent D -> T -> M reporting. */
+export interface PersistedTokenUsageEvent {
+  idempotency_key: string
+  work_order_id: string
+  run_id?: string
+  task_ref?: string
+  lease_id?: string
+  agent_actor_id?: string
+  agent_name?: string
+  agent_kind?: string
+  trigger_actor_id?: string
+  trigger_actor_name?: string
+  trigger_actor_type?: string
+  trigger_message_id?: string
+  provider?: string
+  model?: string
+  inputTokens: number
+  outputTokens: number
+  cacheReadTokens?: number
+  cacheWriteTokens?: number
+  reasoningTokens?: number
+  totalTokens: number
+  request_count: number
+  latency_ms?: number
+  recorded_at: string
+  source?: string
+}
+
 /** Recorded when legacy `ops-wo-lease:<woId>` cache cannot be unambiguously mapped to one `(actor, run, lease)`. */
 export interface LegacyMigrationConflict {
   woId: string
@@ -274,6 +302,11 @@ export interface PersistedWorkerLease {
   activeTaskState?: 'idle' | 'queued' | 'claimed' | 'waiting_approval' | 'done' | 'failed'
   pendingApprovalRequestId?: string
   pendingApprovalTaskRef?: string
+  /** Latest human/external trigger attribution for this Worker's active turn (forwarded on LLM token usage events). */
+  lastTriggerActorId?: string
+  lastTriggerActorName?: string
+  lastTriggerActorType?: string
+  lastTriggerMessageId?: string
   status: 'active' | 'paused' | 'stopped' | 'completed' | 'revoked'
   adminOverrideStopped?: boolean
   removedFromOrder?: boolean
@@ -333,6 +366,8 @@ export const KV = {
     pendingControlAcksByInstance: family<PersistedPendingControlAck[], [instanceKey: string]>('ops-inst-pending-acks:'),
     ackedCommandsByInstance: family<string[], [instanceKey: string]>('ops-inst-acked-cmds:'),
     mentionFallbackByInstance: family<PersistedMentionFallbackState, [instanceKey: string]>('ops-inst-mention-fb:'),
+    /** Durable per-instance outbox of unsent LLM token usage events awaiting T acknowledgement. */
+    tokenUsageOutboxByInstance: family<PersistedTokenUsageEvent[], [instanceKey: string]>('ops-inst-token-usage:'),
     /** Per-instance T directed SSE/poll event cursor (`org_event_inbox.id`). */
     workerEventCursorByInstance: family<number, [instanceKey: string]>('ops-inst-t-ev-cursor:'),
     /** Per-environment T controller SSE/poll event cursor (`org_event_inbox.id`). */

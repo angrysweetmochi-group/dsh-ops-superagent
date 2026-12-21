@@ -46,6 +46,17 @@ import {
   type WorkerLeaseManager,
 } from '../ops/leases.ts'
 import { isPollableUploadApproval, parseGrantSnapshot, parseHoldObject, WorkerMcpSessionManager } from '../ops/worker-mcp.ts'
+import {
+  buildOpsTokenUsageEvent,
+  extractTriggerAttributionFromMessage,
+  normalizeTriggerAttribution,
+  SessionTokenUsageTracker,
+  TokenUsageReporter,
+  type OpsTokenUsageEvent,
+  type SessionUsageEventLike,
+  type TokenUsageFlushResult,
+  type TriggerAttribution,
+} from '../ops/token-usage.ts'
 import { health, sourceContext, type SourceContext } from './host.ts'
 import type { SourceKind } from './kind.ts'
 
@@ -485,6 +496,8 @@ export interface OpsOutageReport {
  */
 export class OpsWorkOrderController {
   readonly workerMcp: WorkerMcpSessionManager
+  readonly tokenUsageTracker = new SessionTokenUsageTracker()
+  readonly tokenUsageReporter: TokenUsageReporter
   /** Tracks active negotiated `active_hold` per `instanceKey`. */
   private readonly activeHolds = new Map<string, string>()
   private readonly ackedCommands = new Set<string>()
@@ -493,6 +506,7 @@ export class OpsWorkOrderController {
   private readonly inflightDispatches = new Set<string>()
   private readonly instanceLocks = new Map<string, Promise<unknown>>()
   private readonly busyRetryState = new Map<string, { timer?: ReturnType<typeof setTimeout>; attempts: number }>()
+  private readonly tokenFlushTimers = new Map<string, ReturnType<typeof setTimeout>>()
   private readonly turnProgress = new Map<string, ActiveTurnProgressState>()
   private masterCatchupInFlight?: Promise<MasterCatchupResult>
   private masterCatchupNeedsRescan = false
@@ -521,6 +535,22 @@ export class OpsWorkOrderController {
 
   constructor(private readonly host: OpsControllerHost) {
     this.workerMcp = host.workerMcp ?? new WorkerMcpSessionManager(host.store, host.leases)
+    this.tokenUsageReporter = new TokenUsageReporter({
+      store: host.store,
+      getLeaseByInstanceKey: instanceKey => host.leases.getByInstanceKey(instanceKey),
+      workerClientForInstance: instanceKey => {
+        const lease = host.leases.getByInstanceKey(instanceKey)
+        if (!lease?.workerToken) return undefined
+        try {
+          return host.leases.clientForInstance(instanceKey)
+        } catch {
+          return undefined
+        }
+      },
+      masterClient: () => host.masterClient(),
+      nowMs: host.nowMs,
+      logger: host.logger,
+    })
     if (typeof host.leases.onInstanceRekeyed === 'function') {
       host.leases.onInstanceRekeyed((oldKey, newKey) => this.rekeyControllerState(oldKey, newKey))
     }
@@ -598,6 +628,7 @@ export class OpsWorkOrderController {
       if (lease.ticketId) {
         await this.host.haltWorkerTurn(lease.ticketId, reason).catch(() => {})
       }
+      await this.flushTokenUsageForInstance(instanceKey, signal).catch(() => {})
       this.clearBusyRetry(instanceKey)
       this.purgeEarlyTasksForLease(lease)
       this.workerMcp.terminateInstance(instanceKey)
@@ -964,6 +995,113 @@ export class OpsWorkOrderController {
       }
     }
     this.workerMcp.rekeyInstance(oldKey, newKey)
+    this.tokenUsageReporter.rekeyInstance(oldKey, newKey)
+    const oldFlush = this.tokenFlushTimers.get(oldKey)
+    if (oldFlush) {
+      clearTimeout(oldFlush)
+      this.tokenFlushTimers.delete(oldKey)
+      this.scheduleTokenUsageFlush(newKey)
+    }
+  }
+
+  /** Seeds per-session provider/model metadata & seq watermark when a Worker or subagent session is bound. */
+  seedWorkerTokenUsageSession(_ticketId: string, sessionId: string, snapshotEvents: readonly SessionUsageEventLike[]): void {
+    this.tokenUsageTracker.seedFromSnapshot(sessionId, snapshotEvents)
+  }
+
+  /** Clears per-session in-memory token tracking state when an Agent session is disposed. */
+  clearWorkerTokenUsageSession(sessionId: string): void {
+    this.tokenUsageTracker.clear(sessionId)
+  }
+
+  /** Cancels any pending debounced token-usage flush timers (e.g. during graceful shutdown). */
+  clearTokenUsageTimers(): void {
+    for (const timer of this.tokenFlushTimers.values()) clearTimeout(timer)
+    this.tokenFlushTimers.clear()
+  }
+
+  /** Persists latest human/external trigger attribution on `instanceKey` so subsequent LLM steps report accurate person attribution. */
+  private recordLeaseTriggerAttribution(instanceKey: string, attr: TriggerAttribution): void {
+    const clean = normalizeTriggerAttribution(attr)
+    if (!clean.triggerActorId && !clean.triggerMessageId) return
+    const patch: Parameters<WorkerLeaseManager['updateControlStateByKey']>[1] = {}
+    if (clean.triggerActorId) {
+      patch.lastTriggerActorId = clean.triggerActorId
+      patch.lastTriggerActorName = clean.triggerActorName
+      patch.lastTriggerActorType = clean.triggerActorType
+    }
+    if (clean.triggerMessageId) {
+      patch.lastTriggerMessageId = clean.triggerMessageId
+    }
+    this.host.leases.updateControlStateByKey(instanceKey, patch)
+  }
+
+  /**
+   * Observes a live DSH `session/event` from a Worker or Worker-subagent session, enqueues any positive
+   * LLM `TokenUsage` durably with deterministic `idempotency_key`, and schedules an immediate coalesced flush to T.
+   */
+  recordWorkerSessionEvent(
+    ticketId: string,
+    sessionId: string,
+    event: SessionUsageEventLike,
+    meta: { subagent?: boolean } = {},
+  ): OpsTokenUsageEvent | undefined {
+    const sample = this.tokenUsageTracker.observe(sessionId, event, { subagent: meta.subagent })
+    if (!sample) return undefined
+    const lease = this.host.leases.getByTicket(ticketId)
+    const woId = lease?.woId ?? this.host.leases.woIdFor(ticketId)
+    if (!woId) return undefined
+    const instKey = lease ? leaseKeyOf(lease) : woId
+    const usageEvent = buildOpsTokenUsageEvent(
+      sample,
+      lease ?? {
+        woId,
+        runId: '',
+        leaseId: '',
+        workerActorId: '',
+        workerDisplayName: '',
+        workerRole: 'worker',
+      },
+    )
+    if (!usageEvent) return undefined
+    const added = this.tokenUsageReporter.enqueue(instKey, usageEvent)
+    if (added) {
+      this.scheduleTokenUsageFlush(instKey)
+    }
+    return usageEvent
+  }
+
+  private scheduleTokenUsageFlush(instanceKey: string): void {
+    if (this.tokenFlushTimers.has(instanceKey)) return
+    const timer = setTimeout(() => {
+      this.tokenFlushTimers.delete(instanceKey)
+      void this.tokenUsageReporter.flushInstance(instanceKey).catch(() => {})
+    }, 250)
+    timer.unref?.()
+    this.tokenFlushTimers.set(instanceKey, timer)
+  }
+
+  /** Flushes all buffered LLM token usage events for one Worker instance (`POST /org/token-usage`). */
+  async flushTokenUsageForInstance(
+    instanceKey: string,
+    signal?: AbortSignal,
+    opts: { forceProbe?: boolean } = {},
+  ): Promise<TokenUsageFlushResult> {
+    const timer = this.tokenFlushTimers.get(instanceKey)
+    if (timer) {
+      clearTimeout(timer)
+      this.tokenFlushTimers.delete(instanceKey)
+    }
+    return this.tokenUsageReporter.flushInstance(instanceKey, { signal, forceProbe: opts.forceProbe })
+  }
+
+  /** Flushes all pending buffered LLM token usage events across every Worker instance in SQLite. */
+  async flushAllPendingTokenUsage(
+    signal?: AbortSignal,
+    opts: { forceProbe?: boolean } = {},
+  ): Promise<{ sent: number; remaining: number }> {
+    this.clearTokenUsageTimers()
+    return this.tokenUsageReporter.flushAll(signal, opts)
   }
 
   /**
@@ -2622,7 +2760,10 @@ export class OpsWorkOrderController {
       return false
     }
     try {
-      await this.host.leases.clientForInstance(instanceKey).reportHeartbeat(
+      const piggybackEvents = this.tokenUsageReporter.shouldPiggybackOnHeartbeat()
+        ? this.tokenUsageReporter.peekPending(instanceKey)
+        : []
+      const hbResp = await this.host.leases.clientForInstance(instanceKey).reportHeartbeat(
         lease.runId,
         {
           action_text: actionText,
@@ -2630,9 +2771,13 @@ export class OpsWorkOrderController {
           target_name: targetName || lease.woId,
           ...(activity?.activityState ? { activity_state: activity.activityState } : {}),
           ...(activity?.waitingFor !== undefined ? { waiting_for: activity.waitingFor } : {}),
+          ...(piggybackEvents.length > 0 ? { token_usage_events: piggybackEvents } : {}),
         },
         signal,
       )
+      if (piggybackEvents.length > 0) {
+        this.tokenUsageReporter.markHeartbeatPiggybackResponse(instanceKey, piggybackEvents, hbResp)
+      }
       return true
     } catch (error) {
       if (error instanceof OpsApiError) {
@@ -2902,6 +3047,7 @@ export class OpsWorkOrderController {
         await this.maybeSendDynamicProgressReply(lease, signal).catch(() => false)
       }
     }
+    await this.flushAllPendingTokenUsage(signal).catch(() => {})
     return sent
   }
 
@@ -3133,6 +3279,11 @@ export class OpsWorkOrderController {
         const ticket = this.host.store.tickets.get(ticketId)
         if (ticket && (liveTicket(ticket) || ticket.ended?.by !== 'human')) {
           this.deliveredMentionKeys.add(dedupKey)
+          this.recordLeaseTriggerAttribution(instKey, extractTriggerAttributionFromMessage(msg, {
+            triggerActorId: senderId,
+            triggerActorName: senderName,
+            triggerActorType: senderType,
+          }))
           this.host.clearDesktopEscPause?.(ticketId)
           this.host.engine.deliverDirect(ticketId, trig, 'mention_only')
           deliveredCount++
@@ -3195,6 +3346,7 @@ export class OpsWorkOrderController {
           this.host.logger?.warn('[ops-esc] Failed to finish open task %s on %s: %s', fresh.activeTaskRef, instKey, String(err))
         }
       }
+      await this.flushTokenUsageForInstance(instKey, signal).catch(() => {})
       await this.sendHeartbeatByKey(
         instKey,
         '现场已按 ESC 人工介入暂停，已释放桌面与键鼠',
@@ -3232,6 +3384,7 @@ export class OpsWorkOrderController {
     if (!woId) return
     const instKey = lease ? leaseKeyOf(lease) : woId
     await this.withInstanceLock(instKey, async () => {
+      await this.flushTokenUsageForInstance(instKey, signal).catch(() => {})
       const pendingDir = this.host.store.get(KV.ops.pendingWorkspaceCleanupByTicket(ticketId))
         ?? this.host.store.get(KV.ops.pendingWorkspaceCleanupByWo(woId))
       if (pendingDir && this.host.stateDir && !this.host.isTurnRunning(ticketId)) {
@@ -3976,6 +4129,12 @@ export class OpsWorkOrderController {
         lastError: undefined,
       })
 
+      this.recordLeaseTriggerAttribution(instanceKey, extractTriggerAttributionFromMessage(begun.triggerMessage, {
+        triggerActorId: item.senderId,
+        triggerActorName: item.senderName,
+        triggerActorType: item.senderType,
+        triggerMessageId: begun.triggerMessageId ?? item.triggerMessageId,
+      }))
       this.host.clearDesktopEscPause?.(postLease.ticketId)
       const deliveredTicket = this.host.engine.deliverDirect(postLease.ticketId, trig, item.triggerReason)
       const verifiedTicket = deliveredTicket ?? this.host.store.tickets.get(postLease.ticketId)
@@ -4236,6 +4395,12 @@ export class OpsWorkOrderController {
         if (Number.isFinite(seq) && seq > prevSeq) {
           this.setLastSeq(instKey, woId, seq)
         }
+        this.recordLeaseTriggerAttribution(instKey, extractTriggerAttributionFromMessage(ev.data, {
+          triggerActorId: senderId,
+          triggerActorName: senderName,
+          triggerActorType: senderType,
+          triggerMessageId: ev.triggerMessageId,
+        }))
         this.host.clearDesktopEscPause?.(lease.ticketId)
         this.host.engine.deliverDirect(lease.ticketId, trig, 'mention_only')
         this.host.logger?.info('[ops-sse] Woke %s (%s) on agent.mentioned seq=%d from %s', woId, lease.workerActorId || canonicalWorkerId, seq, senderName)
@@ -4660,6 +4825,11 @@ export class OpsWorkOrderController {
           new Date().toISOString(),
           { divisionVersion: nextDiv, ...(agentTask ? { agentTask } : {}), ...(humanTask ? { humanTask } : {}) },
         )
+        this.recordLeaseTriggerAttribution(instKey, {
+          triggerActorId: String(ev.data.engineer_id ?? ev.data.sender_actor_id ?? ev.data.sender_id ?? '').trim() || undefined,
+          triggerActorName: String(ev.data.engineer_name ?? ev.data.sender_name ?? '').trim() || undefined,
+          triggerActorType: 'human',
+        })
         this.host.clearDesktopEscPause?.(lease.ticketId)
         this.host.engine.deliverDirect(lease.ticketId, trig, `division_version=${nextDiv}`)
       })
@@ -5050,6 +5220,10 @@ export class OpsWorkOrderController {
     this.host.store.delete(KV.ops.activeArchiveJobByWo(woId))
     const ticketId = ticketIdArg || this.host.leases.ticketIdFor(woId)
     if (!ticketId) return
+    const kbLease = this.host.leases.getByTicket(ticketId)
+    if (kbLease) {
+      await this.flushTokenUsageForInstance(leaseKeyOf(kbLease)).catch(() => {})
+    }
     const ticket = this.host.store.tickets.get(ticketId)
     if (ticket && liveTicket(ticket)) {
       this.host.engine.stopTicket(ticketId, 'kb_summary_completed')
