@@ -240,8 +240,33 @@ describe('F2-M-1215-D-RC2 — Item ① Archive Recall HTTP 202 vs 200 Body', () 
     let downloadPhase: 'pending_202' | 'ready_200' | 'corrupted_200' = 'pending_202'
     let downloadHits = 0
 
-    const h = await createRc2Harness(({ url, res }) => {
-      if (url.pathname.includes('/files/batch_arc_1/download')) {
+    const h = await createRc2Harness(({ method, url, res }) => {
+      if (method === 'POST' && url.pathname.endsWith('/transfers/download-ticket')) {
+        if (downloadPhase === 'pending_202') {
+          downloadHits++
+          return sendJson(res, 202, {
+            ok: false,
+            ready: false,
+            status: 'archive_recall_pending',
+            code: 'archive_recall_pending',
+            read_source: 'archive_recall',
+            message: '历史材料已归档，正在后台调取准备（稍慢），就绪后请刷新下载',
+            recall_id: 'recall_rc2_001',
+            recall: { recall_id: 'recall_rc2_001', status: 'pending' },
+          })
+        }
+        return sendJson(res, 200, {
+          ok: true,
+          transfer_id: 'tf_dl_arc_1',
+          batch_id: 'batch_arc_1',
+          rel_path: 'archived_note.txt',
+          filename: 'archived_note.txt',
+          size_bytes: filePayload.length,
+          sha256: fileSha,
+          download_url: `/personal-assistant/center/v1/transfers/dl/tk_dl_${'1'.repeat(32)}`,
+        })
+      }
+      if (url.pathname.includes('/transfers/dl/tk_dl_') || url.pathname.includes('/files/batch_arc_1/download')) {
         downloadHits++
         if (downloadPhase === 'pending_202') {
           return sendJson(res, 202, {
@@ -346,8 +371,9 @@ describe('F2-M-1215-D-RC2 — Item ② Oversized (>4 GiB) Local File Pre-Hash, P
     let partHits = 0
     let completeHits = 0
 
+    const uploadMetaByToken = new Map<string, { uploadId: string; expectedSha: string }>()
     const h = await createRc2Harness(({ url, method, body, rawBuf, res }) => {
-      if (method === 'POST' && url.pathname.endsWith('/uploads/init')) {
+      if (method === 'POST' && (url.pathname.endsWith('/uploads/init') || url.pathname.endsWith('/transfers/upload-ticket'))) {
         initRequests.push(body)
         const size = Number(body.total_bytes ?? 0)
         const sha = String(body.expected_sha256 ?? '').trim().toLowerCase()
@@ -396,8 +422,35 @@ describe('F2-M-1215-D-RC2 — Item ② Oversized (>4 GiB) Local File Pre-Hash, P
           prop.status = 'consumed'
         }
         const uploadId = `v3u_${pid || 'small'}`
+        const tk = `tk_up_${(pid || 'small').replace(/[^a-z0-9]/gi, '').padEnd(32, '0')}`
         partBuffers.set(uploadId, [])
-        return sendJson(res, 200, { ok: true, upload_id: uploadId, chunk_bytes: 256 * 1024 })
+        uploadMetaByToken.set(tk, { uploadId, expectedSha: sha })
+        return sendJson(res, 200, {
+          ok: true,
+          transfer_id: `tf_${uploadId}`,
+          upload_id: uploadId,
+          status: 'open',
+          upload_url: `/personal-assistant/center/v1/transfers/up/${tk}`,
+          chunk_bytes: 256 * 1024,
+        })
+      }
+      if (method === 'PUT' && url.pathname.includes('/transfers/up/')) {
+        partHits++
+        completeHits++
+        const tk = url.pathname.split('/').pop()!
+        const meta = uploadMetaByToken.get(tk)!
+        const actualSha = createHash('sha256').update(rawBuf).digest('hex')
+        if (meta.expectedSha) expect(actualSha).toBe(meta.expectedSha)
+        return sendJson(res, 200, {
+          ok: true,
+          status: 'completed',
+          transfer_id: `tf_${meta.uploadId}`,
+          upload_id: meta.uploadId,
+          batch_id: `batch_${meta.uploadId}`,
+          sha256: actualSha,
+          total_bytes: rawBuf.length,
+          received_bytes: rawBuf.length,
+        })
       }
       if (method === 'PUT' && url.pathname.includes('/uploads/') && url.pathname.endsWith('/part')) {
         partHits++
@@ -464,7 +517,7 @@ describe('F2-M-1215-D-RC2 — Item ② Oversized (>4 GiB) Local File Pre-Hash, P
     expect(resumedA.ok).toBe(true)
     expect(resumedA.proposal_id).toBe('up_local_1')
     expect(resumedA.sha256).toBe(shaA)
-    expect(resumedA.upload_channel).toBe('chunked')
+    expect(resumedA.upload_channel).toBe('transfer_ticket')
     expect(partHits).toBe(1)
     expect(completeHits).toBe(1)
     expect(h.leases.getLocalUploadProposal(d1.instanceKey, 'up_local_1')!.status).toBe('succeeded')
@@ -904,7 +957,7 @@ describe('F2-M-1215-D-LOCAL-RESUME-P1 — Host-Side Auto-Resume, Skip, Expiry, C
         const list = [...proposals.values()].filter(p => !hiddenProposalIds.has(p.proposal_id))
         return recordSend(res, method, url.pathname, 200, { ok: true, data: { proposals: list }, proposals: list })
       }
-      if (method === 'POST' && url.pathname.endsWith('/uploads/init')) {
+      if (method === 'POST' && (url.pathname.endsWith('/uploads/init') || url.pathname.endsWith('/transfers/upload-ticket'))) {
         initPayloads.push(body)
         const size = Number(body.total_bytes ?? 0)
         const sha = String(body.expected_sha256 ?? '').trim().toLowerCase()
@@ -945,7 +998,42 @@ describe('F2-M-1215-D-LOCAL-RESUME-P1 — Host-Side Auto-Resume, Skip, Expiry, C
         prop.status = 'consumed'
         prop.consumed_upload_id = uploadId
         partBuffers.set(uploadId, [])
-        return recordSend(res, method, url.pathname, 200, { ok: true, upload_id: uploadId, chunk_bytes: 256 * 1024 })
+        return recordSend(res, method, url.pathname, 200, {
+          ok: true,
+          transfer_id: `tf_${uploadId}`,
+          upload_id: uploadId,
+          status: 'open',
+          upload_url: `/personal-assistant/center/v1/transfers/up/tk_up_${uploadId}`,
+          chunk_bytes: 256 * 1024,
+        })
+      }
+      if (method === 'PUT' && url.pathname.includes('/transfers/up/tk_up_')) {
+        if (slowUploadDelayMs > 0) await new Promise(r => setTimeout(r, slowUploadDelayMs))
+        const uploadId = url.pathname.split('/tk_up_')[1]!
+        partHitsByUpload.set(uploadId, (partHitsByUpload.get(uploadId) ?? 0) + 1)
+        const actualSha = createHash('sha256').update(rawBuf).digest('hex')
+        const batchId = `fb_${uploadId}`
+        const lastInit = initPayloads[initPayloads.length - 1] ?? {}
+        attachedBatches.push({
+          batch_id: batchId,
+          total_bytes: rawBuf.length,
+          sha256: actualSha,
+          source_run_id: 'run_rc2_1',
+          note: lastInit.note ?? '',
+          compare_label: lastInit.compare_label ?? '',
+        })
+        return recordSend(res, method, url.pathname, 200, {
+          ok: true,
+          status: 'completed',
+          transfer_id: `tf_${uploadId}`,
+          upload_id: uploadId,
+          batch_id: batchId,
+          batch: { batch_id: batchId, sha256: actualSha, size_bytes: rawBuf.length },
+          artifact: { batch_id: batchId, sha256: actualSha, size_bytes: rawBuf.length },
+          sha256: actualSha,
+          total_bytes: rawBuf.length,
+          received_bytes: rawBuf.length,
+        })
       }
       if (method === 'PUT' && url.pathname.includes('/uploads/') && url.pathname.endsWith('/part')) {
         if (slowUploadDelayMs > 0) await new Promise(r => setTimeout(r, slowUploadDelayMs))

@@ -11,8 +11,8 @@
  * - `kb_summary` archive Workers receive ONLY read-only + closure summary tools (ZERO field machine, market extension, or personal form tools).
  * - Multi-instance isolation: W1 and W2 on the same work order look up lease/token/hold/catalog solely via `ticket.id -> instanceKey`.
  */
-import { mkdir, readFile, stat, writeFile } from 'node:fs/promises'
-import { basename, extname, join } from 'node:path'
+import { readFile, stat } from 'node:fs/promises'
+import { basename, extname } from 'node:path'
 import { z } from 'zod'
 import type { Ticket } from '../../core/index.ts'
 import { workerSessionId } from '../../executor/dsh.ts'
@@ -28,6 +28,7 @@ import {
 } from '../../ops/client.ts'
 import type { ContextArchiver } from '../../ops/context-archive.ts'
 import { leaseKeyOf, type WorkerLeaseManager } from '../../ops/leases.ts'
+import { MAX_TRANSFER_WAIT_MS, WorkerTransferManager } from '../../ops/transfers.ts'
 import { isOrderCatalogSource, type WorkerMcpSessionManager } from '../../ops/worker-mcp.ts'
 import { tool, type Tool } from './tool.ts'
 
@@ -82,11 +83,30 @@ export interface OpsWorkerToolsHost {
   readonly leases: WorkerLeaseManager
   readonly archiver: ContextArchiver
   readonly workerMcp?: WorkerMcpSessionManager
+  readonly transfers?: WorkerTransferManager
   readonly stateDir: string
   cleanupWorkspaceOnClose(): boolean
   largeFileThresholdBytes?: () => number
   onKnowledgeSummarySubmitted?: (woId: string, ticketId: string, cleanupDir?: string) => void | Promise<void>
   onWorkerChatSpoken?: (ticketId: string, kind: 'reply_progress' | 'post_message') => void
+}
+
+const fallbackTransfersByLeases = new WeakMap<WorkerLeaseManager, WorkerTransferManager>()
+
+function transfersForHost(host: OpsWorkerToolsHost): WorkerTransferManager {
+  if (host.transfers) return host.transfers
+  let mgr = fallbackTransfersByLeases.get(host.leases)
+  if (!mgr) {
+    mgr = new WorkerTransferManager()
+    fallbackTransfersByLeases.set(host.leases, mgr)
+    if (typeof host.leases.onInstanceRekeyed === 'function') {
+      host.leases.onInstanceRekeyed((oldKey, newKey) => mgr!.rekeyInstance(oldKey, newKey))
+    }
+    if (typeof host.leases.onInstanceHalted === 'function') {
+      host.leases.onInstanceHalted((key, reason) => mgr!.abortInstanceTransfers(key, reason))
+    }
+  }
+  return mgr
 }
 
 const HALTED_LEASE_STATUSES = new Set(['paused', 'stopped', 'revoked', 'completed'])
@@ -152,11 +172,13 @@ async function handleToolControlError(
   if (error.status === 401) {
     host.leases.updateControlStateByKey(instKey, { status: 'revoked', workerToken: '' })
     host.workerMcp?.terminateInstance(instKey)
+    transfersForHost(host).abortInstanceTransfers(instKey, 'lease_revoked')
     throw new Error(`lease_revoked (401): 当前工单实例凭据已失效或已被停止吊销，请立即停止操作，勿重试旧令牌。(${error.rawMessage})`)
   }
   if (error.status === 403 && (error.code === 'agent_membership_revoked' || error.code === 'agent_must_reinvite')) {
     host.leases.updateControlStateByKey(instKey, { status: 'revoked', removedFromOrder: true, workerToken: '' })
     host.workerMcp?.terminateInstance(instKey)
+    transfersForHost(host).abortInstanceTransfers(instKey, error.code)
     throw new Error(`agent_must_reinvite (403): 当前 Worker 已被移出本工单，禁止继续操作。(${error.rawMessage})`)
   }
   if (error.status === 410 && error.code === 'task_expired') {
@@ -169,16 +191,19 @@ async function handleToolControlError(
     if (code === 'admin_override_stop') {
       host.leases.updateControlStateByKey(instKey, { status: 'stopped', adminOverrideStopped: true })
       host.workerMcp?.terminateInstance(instKey)
+      transfersForHost(host).abortInstanceTransfers(instKey, 'admin_override_stop')
       throw new Error(`admin_override_stop (409): 管理员已裁决停止当前轮次，请立即停手等待解除后重拉。(${error.rawMessage})`)
     }
     if (code === 'worker_stopped' || code === 'decision_closed') {
       host.leases.updateControlStateByKey(instKey, { status: 'stopped', workerToken: '' })
       host.workerMcp?.terminateInstance(instKey)
+      transfersForHost(host).abortInstanceTransfers(instKey, code)
       throw new Error(`${code} (409): 当前 Worker 实例已停止，禁止继续执行或复活。(${error.rawMessage})`)
     }
     if (code === 'paused') {
       host.leases.updateControlStateByKey(instKey, { status: 'paused' })
       host.workerMcp?.invalidateInstance(instKey)
+      transfersForHost(host).abortInstanceTransfers(instKey, 'paused')
       throw new Error(`paused (409): 当前 Worker 实例已暂停，请等待显式恢复指令。(${error.rawMessage})`)
     }
     if (code === 'stale_hold' || code === 'stale_catalog' || code === 'stale_run' || code === 'stale_binding') {
@@ -201,9 +226,11 @@ async function handleToolControlError(
       if (syncedState.startsWith('stop')) {
         host.leases.updateControlStateByKey(instKey, { status: 'stopped' })
         host.workerMcp?.terminateInstance(instKey)
+        transfersForHost(host).abortInstanceTransfers(instKey, 'control_halted_stopped')
       } else if (syncedState.startsWith('pause')) {
         host.leases.updateControlStateByKey(instKey, { status: 'paused' })
         host.workerMcp?.invalidateInstance(instKey)
+        transfersForHost(host).abortInstanceTransfers(instKey, 'control_halted_paused')
       }
       throw new Error(`control_halted (409): 当前轮次已被服务端控制面暂停/停止（${syncedState || 'halted'}），请立刻停止工具调用并等待控制指令。(${error.rawMessage})`)
     }
@@ -353,6 +380,11 @@ const NATIVE_OPS_TOOL_NAMES = new Set([
   'ops_plan_items_list',
   'ops_get_worker_context',
   'ops_download_file',
+  'ops_create_upload_ticket',
+  'ops_create_download_ticket',
+  'ops_transfer_status',
+  'ops_transfer_list',
+  'ops_transfer_cancel',
   'ops_get_run_state',
   'ops_archive_context',
   'ops_submit_knowledge_summary',
@@ -765,10 +797,12 @@ export function opsWorkerTools(host: OpsWorkerToolsHost, ticket: Ticket): Tool[]
 
     tool({
       name: 'ops_checklist_items_list',
-      description: '按需分页或筛选读取本工单 Checklist 检查表条目（新增/更新前建议先查重）。',
+      description: '按需分页或筛选读取本工单「问题表」（全兼容原 Checklist）条目、提出人/负责人、进度时间线与统计汇总（新增/更新前建议先查重）。',
       schema: z.object({
-        status: z.string().trim().max(40).optional().describe('可选状态过滤（pending/passed/failed/na/skipped）'),
-        query: z.string().trim().max(200).optional().describe('可选关键词过滤'),
+        status: z.string().trim().max(40).optional().describe('可选状态过滤（all/active/closed/open/in_progress/observing/resolved，兼容 pending/passed/failed/na 及中文）'),
+        level: z.string().trim().max(24).optional().describe('可选卡点等级过滤（S/H/M/L）'),
+        owner: z.string().trim().max(120).optional().describe('可选按负责人姓名或 actor_id 过滤'),
+        query: z.string().trim().max(200).optional().describe('可选关键词过滤（匹配标题、提出人、负责人、进度与结论）'),
         limit: z.number().int().min(1).max(50).default(20).describe('每页条数（1~50，默认 20）'),
         offset: z.number().int().min(0).default(0).describe('分页偏移量，默认 0'),
       }).strict(),
@@ -810,62 +844,114 @@ export function opsWorkerTools(host: OpsWorkerToolsHost, ticket: Ticket): Tool[]
 
     tool({
       name: 'ops_download_file',
-      description: '下载本工单中的附件文件到本单工作目录 attachments/ 下，返回本地路径并核对摘要；若历史材料已归档正在后台调取（HTTP 202），绝不落盘为附件，明确返回 archive_recall_pending 等待态。',
+      description: '通过 T 统一票据流式下载本工单附件到工作目录 attachments/ 下（先流式写 .part 临时文件、核对 SHA-256 后原子改名，零整文件吃内存，支持 Range 断点续传与 wait_ms 快速路径）；小文件直接返回 completed 与 saved_path，大文件超时未完则立即返回 status="downloading" 与 transfer_id（切勿死等，读取前用 ops_transfer_status 确认 local_ready=true）；冷归档调取（HTTP 202）绝不落盘，明确返回 archive_recall_pending。',
       schema: z.object({
         batch_id: z.string().min(1).optional().describe('工单文件批次 ID（file_batches 中的 batch_id）'),
         file_id: z.string().min(1).optional().describe('兼容别名（等同 batch_id）'),
         rel_path: z.string().min(1).optional().describe('多文件批次中指定文件的相对路径 rel_path'),
         save_name: z.string().optional().describe('可选自定义保存文件名'),
+        wait_ms: z.number().int().min(0).max(MAX_TRANSFER_WAIT_MS).optional().describe('可选快速等待毫秒数（默认 1500，范围 0~15000；传 0 立即转后台返回 downloading）'),
       }).strict().refine(v => Boolean(v.batch_id || v.file_id), { message: '必须提供 batch_id（或 file_id）' }),
       execute: async (args, signal) => {
         const lease = requireLease(host, ticketId, woId)
         const batchId = (args.batch_id ?? args.file_id ?? '').trim()
-        const client = clientForLease(host, lease)
-        let downloaded: Awaited<ReturnType<OpsApiClient['downloadWorkOrderFile']>>
+        const instKey = leaseKeyOf(lease)
+        const workDir = ticket.execution?.directory || host.stateDir
         try {
-          downloaded = await client.downloadWorkOrderFile(woId, batchId, args.rel_path, signal)
+          return await transfersForHost(host).startDownload({
+            instanceKey: instKey,
+            woId,
+            client: clientForLease(host, lease),
+            batchId,
+            relPath: args.rel_path,
+            saveName: args.save_name,
+            workDir,
+            waitMs: args.wait_ms,
+            controlSignal: signal,
+          })
         } catch (error) {
-          if (error instanceof OpsApiError && (error.status === 202 || error.code === 'archive_recall_pending')) {
-            const detail = error.detail && typeof error.detail === 'object' ? (error.detail as Record<string, unknown>) : {}
-            return {
-              ok: false,
-              ready: false,
-              status: 'archive_recall_pending',
-              code: error.code || 'archive_recall_pending',
-              http_status: 202,
-              batch_id: batchId,
-              rel_path: args.rel_path ?? '',
-              saved_path: null,
-              bytes: 0,
-              ...(detail.recall_id ? { recall_id: detail.recall_id } : {}),
-              ...(detail.recall ? { recall: detail.recall } : {}),
-              ...(detail.read_source ? { read_source: detail.read_source } : {}),
-              message: error.rawMessage || '历史材料已归档，正在后台调取准备中（HTTP 202 等待态，并非附件正文），请就绪后重试下载。',
-              next_action: '归档文件尚未就绪，未保存任何附件字节；请等待调取完成后再次调用 ops_download_file 获取正文。',
-            }
-          }
-          throw error
+          return await handleToolControlError(host, lease, error, signal)
         }
-        const { bytes, contentType, contentDisposition, sha256, expectedSha256 } = downloaded
-        const cdMatch = /filename\*?=(?:UTF-8'')?["']?([^"';]+)["']?/i.exec(contentDisposition)
-        const inferred = cdMatch?.[1] ? decodeURIComponent(cdMatch[1]) : (args.rel_path ? basename(args.rel_path) : `${batchId}.bin`)
-        const fileName = sanitizeFilename(args.save_name || inferred)
-        const dir = join(ticket.execution?.directory || host.stateDir, 'attachments')
-        await mkdir(dir, { recursive: true })
-        const savedPath = join(dir, fileName)
-        await writeFile(savedPath, bytes)
-        const isImage = /^image\//i.test(contentType) || /\.(png|jpe?g|webp|gif|bmp|svg)$/i.test(fileName)
-        return {
-          ok: true,
-          ready: true,
-          batch_id: batchId,
-          rel_path: args.rel_path ?? '',
-          saved_path: savedPath,
-          bytes: bytes.length,
-          sha256,
-          sha256_verified: Boolean(expectedSha256),
-          content_type: contentType,
-          is_image: isImage,
+      },
+    }),
+
+    tool({
+      name: 'ops_transfer_status',
+      description: '异步查询本工单指定后台上传或下载任务的实时进度、速率、ETA、远端落盘 batch_id 以及本地下载落盘状态（local_ready 与 saved_path）；支持传 transfer_id 或 upload_id，可传 refresh=true 触发向 M 对账。',
+      schema: z.object({
+        transfer_id: z.string().trim().min(1).max(120).optional().describe('传输任务 ID（transfer_id，如 tf_...）'),
+        upload_id: z.string().trim().min(1).max(120).optional().describe('兼容：上传会话 ID（upload_id）'),
+        refresh: z.boolean().default(false).optional().describe('是否向 M 强制对账最新状态（默认 false）'),
+      }).strict().refine(v => Boolean(v.transfer_id || v.upload_id), { message: '必须提供 transfer_id 或 upload_id' }),
+      execute: async (args, signal) => {
+        const lease = requireLease(host, ticketId, woId)
+        const targetId = (args.transfer_id ?? args.upload_id ?? '').trim()
+        try {
+          return await transfersForHost(host).getStatus(
+            leaseKeyOf(lease),
+            woId,
+            clientForLease(host, lease),
+            targetId,
+            { refresh: args.refresh ?? false, signal },
+          )
+        } catch (error) {
+          return await handleToolControlError(host, lease, error, signal)
+        }
+      },
+    }),
+
+    tool({
+      name: 'ops_transfer_list',
+      description: '列出本工单当前进行中或近期后台上传/下载传输清单（支持按 direction 与 status 筛选分页，并融合本机下载落盘状态）。',
+      schema: z.object({
+        direction: z.enum(['all', 'upload', 'download']).optional().describe('筛选方向：all / upload / download'),
+        status: z.string().trim().max(40).optional().describe('筛选状态：all / active / open / transferring / completed / cancelled / failed'),
+        limit: z.number().int().min(1).max(50).default(20).optional().describe('每页条数（1~50，默认 20）'),
+        offset: z.number().int().min(0).default(0).optional().describe('分页偏移量（默认 0）'),
+      }).strict(),
+      execute: async (args, signal) => {
+        const lease = requireLease(host, ticketId, woId)
+        try {
+          return await transfersForHost(host).listTransfers(
+            leaseKeyOf(lease),
+            woId,
+            clientForLease(host, lease),
+            {
+              ...(args.direction ? { direction: args.direction } : {}),
+              ...(args.status ? { status: args.status } : {}),
+              ...(args.limit !== undefined ? { limit: args.limit } : {}),
+              ...(args.offset !== undefined ? { offset: args.offset } : {}),
+            },
+            signal,
+          )
+        } catch (error) {
+          return await handleToolControlError(host, lease, error, signal)
+        }
+      },
+    }),
+
+    tool({
+      name: 'ops_transfer_cancel',
+      description: '立即中止指定后台上传或下载任务（切断本机在途流、清理 .part 临时文件，并通知 T 与 M 作废票据与清空进度条；已落盘任务不会删除既有附件）。',
+      schema: z.object({
+        transfer_id: z.string().trim().min(1).max(120).optional().describe('待取消的 transfer_id'),
+        upload_id: z.string().trim().min(1).max(120).optional().describe('兼容：待取消的 upload_id'),
+        reason: z.string().trim().max(200).optional().describe('可选取消原因说明'),
+      }).strict().refine(v => Boolean(v.transfer_id || v.upload_id), { message: '必须提供 transfer_id 或 upload_id' }),
+      execute: async (args, signal) => {
+        const lease = requireLease(host, ticketId, woId)
+        const targetId = (args.transfer_id ?? args.upload_id ?? '').trim()
+        try {
+          return await transfersForHost(host).cancelTransfer(
+            leaseKeyOf(lease),
+            woId,
+            clientForLease(host, lease),
+            targetId,
+            args.reason ?? '',
+            signal,
+          )
+        } catch (error) {
+          return await handleToolControlError(host, lease, error, signal)
         }
       },
     }),
@@ -972,6 +1058,7 @@ export function opsWorkerTools(host: OpsWorkerToolsHost, ticket: Ticket): Tool[]
         )
         host.leases.markCompletedByKey(leaseKeyOf(lease))
         host.workerMcp?.terminateInstance(leaseKeyOf(lease))
+        transfersForHost(host).abortInstanceTransfers(leaseKeyOf(lease), 'kb_summary_completed')
         // Defer workspace deletion until after the Worker turn finishes (never delete active cwd mid-turn).
         const cleanupDir = host.cleanupWorkspaceOnClose() ? ticket.execution?.directory : undefined
         await host.onKnowledgeSummarySubmitted?.(woId, ticketId, cleanupDir)
@@ -1180,7 +1267,7 @@ export function opsWorkerTools(host: OpsWorkerToolsHost, ticket: Ticket): Tool[]
 
     tool({
       name: 'ops_upload_artifact',
-      description: '上传任意类型、任意大小的本地文件或图片到本工单（超过 8 MiB 自动流式分片上传；单件超过 4 GiB 先冻结原件流式计算长度与 SHA-256 摘要并送审建卡，持久化 proposal_id，批准前零字节传输，批准后携同一 proposal_id 续传，跳过或过期则明确结束）。',
+      description: '通过 T 统一票据异步流式上传任意类型、任意大小的本地文件或图片到本工单（支持 wait_ms 快速路径与断网自动续传，T 服务端自动切片落盘驱动卡片进度条）；小文件在 wait_ms（默认 1500ms）内直接返回 completed + batch_id，大文件超时未完则立即转后台并返回 status="uploading" + transfer_id（切勿死等，需要确认落盘 batch_id 时调 ops_transfer_status）；单件超过 4 GiB 先冻结计算长度与 SHA-256 送审建卡、批准前零字节传输、批准后携同一 proposal_id 续传。',
       schema: z.object({
         file_path: z.string().min(1).describe('本地文件绝对路径（任意类型、任意大小：图片、.pyccdcase、.tiff、.zip、.log、.pdf、.md、.json 等）'),
         artifact_role: z.enum(['compare_image', 'analysis_artifact', 'file', 'package', 'report', 'log', 'attachment', 'raw_input']).optional().describe('产物角色（省略时图片默认 compare_image，非图片默认 file）'),
@@ -1189,18 +1276,23 @@ export function opsWorkerTools(host: OpsWorkerToolsHost, ticket: Ticket): Tool[]
         note: z.string().max(400).optional().describe('文件/产物说明'),
         post_to_chat: z.boolean().default(true).optional().describe('是否同步在工单会话中发出带附件/缩略图的消息（默认 true）'),
         proposal_id: z.string().trim().min(1).max(120).optional().describe('可选：已提交 >4 GiB 大文件审批的 proposal_id，获批后携同一提案号初始化续传'),
+        wait_ms: z.number().int().min(0).max(MAX_TRANSFER_WAIT_MS).optional().describe('可选快速等待毫秒数（默认 1500，范围 0~15000；传 0 立即转后台返回 uploading）'),
       }).strict(),
       execute: async (args, signal) => {
         const lease = requireLease(host, ticketId, woId)
         assertActiveWorkRun(lease, '上传工单文件或产物')
         const instKey = leaseKeyOf(lease)
+        const transferMgr = transfersForHost(host)
         const threshold = host.largeFileThresholdBytes?.() ?? AGENT_LARGE_FILE_APPROVAL_THRESHOLD_BYTES
         let effectiveProposalId = args.proposal_id?.trim() || undefined
         let expectedSha256: string | undefined
         let expectedSizeBytes: number | undefined
 
         if (effectiveProposalId) {
-          if (host.workerMcp?.isLocalProposalInFlight(instKey, effectiveProposalId)) {
+          if (
+            host.workerMcp?.isLocalProposalInFlight(instKey, effectiveProposalId)
+            || transferMgr.isProposalUploading(instKey, effectiveProposalId)
+          ) {
             return {
               ok: false,
               status: 'uploading',
@@ -1250,25 +1342,69 @@ export function opsWorkerTools(host: OpsWorkerToolsHost, ticket: Ticket): Tool[]
           }
         }
 
+        const persistProposalCompletion = (completedRes: Record<string, unknown>) => {
+          const pid = String(completedRes.proposal_id ?? effectiveProposalId ?? '').trim()
+          if (!pid) return
+          const prev = host.leases.getLocalUploadProposal(instKey, pid)
+          const completedBatchId = extractCompletedBatchId(completedRes)
+          const completedUploadId = String(completedRes.upload_id ?? prev?.uploadId ?? '').trim() || undefined
+          host.leases.saveLocalUploadProposal(instKey, {
+            proposalId: pid,
+            woId,
+            runId: lease.runId,
+            filePath: prev?.filePath ?? args.file_path,
+            filename: prev?.filename ?? basename(args.file_path),
+            totalBytes: prev?.totalBytes ?? Number(completedRes.total_bytes ?? 0),
+            sha256: prev?.sha256 ?? String(completedRes.sha256 ?? ''),
+            mtimeMs: prev?.mtimeMs ?? 0,
+            ...(prev?.artifactRole ? { artifactRole: prev.artifactRole } : {}),
+            ...(prev?.sourceBatchId ? { sourceBatchId: prev.sourceBatchId } : {}),
+            ...(prev?.compareLabel ? { compareLabel: prev.compareLabel } : {}),
+            ...(prev?.note ? { note: prev.note } : {}),
+            ...(prev?.postToChat !== undefined ? { postToChat: prev.postToChat } : {}),
+            status: completedBatchId ? 'succeeded' : 'unknown',
+            ...(!completedBatchId ? { reason: 'unconfirmed_upload_result' } : {}),
+            ...(completedUploadId ? { uploadId: completedUploadId } : {}),
+            ...(completedBatchId ? { batchId: completedBatchId } : {}),
+            updatedAt: new Date().toISOString(),
+          })
+        }
+
+        const persistProposalFailure = (err: unknown) => {
+          if (err instanceof OpsApiError && err.code === 'source_changed' && effectiveProposalId) {
+            const prev = host.leases.getLocalUploadProposal(instKey, effectiveProposalId)
+            if (prev) {
+              host.leases.saveLocalUploadProposal(instKey, {
+                ...prev,
+                status: 'invalidated',
+                reason: 'source_changed',
+                updatedAt: new Date().toISOString(),
+              })
+            }
+          }
+        }
+
         try {
-          const res = await clientForLease(host, lease).uploadArtifact(
-            lease.runId,
-            args.file_path,
-            {
-              workOrderId: woId,
-              artifactRole: args.artifact_role,
-              sourceBatchId: args.source_batch_id,
-              compareLabel: args.compare_label,
-              note: args.note,
-              postToChat: args.post_to_chat ?? true,
-              divisionVersion: lease.divisionVersion,
-              ...(effectiveProposalId ? { proposalId: effectiveProposalId } : {}),
-              ...(expectedSha256 ? { expectedSha256 } : {}),
-              ...(expectedSizeBytes !== undefined ? { expectedSizeBytes } : {}),
-              largeFileThresholdBytes: threshold,
-            },
-            signal,
-          )
+          const res = await transferMgr.startUpload({
+            instanceKey: instKey,
+            woId,
+            runId: lease.runId,
+            client: clientForLease(host, lease),
+            filePath: args.file_path,
+            artifactRole: args.artifact_role,
+            sourceBatchId: args.source_batch_id,
+            compareLabel: args.compare_label,
+            note: args.note,
+            postToChat: args.post_to_chat ?? true,
+            ...(effectiveProposalId ? { proposalId: effectiveProposalId } : {}),
+            ...(expectedSha256 ? { expectedSha256 } : {}),
+            ...(expectedSizeBytes !== undefined ? { expectedSizeBytes } : {}),
+            largeFileThresholdBytes: threshold,
+            waitMs: args.wait_ms,
+            controlSignal: signal,
+            onCompleted: persistProposalCompletion,
+            onFailed: persistProposalFailure,
+          })
           const resStatus = String(res.status ?? '').trim().toLowerCase()
           const resProposalId = String(res.proposal_id ?? effectiveProposalId ?? '').trim()
           const nowIso = new Date().toISOString()
@@ -1321,10 +1457,9 @@ export function opsWorkerTools(host: OpsWorkerToolsHost, ticket: Ticket): Tool[]
               reason,
               updatedAt: nowIso,
             })
-          } else if (resProposalId && res.ok !== false && resStatus !== 'failed' && resStatus !== 'pending_approval') {
+          } else if (resStatus === 'uploading' && resProposalId) {
             const prev = host.leases.getLocalUploadProposal(instKey, resProposalId)
-            const completedBatchId = extractCompletedBatchId(res)
-            const completedUploadId = String(res.upload_id ?? prev?.uploadId ?? '').trim() || undefined
+            const bgUploadId = String(res.upload_id ?? prev?.uploadId ?? '').trim() || undefined
             host.leases.saveLocalUploadProposal(instKey, {
               proposalId: resProposalId,
               woId,
@@ -1332,33 +1467,21 @@ export function opsWorkerTools(host: OpsWorkerToolsHost, ticket: Ticket): Tool[]
               filePath: prev?.filePath ?? args.file_path,
               filename: prev?.filename ?? basename(args.file_path),
               totalBytes: prev?.totalBytes ?? Number(res.total_bytes ?? 0),
-              sha256: prev?.sha256 ?? String(res.sha256 ?? ''),
+              sha256: prev?.sha256 ?? String(expectedSha256 ?? ''),
               mtimeMs: prev?.mtimeMs ?? 0,
               ...(prev?.artifactRole ? { artifactRole: prev.artifactRole } : {}),
               ...(prev?.sourceBatchId ? { sourceBatchId: prev.sourceBatchId } : {}),
               ...(prev?.compareLabel ? { compareLabel: prev.compareLabel } : {}),
               ...(prev?.note ? { note: prev.note } : {}),
               ...(prev?.postToChat !== undefined ? { postToChat: prev.postToChat } : {}),
-              status: completedBatchId ? 'succeeded' : 'unknown',
-              ...(!completedBatchId ? { reason: 'unconfirmed_upload_result' } : {}),
-              ...(completedUploadId ? { uploadId: completedUploadId } : {}),
-              ...(completedBatchId ? { batchId: completedBatchId } : {}),
+              status: 'uploading',
+              ...(bgUploadId ? { uploadId: bgUploadId } : {}),
               updatedAt: nowIso,
             })
           }
           return res
         } catch (error) {
-          if (error instanceof OpsApiError && error.code === 'source_changed' && effectiveProposalId) {
-            const prev = host.leases.getLocalUploadProposal(instKey, effectiveProposalId)
-            if (prev) {
-              host.leases.saveLocalUploadProposal(instKey, {
-                ...prev,
-                status: 'invalidated',
-                reason: 'source_changed',
-                updatedAt: new Date().toISOString(),
-              })
-            }
-          }
+          persistProposalFailure(error)
           return await handleToolControlError(host, lease, error, signal)
         }
       },
@@ -1417,6 +1540,7 @@ export function opsWorkerTools(host: OpsWorkerToolsHost, ticket: Ticket): Tool[]
           })
           if (args.status === 'stopped') host.workerMcp?.terminateInstance(instKey)
           else host.workerMcp?.invalidateInstance(instKey)
+          transfersForHost(host).abortInstanceTransfers(instKey, `ack_${args.status}`)
           return res
         } catch (error) {
           if (error instanceof OpsApiError && error.status === 409 && error.code === 'stop_takes_precedence' && args.status === 'paused') {
@@ -1433,6 +1557,7 @@ export function opsWorkerTools(host: OpsWorkerToolsHost, ticket: Ticket): Tool[]
             )
             host.leases.updateControlStateByKey(instKey, { status: 'stopped', workerToken: '' })
             host.workerMcp?.terminateInstance(instKey)
+            transfersForHost(host).abortInstanceTransfers(instKey, 'ack_stopped')
             return { ...stopRes, upgraded_to_stopped: true }
           }
           return await handleToolControlError(host, lease, error, signal)
@@ -1440,15 +1565,25 @@ export function opsWorkerTools(host: OpsWorkerToolsHost, ticket: Ticket): Tool[]
       },
     }),
 
-    // ==================== 6 Ops Checklist & Plan-Item Write Tools ====================
+    // ==================== 6 Ops Issue Table (Checklist) & Plan-Item Write Tools ====================
     tool({
       name: 'ops_checklist_item_create',
-      description: '向本工单 Checklist 新增一条检查项（服务端自动标记紫色 AI 建议徽章；写入前请先通过 ops_get_work_order 读取 checklist_items 去重，强烈建议填写 source_ref 历史依据）。',
+      description: '向本工单「问题表」（全兼容原 Checklist）新增一条问题/检查项：支持提出人、负责人（传工单成员名或 actor_id 自动绑定，非成员自动记为第三方）、卡点等级(S/H/M/L)、状态、进度百分比与首条进度说明（写入前请先通过 ops_checklist_items_list 查重）。',
       schema: z.object({
-        title: z.string().trim().min(1).max(300).describe('要检查的具体问题、动作与判据（1~300 字）'),
-        checker_name: z.string().max(120).optional().describe('建议由谁检查（如工程师姓名、现场操作员，或留空待认领）'),
-        status: z.enum(['pending', 'passed', 'failed', 'na', 'skip', 'skipped']).default('pending').describe('检查状态，默认 pending'),
-        result_note: z.string().max(2000).optional().describe('检查要点、判据或实测结论（<=2000 字）'),
+        title: z.string().trim().min(1).max(300).describe('问题描述或检查项标题（1~300 字）'),
+        level: z.string().max(24).optional().describe('问题等级：\'\'(普通) / S(严重卡点) / H(高) / M(中) / L(低)'),
+        reporter_actor_id: z.string().max(120).optional().describe('提出人 actor_id（留空默认当前操作者）'),
+        reporter_name: z.string().max(120).optional().describe('提出人姓名（工单内成员自动绑定，非成员记为第三方）'),
+        reporter_mode: z.enum(['member', 'external', '']).optional().describe('提出人类型：member(工单成员) / external(第三方)'),
+        owner_actor_id: z.string().max(120).optional().describe('负责人 actor_id（绑定工单成员或 AI）'),
+        owner_name: z.string().max(120).optional().describe('负责人姓名（匹配工单成员自动绑定，否则记为第三方；与 checker_name 双向同步）'),
+        owner_mode: z.enum(['member', 'external', '']).optional().describe('负责人类型：member(工单成员) / external(第三方)'),
+        checker_name: z.string().max(120).optional().describe('兼容旧参数：等同 owner_name'),
+        status: z.string().trim().max(32).default('open').describe('状态：open(未解决，推荐)/in_progress(处理中)/observing(持续观察中)/resolved(已完成)，兼容 pending/passed/failed/na 及中文'),
+        progress_percent: z.number().int().min(0).max(100).optional().describe('当前完成进度百分比 0~100'),
+        append_progress: z.string().max(2000).optional().describe('可选：同时写入第一条带时间戳的进度记录'),
+        plan_date: z.string().max(40).optional().describe('计划解决日期（YYYY-MM-DD 或 YYYY-MM-DD HH:MM）'),
+        result_note: z.string().max(8000).optional().describe('问题详情、检查要点或结论（<=8000 字）'),
         source_ref: z.string().max(200).optional().describe('历史工单号、知识库条目或排查规范依据（<=200 字）'),
         sort_order: z.number().int().optional().describe('可选排序序号'),
         attachments: z.array(ItemAttachmentRefSchema).max(12).optional().describe('关联本工单共享区已有公开文件列表'),
@@ -1456,12 +1591,22 @@ export function opsWorkerTools(host: OpsWorkerToolsHost, ticket: Ticket): Tool[]
       }).strict(),
       execute: async (args, signal) => {
         const lease = requireLease(host, ticketId, woId)
-        assertActiveWorkRun(lease, '新增工单 Checklist 检查项')
+        assertActiveWorkRun(lease, '新增工单问题表条目')
         const pastedImages = await loadPastedImages(args.image_paths)
         const payload = {
           title: args.title,
+          ...(args.level !== undefined ? { level: args.level } : {}),
+          ...(args.reporter_actor_id !== undefined ? { reporter_actor_id: args.reporter_actor_id } : {}),
+          ...(args.reporter_name !== undefined ? { reporter_name: args.reporter_name } : {}),
+          ...(args.reporter_mode !== undefined ? { reporter_mode: args.reporter_mode } : {}),
+          ...(args.owner_actor_id !== undefined ? { owner_actor_id: args.owner_actor_id } : {}),
+          ...(args.owner_name !== undefined ? { owner_name: args.owner_name } : {}),
+          ...(args.owner_mode !== undefined ? { owner_mode: args.owner_mode } : {}),
           ...(args.checker_name !== undefined ? { checker_name: args.checker_name } : {}),
           status: args.status,
+          ...(args.progress_percent !== undefined ? { progress_percent: args.progress_percent } : {}),
+          ...(args.append_progress !== undefined ? { append_progress: args.append_progress } : {}),
+          ...(args.plan_date !== undefined ? { plan_date: args.plan_date } : {}),
           ...(args.result_note !== undefined ? { result_note: args.result_note } : {}),
           ...(args.source_ref !== undefined ? { source_ref: args.source_ref } : {}),
           ...(args.sort_order !== undefined ? { sort_order: args.sort_order } : {}),
@@ -1488,13 +1633,23 @@ export function opsWorkerTools(host: OpsWorkerToolsHost, ticket: Ticket): Tool[]
 
     tool({
       name: 'ops_checklist_item_update',
-      description: '更新或确认本工单 Checklist 已有检查项（状态变更 passed/failed/na 时服务端自动记录确认人与北京时间，支持增删附图）。',
+      description: '更新本工单「问题表」（兼容原 Checklist）已有条目：支持变更状态、追加带时间戳的进度记录(append_progress)、调整进度百分比、变更提出人/负责人（绑定工单成员或第三方）、卡点等级、计划日期及增删附图。',
       schema: z.object({
-        item_id: z.string().trim().min(1).max(120).describe('目标检查项 ID（checklist_items[].item_id，如 chk-...）'),
+        item_id: z.string().trim().min(1).max(120).describe('目标问题/检查项 ID（如 chk-...）'),
         title: z.string().trim().min(1).max(300).optional(),
+        level: z.string().max(24).optional(),
+        reporter_actor_id: z.string().max(120).optional(),
+        reporter_name: z.string().max(120).optional(),
+        reporter_mode: z.enum(['member', 'external', '']).optional(),
+        owner_actor_id: z.string().max(120).optional(),
+        owner_name: z.string().max(120).optional(),
+        owner_mode: z.enum(['member', 'external', '']).optional(),
         checker_name: z.string().max(120).optional(),
-        status: z.enum(['pending', 'passed', 'failed', 'na', 'skip', 'skipped']).optional(),
-        result_note: z.string().max(2000).optional(),
+        status: z.string().trim().max(32).optional().describe('状态：open/in_progress/observing/resolved，兼容 pending/passed/failed/na 及中文'),
+        progress_percent: z.number().int().min(0).max(100).optional(),
+        append_progress: z.string().max(2000).optional().describe('追加一条带时间戳的进度记录（不覆盖历史进度）'),
+        plan_date: z.string().max(40).optional(),
+        result_note: z.string().max(8000).optional(),
         source_ref: z.string().max(200).optional(),
         sort_order: z.number().int().optional(),
         attachments: z.array(ItemAttachmentRefSchema).max(12).optional().describe('追加关联本工单共享区已有公开文件'),
@@ -1503,12 +1658,22 @@ export function opsWorkerTools(host: OpsWorkerToolsHost, ticket: Ticket): Tool[]
       }).strict(),
       execute: async (args, signal) => {
         const lease = requireLease(host, ticketId, woId)
-        assertActiveWorkRun(lease, '更新工单 Checklist 检查项')
+        assertActiveWorkRun(lease, '更新工单问题表条目')
         const pastedImages = await loadPastedImages(args.image_paths)
         const payload = {
           ...(args.title !== undefined ? { title: args.title } : {}),
+          ...(args.level !== undefined ? { level: args.level } : {}),
+          ...(args.reporter_actor_id !== undefined ? { reporter_actor_id: args.reporter_actor_id } : {}),
+          ...(args.reporter_name !== undefined ? { reporter_name: args.reporter_name } : {}),
+          ...(args.reporter_mode !== undefined ? { reporter_mode: args.reporter_mode } : {}),
+          ...(args.owner_actor_id !== undefined ? { owner_actor_id: args.owner_actor_id } : {}),
+          ...(args.owner_name !== undefined ? { owner_name: args.owner_name } : {}),
+          ...(args.owner_mode !== undefined ? { owner_mode: args.owner_mode } : {}),
           ...(args.checker_name !== undefined ? { checker_name: args.checker_name } : {}),
           ...(args.status !== undefined ? { status: args.status } : {}),
+          ...(args.progress_percent !== undefined ? { progress_percent: args.progress_percent } : {}),
+          ...(args.append_progress !== undefined ? { append_progress: args.append_progress } : {}),
+          ...(args.plan_date !== undefined ? { plan_date: args.plan_date } : {}),
           ...(args.result_note !== undefined ? { result_note: args.result_note } : {}),
           ...(args.source_ref !== undefined ? { source_ref: args.source_ref } : {}),
           ...(args.sort_order !== undefined ? { sort_order: args.sort_order } : {}),
@@ -1536,13 +1701,13 @@ export function opsWorkerTools(host: OpsWorkerToolsHost, ticket: Ticket): Tool[]
 
     tool({
       name: 'ops_checklist_item_delete',
-      description: '删除本工单 Checklist 中的指定检查项（仅限当前工单，返回最新 items 与 summary）。',
+      description: '删除本工单「问题表」（原 Checklist）中的指定条目（仅限当前工单，返回最新 items 与 summary）。',
       schema: z.object({
-        item_id: z.string().trim().min(1).max(120).describe('待删除的检查项 ID（chk-...）'),
+        item_id: z.string().trim().min(1).max(120).describe('待删除的问题/检查项 ID（chk-...）'),
       }).strict(),
       execute: async (args, signal) => {
         const lease = requireLease(host, ticketId, woId)
-        assertActiveWorkRun(lease, '删除工单 Checklist 检查项')
+        assertActiveWorkRun(lease, '删除工单问题表条目')
         try {
           return await executeOrderActionSinglePath(
             host,

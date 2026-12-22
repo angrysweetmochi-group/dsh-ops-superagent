@@ -492,6 +492,7 @@ export interface AuthoritativeBindingApplyResult {
 /** Manages per-instance scoped `opsworker_...` leases, multi-instance isolation, restart renewals, and `kb_summary` transitions. */
 export class WorkerLeaseManager {
   private readonly rekeyListeners = new Set<(oldKey: string, newKey: string) => void>()
+  private readonly haltListeners = new Set<(instanceKey: string, reason: string) => void>()
 
   constructor(
     private readonly store: Pick<Store, 'get' | 'set' | 'delete' | 'keys' | 'atomic'>,
@@ -504,10 +505,23 @@ export class WorkerLeaseManager {
     return () => { this.rekeyListeners.delete(listener) }
   }
 
+  /** Subscribes to instance halt/termination transitions (`paused` / `stopped` / `revoked` / `completed` / `removed`). */
+  onInstanceHalted(listener: (instanceKey: string, reason: string) => void): () => void {
+    this.haltListeners.add(listener)
+    return () => { this.haltListeners.delete(listener) }
+  }
+
   private notifyRekeyed(oldKey: string, newKey: string): void {
     if (!oldKey || !newKey || oldKey === newKey) return
     for (const listener of this.rekeyListeners) {
       try { listener(oldKey, newKey) } catch { /* Best-effort cache sync. */ }
+    }
+  }
+
+  private notifyHalted(instanceKey: string, reason: string): void {
+    if (!instanceKey) return
+    for (const listener of this.haltListeners) {
+      try { listener(instanceKey, reason) } catch { /* Best-effort transfer/session cleanup. */ }
     }
   }
 
@@ -2037,7 +2051,18 @@ export class WorkerLeaseManager {
       ...(patch.workerToken !== undefined ? { workerToken: patch.workerToken } : {}),
       updatedAt: new Date().toISOString(),
     }
-    return this.save(next)
+    const saved = this.save(next)
+    const haltedReason = next.removedFromOrder
+      ? 'removed_from_order'
+      : next.adminOverrideStopped
+        ? 'admin_override_stop'
+        : (nextStatus === 'paused' || nextStatus === 'stopped' || nextStatus === 'revoked' || nextStatus === 'completed')
+          ? nextStatus
+          : ''
+    if (haltedReason) {
+      this.notifyHalted(instanceKey, haltedReason)
+    }
+    return saved
   }
 
   /** Updates persisted machine hold snapshot for ONE exact Worker instance (monotone `holdRevision`). */

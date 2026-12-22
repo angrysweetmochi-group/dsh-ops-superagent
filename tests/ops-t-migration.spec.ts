@@ -492,7 +492,7 @@ describe('D -> T Full Work-Order Migration End-to-End against REAL Python Agent 
       for (const req of requestedUrls) {
         const u = new URL(req.url)
         expect(u.pathname, `Unexpected non-T request: ${req.method} ${req.url}`).toMatch(
-          /^\/personal-assistant\/center\/v1\/(?:org\/|events(?:\/stream)?$|mcp$|health$)/,
+          /^\/personal-assistant\/center\/v1\/(?:org\/|transfers\/(?:up|dl)\/|events(?:\/stream)?$|mcp$|health$)/,
         )
         expect(u.pathname).not.toMatch(/\/machine-hub|\/v3\/|\/bots\/ws/)
       }
@@ -968,7 +968,8 @@ describe('D -> T Full Work-Order Migration End-to-End against REAL Python Agent 
     })
     expect(smallRes.batch_id).toBeTruthy()
 
-    // 2. Streaming chunked upload via uploads/init -> PUT part -> complete + cancel-after-commit preserves attachment!
+    // 2. Unified transfer-ticket single-stream upload via REAL T (/transfers/upload-ticket -> PUT /transfers/up/*)
+    //    + ops_transfer_status / ops_transfer_list / cancel-after-commit preserves attachment!
     const chunkFile = join(d.dir, 'stream_capture.bin')
     const chunkPayload = Buffer.alloc(140_000)
     for (let i = 0; i < chunkPayload.length; i++) chunkPayload[i] = (i * 19 + 7) & 0xff
@@ -977,16 +978,26 @@ describe('D -> T Full Work-Order Migration End-to-End against REAL Python Agent 
 
     const chunkRes = await wClient.uploadArtifact(disp.instanceKey, chunkFile, {
       workOrderId: 'WO-100',
-      smallBase64LimitBytes: 1024,
-      chunkBytes: 65536,
     })
-    expect(chunkRes.upload_channel).toBe('chunked')
-    expect(chunkRes.status).toBe('committed')
+    expect(chunkRes.upload_channel).toBe('transfer_ticket')
+    expect(chunkRes.status).toBe('completed')
     expect(chunkRes.sha256).toBe(expectedChunkSha)
+    expect(chunkRes.transfer_id).toBeTruthy()
+    expect(chunkRes.batch_id).toBeTruthy()
 
-    // DELETE cancel after commit MUST preserve committed attachment!
-    const cancelAfterCommit = await wClient.cancelChunkUpload('WO-100', String(chunkRes.upload_id))
-    expect(cancelAfterCommit.status).toBe('committed')
+    const txStatus = (await tools.get('ops_transfer_status')!.execute({ transfer_id: String(chunkRes.transfer_id), refresh: true }, sig)) as Record<string, unknown>
+    expect(txStatus.status).toBe('completed')
+    expect(txStatus.batch_id).toBe(chunkRes.batch_id)
+    const txList = (await tools.get('ops_transfer_list')!.execute({ direction: 'upload', limit: 10 }, sig)) as Record<string, unknown>
+    expect(Array.isArray(txList.transfers)).toBe(true)
+    expect((txList.transfers as Array<Record<string, unknown>>).some(t => t.transfer_id === chunkRes.transfer_id)).toBe(true)
+
+    // Cancel after commit via ops_transfer_cancel & cancelChunkUpload MUST preserve committed attachment!
+    const cancelAfterCommit = (await tools.get('ops_transfer_cancel')!.execute({ transfer_id: String(chunkRes.transfer_id) }, sig)) as Record<string, unknown>
+    expect(cancelAfterCommit.status).toBe('completed')
+    expect(cancelAfterCommit.already_completed).toBe(true)
+    const legacyCancelAfterCommit = await wClient.cancelChunkUpload('WO-100', String(chunkRes.upload_id))
+    expect(legacyCancelAfterCommit.status).toBe('committed')
 
     // 3. >4 GiB approval proposal on REAL T: first init returns 403 large_file_approval_required + proposal_id (0 bytes);
     //    listUploadProposals sees pending; once approved, SAME proposal_id succeeds!
@@ -1681,6 +1692,9 @@ describe('D -> T Full Work-Order Migration End-to-End against REAL Python Agent 
         'ops_plan_items_list',
         'ops_get_worker_context',
         'ops_download_file',
+        'ops_transfer_status',
+        'ops_transfer_list',
+        'ops_transfer_cancel',
         'ops_get_run_state',
         'ops_archive_context',
         'ops_submit_knowledge_summary',

@@ -749,6 +749,26 @@ describe('Release #22 — A06 (Machine Upload Receipt Verification, Unified Prom
     const createdJobs = new Map<string, { jobId: string; tool: string; batchId: string; receiptId: string; filename: string }>()
 
     const h = await createRelease22Harness(({ url, body, res }) => {
+      if (url.pathname.endsWith('/transfers/upload-ticket')) {
+        artifactUploads.push(url.pathname)
+        return sendJson(res, 200, {
+          ok: true,
+          transfer_id: 'tf_local_1',
+          upload_id: 'up_local_1',
+          status: 'open',
+          upload_url: `/personal-assistant/center/v1/transfers/up/tk_up_${'2'.repeat(32)}`,
+        })
+      }
+      if (url.pathname.includes('/transfers/up/')) {
+        return sendJson(res, 200, {
+          ok: true,
+          status: 'completed',
+          transfer_id: 'tf_local_1',
+          upload_id: 'up_local_1',
+          artifact_id: 'art_local_1',
+          batch_id: 'batch_local_1',
+        })
+      }
       if (url.pathname.includes('/artifact') || url.pathname.includes('/uploads')) {
         artifactUploads.push(url.pathname)
         return sendJson(res, 200, { ok: true, artifact_id: 'art_local_1', batch_id: 'batch_local_1' })

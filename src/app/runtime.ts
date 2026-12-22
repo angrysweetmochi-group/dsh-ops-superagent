@@ -41,6 +41,7 @@ import { OpsWorkOrderController, type OpsSourceConfig } from '../sources/ops.ts'
 import { OpsApiClient } from '../ops/client.ts'
 import { ContextArchiver } from '../ops/context-archive.ts'
 import { WorkerLeaseManager } from '../ops/leases.ts'
+import { WorkerTransferManager } from '../ops/transfers.ts'
 import { WorkerMcpSessionManager } from '../ops/worker-mcp.ts'
 import { Sessions } from './sessions.ts'
 import { DesktopEscMonitor } from './desktop-esc-monitor.ts'
@@ -78,6 +79,7 @@ export class Runtime extends Service implements SourceHost {
   readonly passes: Passes
   readonly leases: WorkerLeaseManager
   readonly workerMcp: WorkerMcpSessionManager
+  readonly transfers: WorkerTransferManager
   readonly archiver: ContextArchiver
   readonly opsController: OpsWorkOrderController
   readonly ready: Promise<void>
@@ -158,6 +160,7 @@ export class Runtime extends Service implements SourceHost {
         return c
       })
       const workerMcp = this.workerMcp = new WorkerMcpSessionManager(store, leases)
+      const transfers = this.transfers = new WorkerTransferManager()
       const archiver = this.archiver = new ContextArchiver(ctx, leases)
 
       const desktopSlot = this.desktopSlot = new DesktopWorkstationLock()
@@ -307,6 +310,7 @@ export class Runtime extends Service implements SourceHost {
         stateDir: machine.stateDir,
         leases,
         workerMcp,
+        transfers,
         archiver,
         masterClient: () => this.opsClient(),
         config: () => this.opsConfig(),
@@ -372,6 +376,7 @@ export class Runtime extends Service implements SourceHost {
         opsWorker: {
           leases,
           workerMcp,
+          transfers,
           archiver,
           stateDir: machine.stateDir,
           cleanupWorkspaceOnClose: () => {
@@ -495,6 +500,7 @@ export class Runtime extends Service implements SourceHost {
       await this.executor.shutdown()
       this.executor.dispose()
       this.opsController.clearTokenUsageTimers()
+      this.transfers.abortAllTransfers('runtime_shutdown')
       await this.opsController.flushAllPendingTokenUsage(AbortSignal.timeout(3_000)).catch(() => {})
       this.desktopEscMonitor.dispose()
       this.desktopSlot.forceReleaseAll()

@@ -157,7 +157,7 @@ describe('OpsApiClient (Agent Center T-only routing, SSE/events, chunked uploads
     expect(seenAckBodies).toEqual([{ action: 'ack', event_id: 'evt_77', task_ref: 'task_77' }])
   })
 
-  it('streams chunked uploads through T /org/work-orders/{wo}/uploads/* with retry, Content-Range, and SHA-256 verification', async () => {
+  it('streams unified transfer-ticket upload via T /transfers/upload-ticket + PUT /transfers/up/* with HEAD Upload-Offset + Content-Range resume and zero Bearer token on data plane', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'dsh-ops-chunk-'))
     tempDirs.push(dir)
     const rawBytes = Buffer.alloc(2500)
@@ -166,46 +166,87 @@ describe('OpsApiClient (Agent Center T-only routing, SSE/events, chunked uploads
     const filePath = join(dir, 'line_scan_raw.tiff')
     writeFileSync(filePath, rawBytes)
 
-    let initBody: Record<string, unknown> = {}
-    let completeBody: Record<string, unknown> = {}
-    let part2Attempts = 0
+    let ticketBody: Record<string, unknown> = {}
+    let putAttempts = 0
+    let headHits = 0
     let cancelCalled = false
-    const partRanges: string[] = []
-    const receivedChunks = new Map<number, Buffer>()
+    let dataPlaneSawAuth = false
+    const seenContentRanges: string[] = []
+    let receivedBuf = Buffer.alloc(0)
+    const ticketToken = 'tk_up_' + 'a'.repeat(32)
 
     const baseUrl = await startTServer((req, bodyBuf, res) => {
       const u = new URL(req.url ?? '/', 'http://127.0.0.1')
-      if (req.method === 'POST' && u.pathname === '/personal-assistant/center/v1/org/work-orders/WO-20261215-010/uploads/init') {
-        initBody = JSON.parse(bodyBuf.toString('utf8')) as Record<string, unknown>
-        res.writeHead(201, { 'Content-Type': 'application/json' })
-        res.end(JSON.stringify({ ok: true, upload_id: 'up-001', chunk_bytes: 1024 }))
+      if (req.method === 'POST' && u.pathname === '/personal-assistant/center/v1/org/work-orders/WO-20261215-010/transfers/upload-ticket') {
+        ticketBody = JSON.parse(bodyBuf.toString('utf8')) as Record<string, unknown>
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({
+          ok: true,
+          transfer_id: 'tf_up_001',
+          upload_id: 'up-001',
+          work_order_id: 'WO-20261215-010',
+          direction: 'upload',
+          status: 'open',
+          filename: ticketBody.filename,
+          total_bytes: ticketBody.total_bytes,
+          received_bytes: 0,
+          method: 'PUT',
+          upload_url: `${baseUrl}/transfers/up/${ticketToken}`,
+          auto_complete: true,
+          supports_resume: true,
+        }))
         return
       }
-      if (req.method === 'PUT' && u.pathname === '/personal-assistant/center/v1/org/work-orders/WO-20261215-010/uploads/up-001/part') {
-        const offset = Number(u.searchParams.get('offset') ?? '-1')
-        partRanges.push(String(req.headers['content-range'] ?? ''))
-        if (offset === 1024 && part2Attempts === 0) {
-          part2Attempts++
-          res.writeHead(502, { 'Content-Type': 'application/json' })
-          res.end(JSON.stringify({ error: 'upstream_timeout', message: 'transient 502' }))
+      if (req.method === 'HEAD' && u.pathname === `/personal-assistant/center/v1/transfers/up/${ticketToken}`) {
+        if (req.headers.authorization) dataPlaneSawAuth = true
+        headHits++
+        res.writeHead(200, {
+          'Upload-Offset': String(receivedBuf.length),
+          'Upload-Length': String(rawBytes.length),
+          'X-Transfer-Id': 'tf_up_001',
+          'X-Upload-Id': 'up-001',
+          'X-Transfer-Status': 'open',
+        })
+        res.end()
+        return
+      }
+      if (req.method === 'PUT' && u.pathname === `/personal-assistant/center/v1/transfers/up/${ticketToken}`) {
+        if (req.headers.authorization) dataPlaneSawAuth = true
+        putAttempts++
+        seenContentRanges.push(String(req.headers['content-range'] ?? ''))
+        if (putAttempts === 1) {
+          // Simulate partial receipt + truncated_upload (server kept first 1024 bytes)
+          receivedBuf = Buffer.from(bodyBuf.subarray(0, 1024))
+          res.writeHead(400, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({
+            ok: false,
+            code: 'truncated_upload',
+            message: 'stream interrupted after 1024 bytes',
+            received_bytes: 1024,
+            total_bytes: rawBytes.length,
+          }))
           return
         }
-        if (offset === 1024) part2Attempts++
-        receivedChunks.set(offset, bodyBuf)
+        receivedBuf = Buffer.concat([receivedBuf, bodyBuf])
+        const actualSha = createHash('sha256').update(receivedBuf).digest('hex')
         res.writeHead(200, { 'Content-Type': 'application/json' })
-        res.end(JSON.stringify({ ok: true, offset, received_bytes: offset + bodyBuf.length }))
+        res.end(JSON.stringify({
+          ok: true,
+          transfer_id: 'tf_up_001',
+          upload_id: 'up-001',
+          status: 'completed',
+          phase: 'completed',
+          total_bytes: receivedBuf.length,
+          received_bytes: receivedBuf.length,
+          batch_id: 'fb-up1',
+          sha256: actualSha,
+        }))
         return
       }
-      if (req.method === 'POST' && u.pathname === '/personal-assistant/center/v1/org/work-orders/WO-20261215-010/uploads/up-001/complete') {
-        completeBody = JSON.parse(bodyBuf.toString('utf8')) as Record<string, unknown>
-        res.writeHead(201, { 'Content-Type': 'application/json' })
-        res.end(JSON.stringify({ ok: true, upload_id: 'up-001', batch: { batch_id: 'fb-up1' }, message: { seq: 15 } }))
-        return
-      }
-      if (req.method === 'DELETE' && u.pathname === '/personal-assistant/center/v1/org/work-orders/WO-20261215-010/uploads/up-001') {
+      if (req.method === 'POST' && u.pathname === '/personal-assistant/center/v1/org/work-orders/WO-20261215-010/transfers/tf_up_001/cancel') {
         cancelCalled = true
         res.writeHead(200, { 'Content-Type': 'application/json' })
-        res.end(JSON.stringify({ ok: true }))
+        res.end(JSON.stringify({ ok: true, status: 'cancelled' }))
         return
       }
       res.writeHead(404)
@@ -221,78 +262,68 @@ describe('OpsApiClient (Agent Center T-only routing, SSE/events, chunked uploads
 
     const res = await client.uploadArtifact('run-chunk-1', filePath, {
       workOrderId: 'WO-20261215-010',
-      note: '1.3G 线扫原图分片测试',
+      note: '1.3G 线扫原图流式上传测试',
       compareLabel: 'line_scan_raw',
-      smallBase64LimitBytes: 1024,
-      chunkBytes: 1024,
     })
 
-    expect(initBody).toMatchObject({
+    expect(ticketBody).toMatchObject({
       filename: 'line_scan_raw.tiff',
       total_bytes: 2500,
       mime_type: 'image/tiff',
       artifact_role: 'file',
       post_to_chat: true,
-      run_id: 'run-chunk-1',
     })
-    expect(part2Attempts).toBe(2)
-    expect(partRanges).toEqual([
-      'bytes 0-1023/2500',
-      'bytes 1024-2047/2500',
-      'bytes 1024-2047/2500',
-      'bytes 2048-2499/2500',
-    ])
-    const reassembled = Buffer.concat([
-      receivedChunks.get(0)!,
-      receivedChunks.get(1024)!,
-      receivedChunks.get(2048)!,
-    ])
-    expect(reassembled.equals(rawBytes)).toBe(true)
-    expect(completeBody.expected_sha256).toBe(expectedSha)
-    expect(completeBody.post_to_chat).toBe(true)
+    expect(dataPlaneSawAuth).toBe(false)
+    expect(putAttempts).toBe(2)
+    expect(headHits).toBe(1)
+    expect(seenContentRanges).toEqual(['', 'bytes 1024-2499/2500'])
+    expect(receivedBuf.equals(rawBytes)).toBe(true)
     expect(cancelCalled).toBe(false)
-    expect(res).toMatchObject({ ok: true, upload_channel: 'chunked', total_bytes: 2500, sha256: expectedSha })
+    expect(res).toMatchObject({
+      ok: true,
+      status: 'completed',
+      upload_channel: 'transfer_ticket',
+      transfer_id: 'tf_up_001',
+      upload_id: 'up-001',
+      batch_id: 'fb-up1',
+      total_bytes: 2500,
+      sha256: expectedSha,
+    })
   })
 
-  it('aborts chunked upload immediately without retry on 409 control_halted and invokes T DELETE cancel cleanup', async () => {
+  it('aborts transfer-ticket upload immediately without retry on 409 control_halted and invokes T transfer cancel cleanup', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'dsh-ops-halt-'))
     tempDirs.push(dir)
     const filePath = join(dir, 'bundle.pyccdcase')
     writeFileSync(filePath, Buffer.alloc(2500, 0x42))
 
-    let part1Hits = 0
-    let completeCalled = false
+    let putHits = 0
     let cancelCalled = false
+    const ticketToken = 'tk_up_' + 'b'.repeat(32)
 
     const baseUrl = await startTServer((req, _bodyBuf, res) => {
       const u = new URL(req.url ?? '/', 'http://127.0.0.1')
-      if (req.method === 'POST' && u.pathname.endsWith('/org/work-orders/WO-20261215-010/uploads/init')) {
-        res.writeHead(201, { 'Content-Type': 'application/json' })
-        res.end(JSON.stringify({ ok: true, upload_id: 'up-halt', chunk_bytes: 1024 }))
+      if (req.method === 'POST' && u.pathname.endsWith('/org/work-orders/WO-20261215-010/transfers/upload-ticket')) {
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({
+          ok: true,
+          transfer_id: 'tf-halt',
+          upload_id: 'up-halt',
+          status: 'open',
+          upload_url: `${baseUrl}/transfers/up/${ticketToken}`,
+        }))
         return
       }
-      if (req.method === 'PUT' && u.pathname.endsWith('/org/work-orders/WO-20261215-010/uploads/up-halt/part')) {
-        const offset = Number(u.searchParams.get('offset') ?? '-1')
-        if (offset === 0) {
-          res.writeHead(200, { 'Content-Type': 'application/json' })
-          res.end(JSON.stringify({ ok: true }))
-          return
-        }
-        part1Hits++
+      if (req.method === 'PUT' && u.pathname.endsWith(`/transfers/up/${ticketToken}`)) {
+        putHits++
         res.writeHead(409, { 'Content-Type': 'application/json' })
         res.end(JSON.stringify({ error: 'control_halted', message: 'run paused by engineer' }))
         return
       }
-      if (req.method === 'POST' && u.pathname.endsWith('/org/work-orders/WO-20261215-010/uploads/up-halt/complete')) {
-        completeCalled = true
-        res.writeHead(201, { 'Content-Type': 'application/json' })
-        res.end(JSON.stringify({ ok: true }))
-        return
-      }
-      if (req.method === 'DELETE' && u.pathname.endsWith('/org/work-orders/WO-20261215-010/uploads/up-halt')) {
+      if (req.method === 'POST' && u.pathname.endsWith('/org/work-orders/WO-20261215-010/transfers/tf-halt/cancel')) {
         cancelCalled = true
         res.writeHead(200, { 'Content-Type': 'application/json' })
-        res.end(JSON.stringify({ ok: true }))
+        res.end(JSON.stringify({ ok: true, status: 'cancelled' }))
         return
       }
       res.writeHead(404)
@@ -308,17 +339,14 @@ describe('OpsApiClient (Agent Center T-only routing, SSE/events, chunked uploads
 
     await expect(client.uploadArtifact('run-halt-1', filePath, {
       workOrderId: 'WO-20261215-010',
-      smallBase64LimitBytes: 1024,
-      chunkBytes: 1024,
       maxPartRetries: 3,
     })).rejects.toMatchObject({ status: 409, code: 'control_halted' })
 
-    expect(part1Hits).toBe(1)
-    expect(completeCalled).toBe(false)
+    expect(putHits).toBe(1)
     expect(cancelCalled).toBe(true)
   })
 
-  it('unifies uploadWorkOrderFileMultipart onto T chunked upload and sends heartbeat upload_progress to POST /org/heartbeat', async () => {
+  it('unifies uploadWorkOrderFileMultipart onto T transfer-ticket upload and sends heartbeat upload_progress to POST /org/heartbeat', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'dsh-ops-mp-'))
     tempDirs.push(dir)
     const filePath = join(dir, 'site_capture.pyccdcase')
@@ -327,23 +355,25 @@ describe('OpsApiClient (Agent Center T-only routing, SSE/events, chunked uploads
 
     let uploadedBuf = Buffer.alloc(0)
     let hbBody: Record<string, unknown> = {}
+    const ticketToken = 'tk_up_' + 'c'.repeat(32)
 
     const baseUrl = await startTServer((req, bodyBuf, res) => {
       const u = new URL(req.url ?? '/', 'http://127.0.0.1')
-      if (req.method === 'POST' && u.pathname === '/personal-assistant/center/v1/org/work-orders/WO-20261215-010/uploads/init') {
-        res.writeHead(201, { 'Content-Type': 'application/json' })
-        res.end(JSON.stringify({ ok: true, upload_id: 'up-mp1', chunk_bytes: 1024 }))
+      if (req.method === 'POST' && u.pathname === '/personal-assistant/center/v1/org/work-orders/WO-20261215-010/transfers/upload-ticket') {
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({
+          ok: true,
+          transfer_id: 'tf-mp1',
+          upload_id: 'up-mp1',
+          status: 'open',
+          upload_url: `${baseUrl}/transfers/up/${ticketToken}`,
+        }))
         return
       }
-      if (req.method === 'PUT' && u.pathname === '/personal-assistant/center/v1/org/work-orders/WO-20261215-010/uploads/up-mp1/part') {
+      if (req.method === 'PUT' && u.pathname === `/personal-assistant/center/v1/transfers/up/${ticketToken}`) {
         uploadedBuf = Buffer.concat([uploadedBuf, bodyBuf])
         res.writeHead(200, { 'Content-Type': 'application/json' })
-        res.end(JSON.stringify({ ok: true, received_bytes: uploadedBuf.length }))
-        return
-      }
-      if (req.method === 'POST' && u.pathname === '/personal-assistant/center/v1/org/work-orders/WO-20261215-010/uploads/up-mp1/complete') {
-        res.writeHead(201, { 'Content-Type': 'application/json' })
-        res.end(JSON.stringify({ ok: true, batch: { batch_id: 'fb-mp1' } }))
+        res.end(JSON.stringify({ ok: true, status: 'completed', transfer_id: 'tf-mp1', upload_id: 'up-mp1', batch_id: 'fb-mp1' }))
         return
       }
       if (req.method === 'POST' && u.pathname === '/personal-assistant/center/v1/org/heartbeat') {

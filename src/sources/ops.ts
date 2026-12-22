@@ -46,6 +46,7 @@ import {
   type WorkerLeaseManager,
 } from '../ops/leases.ts'
 import { isPollableUploadApproval, parseGrantSnapshot, parseHoldObject, WorkerMcpSessionManager } from '../ops/worker-mcp.ts'
+import { WorkerTransferManager } from '../ops/transfers.ts'
 import {
   buildOpsTokenUsageEvent,
   extractTriggerAttributionFromMessage,
@@ -109,6 +110,15 @@ export function describeWorkerToolActivityPlain(
   }
   if (name === 'ops_upload_artifact') {
     return { label: '向工单上传分析结果和附图', stage: 'working' }
+  }
+  if (name === 'ops_transfer_status' || name === 'ops_transfer_list') {
+    return { label: '查看工单文件后台传输进度', stage: 'working' }
+  }
+  if (name === 'ops_transfer_cancel') {
+    return { label: '取消工单文件后台传输', stage: 'working' }
+  }
+  if (name === 'ops_create_upload_ticket' || name === 'ops_create_download_ticket') {
+    return { label: '申请工单文件传输通道', stage: 'working' }
   }
   if (name.startsWith('ops_checklist_item') || name.startsWith('ops_plan_item') || name === 'ops_update_summary') {
     return { label: '更新工单排查清单和处理计划', stage: 'working' }
@@ -442,6 +452,7 @@ export interface OpsControllerHost {
   readonly engine: Pick<EngineForSources, 'dispatchDirect' | 'deliverDirect' | 'wakeForSummary'> & Pick<EngineForPeople, 'stopTicket'>
   readonly leases: WorkerLeaseManager
   readonly workerMcp?: WorkerMcpSessionManager
+  readonly transfers?: WorkerTransferManager
   readonly archiver: ContextArchiver
   readonly stateDir?: string
   masterClient(): OpsApiClient | undefined
@@ -496,6 +507,7 @@ export interface OpsOutageReport {
  */
 export class OpsWorkOrderController {
   readonly workerMcp: WorkerMcpSessionManager
+  readonly transfers: WorkerTransferManager
   readonly tokenUsageTracker = new SessionTokenUsageTracker()
   readonly tokenUsageReporter: TokenUsageReporter
   /** Tracks active negotiated `active_hold` per `instanceKey`. */
@@ -535,6 +547,7 @@ export class OpsWorkOrderController {
 
   constructor(private readonly host: OpsControllerHost) {
     this.workerMcp = host.workerMcp ?? new WorkerMcpSessionManager(host.store, host.leases)
+    this.transfers = host.transfers ?? new WorkerTransferManager()
     this.tokenUsageReporter = new TokenUsageReporter({
       store: host.store,
       getLeaseByInstanceKey: instanceKey => host.leases.getByInstanceKey(instanceKey),
@@ -553,6 +566,11 @@ export class OpsWorkOrderController {
     })
     if (typeof host.leases.onInstanceRekeyed === 'function') {
       host.leases.onInstanceRekeyed((oldKey, newKey) => this.rekeyControllerState(oldKey, newKey))
+    }
+    if (typeof host.leases.onInstanceHalted === 'function') {
+      host.leases.onInstanceHalted((instanceKey, reason) => {
+        this.transfers.abortInstanceTransfers(instanceKey, reason)
+      })
     }
   }
 
@@ -632,6 +650,7 @@ export class OpsWorkOrderController {
       this.clearBusyRetry(instanceKey)
       this.purgeEarlyTasksForLease(lease)
       this.workerMcp.terminateInstance(instanceKey)
+      this.transfers.abortInstanceTransfers(instanceKey, reason)
       const remote = await this.host.leases.stopWorkerOnT(instanceKey, reason, signal)
       if (lease.ticketId) {
         const ticket = this.host.store.tickets.get(lease.ticketId)
@@ -675,6 +694,7 @@ export class OpsWorkOrderController {
           this.clearBusyRetry(instanceKey)
           this.purgeEarlyTasksForLease(lease)
           this.workerMcp.terminateInstance(instanceKey)
+          this.transfers.abortInstanceTransfers(instanceKey, 't_stream_closed')
           this.host.leases.updateControlStateByKey(instanceKey, { status: 'stopped', workerToken: '' })
           if (lease.ticketId) {
             const ticket = this.host.store.tickets.get(lease.ticketId)
@@ -995,6 +1015,7 @@ export class OpsWorkOrderController {
       }
     }
     this.workerMcp.rekeyInstance(oldKey, newKey)
+    this.transfers.rekeyInstance(oldKey, newKey)
     this.tokenUsageReporter.rekeyInstance(oldKey, newKey)
     const oldFlush = this.tokenFlushTimers.get(oldKey)
     if (oldFlush) {

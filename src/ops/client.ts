@@ -4,10 +4,10 @@
  * Runs strictly inside the host process so controller and worker Bearer tokens never enter worker shell environments.
  */
 import { createHash } from 'node:crypto'
-import { createReadStream } from 'node:fs'
-import { open, readFile, stat } from 'node:fs/promises'
-import { basename, extname } from 'node:path'
-import { Readable } from 'node:stream'
+import { createReadStream, createWriteStream, type WriteStream } from 'node:fs'
+import { mkdir, open, rename, stat, unlink } from 'node:fs/promises'
+import { basename, dirname, extname } from 'node:path'
+import { Readable, Transform } from 'node:stream'
 import { setTimeout as delay } from 'node:timers/promises'
 import type { PersistedTokenUsageEvent } from '../kv.ts'
 
@@ -16,7 +16,18 @@ export const DEFAULT_T_CENTER_URL = 'https://110.42.211.132:8080/personal-assist
 export type EnvScope = 'prod' | 'demo'
 export type WorkerActivityState = 'idle' | 'working' | 'standby' | 'waiting_reply' | 'completed'
 export type OpsArtifactRole = 'compare_image' | 'analysis_artifact' | 'file' | 'package' | 'report' | 'log' | 'attachment' | 'raw_input'
-export type ChecklistItemStatus = 'pending' | 'passed' | 'failed' | 'na' | 'skip' | 'skipped'
+export type ChecklistItemStatus =
+  | 'open'
+  | 'in_progress'
+  | 'observing'
+  | 'resolved'
+  | 'pending'
+  | 'passed'
+  | 'failed'
+  | 'na'
+  | 'skip'
+  | 'skipped'
+  | string
 export type PlanItemStatus = 'pending' | 'in_progress' | 'done' | 'cancelled'
 
 export interface OpsUploadProgress {
@@ -28,8 +39,6 @@ export interface OpsUploadProgress {
   finished?: boolean
 }
 
-const SMALL_BASE64_UPLOAD_LIMIT = 8 * 1024 * 1024
-const DEFAULT_CHUNK_UPLOAD_BYTES = 100 * 1024 * 1024
 /** M RC2 Agent single-file approval threshold (strictly `> 4 GiB` triggers engineer approval). */
 export const AGENT_LARGE_FILE_APPROVAL_THRESHOLD_BYTES = 4 * 1024 * 1024 * 1024
 const STANDARD_IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp', '.svg'])
@@ -58,21 +67,154 @@ const MIME_BY_EXT: Record<string, string> = {
   '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
 }
 
-function guessMimeType(filename: string): string {
+export function guessMimeType(filename: string): string {
   return MIME_BY_EXT[extname(filename).toLowerCase()] ?? 'application/octet-stream'
 }
 
-function isStandardImageFile(filename: string): boolean {
+export function isStandardImageFile(filename: string): boolean {
   return STANDARD_IMAGE_EXTS.has(extname(filename).toLowerCase())
 }
 
-async function computeFileSha256Streaming(filePath: string): Promise<string> {
+export async function computeFileSha256Streaming(filePath: string): Promise<string> {
   const hash = createHash('sha256')
   const stream = createReadStream(filePath, { highWaterMark: 4 * 1024 * 1024 })
   for await (const chunk of stream) {
     hash.update(chunk as Buffer)
   }
   return hash.digest('hex')
+}
+
+async function writeChunkWithBackpressure(ws: WriteStream, chunk: Uint8Array, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) throw signal.reason ?? new DOMException('Aborted', 'AbortError')
+  if (ws.destroyed) throw new Error('download write stream closed')
+  if (ws.write(chunk)) return
+  await new Promise<void>((resolve, reject) => {
+    const cleanup = () => {
+      ws.off('drain', onDrain)
+      ws.off('error', onErr)
+      ws.off('close', onClose)
+      signal?.removeEventListener('abort', onAbort)
+    }
+    const onDrain = () => { cleanup(); resolve() }
+    const onErr = (err: Error) => { cleanup(); reject(err) }
+    const onClose = () => { cleanup(); reject(new Error('download write stream closed before drain')) }
+    const onAbort = () => { cleanup(); reject(signal?.reason ?? new DOMException('Aborted', 'AbortError')) }
+    ws.once('drain', onDrain)
+    ws.once('error', onErr)
+    ws.once('close', onClose)
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
+async function closeWriteStreamAndWaitFd(ws: WriteStream): Promise<void> {
+  if (ws.closed) return
+  await new Promise<void>((resolve, reject) => {
+    let settled = false
+    const onErr = (err: Error) => {
+      if (settled) return
+      settled = true
+      ws.off('close', onClose)
+      reject(err)
+    }
+    const onClose = () => {
+      if (settled) return
+      settled = true
+      ws.off('error', onErr)
+      resolve()
+    }
+    ws.once('error', onErr)
+    ws.once('close', onClose)
+    if (!ws.writableEnded && !ws.destroyed) ws.end()
+    else if (ws.closed) onClose()
+  })
+}
+
+async function destroyWriteStreamAndWaitFd(ws: WriteStream): Promise<void> {
+  if (ws.closed) return
+  await new Promise<void>(resolve => {
+    const done = () => resolve()
+    ws.once('close', done)
+    ws.destroy()
+  })
+}
+
+async function atomicRenameFile(src: string, dest: string): Promise<void> {
+  try {
+    await rename(src, dest)
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code
+    if (code === 'EEXIST' || code === 'EPERM' || code === 'EBUSY') {
+      await unlink(dest).catch(() => {})
+      await rename(src, dest)
+      return
+    }
+    throw err
+  }
+}
+
+export interface UploadTicketRequestBody {
+  filename: string
+  total_bytes: number
+  expected_sha256?: string
+  mime_type?: string
+  note?: string
+  category?: string
+  artifact_role?: string
+  compare_label?: string
+  source_batch_id?: string
+  post_to_chat?: boolean
+  proposal_id?: string
+  ttl_seconds?: number
+  operation_id?: string
+}
+
+export interface DownloadTicketRequestBody {
+  batch_id: string
+  rel_path?: string
+  ttl_seconds?: number
+}
+
+export interface TransferUploadHeadInfo {
+  uploadOffset: number
+  uploadLength: number
+  transferStatus: string
+  transferId: string
+  uploadId: string
+}
+
+export interface TransferProgressSample {
+  transferredBytes: number
+  totalBytes: number
+  speedBps: number
+}
+
+export interface StreamUploadTicketOptions {
+  totalBytes: number
+  expectedSha256?: string
+  woId?: string
+  transferId?: string
+  maxRetries?: number
+  onProgress?: (sample: TransferProgressSample) => void
+  signal?: AbortSignal
+}
+
+export interface StreamDownloadTicketOptions {
+  expectedSizeBytes?: number
+  expectedSha256?: string
+  maxRetries?: number
+  onProgress?: (sample: TransferProgressSample) => void
+  signal?: AbortSignal
+}
+
+export interface StreamDownloadTicketResult {
+  savedPath: string
+  bytes: number
+  sha256: string
+  sha256Verified: boolean
+  contentType: string
+  contentDisposition: string
+  fileSource?: string
+  readSource?: string
 }
 
 export interface FrozenLocalFileDigest {
@@ -154,8 +296,18 @@ export interface OpsPastedImage {
 
 export interface ChecklistItemCreatePayload {
   title: string
+  level?: string
+  reporter_actor_id?: string
+  reporter_name?: string
+  reporter_mode?: string
+  owner_actor_id?: string
+  owner_name?: string
+  owner_mode?: string
   checker_name?: string
   status?: ChecklistItemStatus
+  progress_percent?: number
+  append_progress?: string
+  plan_date?: string
   result_note?: string
   source_type?: string
   source_ref?: string
@@ -166,8 +318,18 @@ export interface ChecklistItemCreatePayload {
 
 export interface ChecklistItemUpdatePayload {
   title?: string
+  level?: string
+  reporter_actor_id?: string
+  reporter_name?: string
+  reporter_mode?: string
+  owner_actor_id?: string
+  owner_name?: string
+  owner_mode?: string
   checker_name?: string
   status?: ChecklistItemStatus
+  progress_percent?: number
+  append_progress?: string
+  plan_date?: string
   result_note?: string
   source_ref?: string
   sort_order?: number
@@ -832,6 +994,49 @@ export class OpsApiClient {
     return out
   }
 
+  /** Headers for T ticket-authenticated data-plane transfers (strictly ZERO Bearer token / session header). */
+  private transferDataHeaders(extra?: Record<string, string>): Record<string, string> {
+    return {
+      Accept: 'application/json, */*',
+      'User-Agent': `dsh-ops-superagent/0.3.0 (${this.analysisHost})`,
+      ...extra,
+    }
+  }
+
+  /** Validates that a ticket data-plane URL stays strictly on the same T origin and never touches direct M paths. */
+  private assertAllowedTransferDataUrl(rawUrl: string, kind: 'up' | 'dl'): string {
+    const trimmed = String(rawUrl ?? '').trim()
+    if (!trimmed) {
+      throw new OpsApiError(502, 'missing_transfer_url', `服务端未返回有效的 ${kind === 'up' ? 'upload_url' : 'download_url'}`)
+    }
+    const base = new URL(this.baseUrl)
+    let resolved: URL
+    try {
+      resolved = new URL(trimmed, base)
+    } catch {
+      throw new OpsApiError(502, 'invalid_transfer_url', `服务端返回的传输地址无效：${trimmed}`)
+    }
+    if (resolved.protocol !== 'http:' && resolved.protocol !== 'https:') {
+      throw new OpsApiError(400, 'invalid_transfer_url', `不允许的传输协议：${resolved.protocol}`)
+    }
+    if (resolved.origin !== base.origin || DIRECT_M_PATH_PATTERN.test(resolved.pathname)) {
+      throw new OpsApiError(
+        400,
+        'direct_m_forbidden',
+        `禁止向非 T 同源或直连 M 的数据面地址传输：${resolved.toString()}`,
+      )
+    }
+    const expectedSeg = kind === 'up' ? '/transfers/up/' : '/transfers/dl/'
+    if (!resolved.pathname.includes(expectedSeg)) {
+      throw new OpsApiError(
+        400,
+        'invalid_transfer_url',
+        `传输数据面路径必须包含 ${expectedSeg}：${resolved.pathname}`,
+      )
+    }
+    return resolved.toString()
+  }
+
   private buildUrl(path: string, query?: Record<string, string | number | boolean | undefined | null>): string {
     const safePath = assertAllowedTRoutePath(path)
     const url = new URL(`${this.baseUrl}${safePath}`)
@@ -1356,7 +1561,607 @@ export class OpsApiClient {
     })
   }
 
-  // ---- Group F: Streaming Chunk Upload, Proposals, Artifacts & Streaming Download via T ----
+  // ---- Group F: Unified Transfer Tickets (CM-013), Streaming Data Plane & Legacy Upload/Download Compat ----
+
+  /** Issues a scoped short-lived T upload ticket (`POST /org/work-orders/{wo}/transfers/upload-ticket`). */
+  createUploadTicket(woId: string, body: UploadTicketRequestBody, signal?: AbortSignal) {
+    return this.request<Record<string, unknown>>(
+      'POST',
+      `/org/work-orders/${encodeURIComponent(woId)}/transfers/upload-ticket`,
+      { body: body as unknown as Record<string, unknown>, signal },
+    )
+  }
+
+  /** Issues a scoped short-lived T download ticket (`POST /org/work-orders/{wo}/transfers/download-ticket`). */
+  async createDownloadTicket(woId: string, body: DownloadTicketRequestBody, signal?: AbortSignal) {
+    const url = this.buildUrl(`/org/work-orders/${encodeURIComponent(woId)}/transfers/download-ticket`)
+    this.onRequest?.('POST', url)
+    const timeout = AbortSignal.timeout(this.timeoutMs)
+    const mergedSignal = signal ? AbortSignal.any([signal, timeout]) : timeout
+    const resp = await this.fetchImpl(url, {
+      method: 'POST',
+      headers: this.headers({ 'Content-Type': 'application/json; charset=utf-8' }),
+      body: JSON.stringify(body),
+      signal: mergedSignal,
+    })
+    const raw = await resp.text()
+    let parsed: Record<string, unknown> = {}
+    if (raw.trim()) {
+      try {
+        const json = JSON.parse(raw)
+        parsed = json && typeof json === 'object' ? (json as Record<string, unknown>) : { value: json }
+      } catch {
+        parsed = { raw, _non_json: true }
+      }
+    }
+    if (resp.status === 202) {
+      return {
+        ...parsed,
+        ok: false,
+        ready: false,
+        status: String(parsed.status ?? 'archive_recall_pending'),
+        code: String(parsed.code ?? parsed.error ?? 'archive_recall_pending'),
+        http_status: 202,
+      }
+    }
+    if (!resp.ok) {
+      throw this.parseErrorPayload(resp.status, raw, parsed)
+    }
+    return parsed
+  }
+
+  /** Queries unified T transfer status by `transfer_id` or `upload_id` (`GET /org/work-orders/{wo}/transfers/{id}`). */
+  getTransferStatus(
+    woId: string,
+    transferOrUploadId: string,
+    opts: { refresh?: boolean; signal?: AbortSignal } = {},
+  ) {
+    return this.request<Record<string, unknown>>(
+      'GET',
+      `/org/work-orders/${encodeURIComponent(woId)}/transfers/${encodeURIComponent(transferOrUploadId)}`,
+      {
+        query: opts.refresh ? { refresh: '1' } : undefined,
+        signal: opts.signal,
+      },
+    )
+  }
+
+  /** Lists active or recent T transfers for a work order (`GET /org/work-orders/{wo}/transfers`). */
+  listTransfers(
+    woId: string,
+    opts: { direction?: 'all' | 'upload' | 'download'; status?: string; limit?: number; offset?: number } = {},
+    signal?: AbortSignal,
+  ) {
+    return this.request<Record<string, unknown>>(
+      'GET',
+      `/org/work-orders/${encodeURIComponent(woId)}/transfers`,
+      {
+        query: {
+          ...(opts.direction ? { direction: opts.direction } : {}),
+          ...(opts.status ? { status: opts.status } : {}),
+          ...(opts.limit !== undefined ? { limit: opts.limit } : {}),
+          ...(opts.offset !== undefined ? { offset: opts.offset } : {}),
+        },
+        signal,
+      },
+    )
+  }
+
+  /** Cancels a T transfer ticket & aborts upstream upload/download (`POST /org/work-orders/{wo}/transfers/{id}/cancel`). */
+  cancelTransfer(woId: string, transferOrUploadId: string, reason = '', signal?: AbortSignal) {
+    return this.request<Record<string, unknown>>(
+      'POST',
+      `/org/work-orders/${encodeURIComponent(woId)}/transfers/${encodeURIComponent(transferOrUploadId)}/cancel`,
+      {
+        body: reason ? { reason } : {},
+        signal,
+      },
+    )
+  }
+
+  /** Probes current resumable byte offset via `HEAD <upload_url>` (ZERO Bearer token). */
+  async headTransferUploadOffset(uploadUrl: string, signal?: AbortSignal): Promise<TransferUploadHeadInfo> {
+    const safeUrl = this.assertAllowedTransferDataUrl(uploadUrl, 'up')
+    this.onRequest?.('HEAD', safeUrl)
+    const timeout = AbortSignal.timeout(15_000)
+    const mergedSignal = signal ? AbortSignal.any([signal, timeout]) : timeout
+    const resp = await this.fetchImpl(safeUrl, {
+      method: 'HEAD',
+      headers: this.transferDataHeaders(),
+      signal: mergedSignal,
+    })
+    if (!resp.ok) {
+      const raw = await resp.text().catch(() => '')
+      let parsed: Record<string, unknown> = {}
+      if (raw.trim()) {
+        try {
+          const json = JSON.parse(raw)
+          if (json && typeof json === 'object') parsed = json as Record<string, unknown>
+        } catch { /* ignore */ }
+      }
+      throw this.parseErrorPayload(resp.status, raw, parsed)
+    }
+    const rawOffset = Number(resp.headers.get('upload-offset') ?? '0')
+    const rawLength = Number(resp.headers.get('upload-length') ?? '0')
+    return {
+      uploadOffset: Number.isFinite(rawOffset) && rawOffset >= 0 ? Math.trunc(rawOffset) : 0,
+      uploadLength: Number.isFinite(rawLength) && rawLength >= 0 ? Math.trunc(rawLength) : 0,
+      transferStatus: (resp.headers.get('x-transfer-status') ?? '').trim().toLowerCase(),
+      transferId: (resp.headers.get('x-transfer-id') ?? '').trim(),
+      uploadId: (resp.headers.get('x-upload-id') ?? '').trim(),
+    }
+  }
+
+  /**
+   * Streams a local file in a single constant-memory `PUT <upload_url>` (NO client 100 MiB chunk loop,
+   * NO Bearer token on data plane). Automatically recovers transient disconnects / 5xx / `400 truncated_upload`
+   * by probing `HEAD <upload_url>` (`Upload-Offset`) and resuming with `Content-Range: bytes start-end/total`.
+   */
+  async streamUploadToTicketUrl(
+    uploadUrl: string,
+    filePath: string,
+    opts: StreamUploadTicketOptions,
+  ): Promise<Record<string, unknown>> {
+    const safeUrl = this.assertAllowedTransferDataUrl(uploadUrl, 'up')
+    const totalBytes = Math.trunc(opts.totalBytes)
+    if (!Number.isFinite(totalBytes) || totalBytes <= 0) {
+      throw new OpsApiError(422, 'empty_file', `待上传文件为空：${basename(filePath)}`)
+    }
+    const maxRetries = Math.max(0, Math.trunc(opts.maxRetries ?? 4))
+    let offset = 0
+    let attempt = 0
+    let computedFullSha256: string | undefined
+
+    while (true) {
+      if (opts.signal?.aborted) {
+        throw opts.signal.reason ?? new DOMException('Upload aborted', 'AbortError')
+      }
+      const stNow = await stat(filePath)
+      if (stNow.size !== totalBytes) {
+        throw new OpsApiError(
+          409,
+          'source_changed',
+          `文件 ${basename(filePath)} 在流式上传期间大小发生变化（期望 ${totalBytes}，实际 ${stNow.size}），已中止上传`,
+          { expected_size: totalBytes, actual_size: stNow.size },
+        )
+      }
+      const remaining = totalBytes - offset
+      if (remaining <= 0) {
+        if (opts.woId && opts.transferId) {
+          return await this.getTransferStatus(opts.woId, opts.transferId, { refresh: true, signal: opts.signal })
+        }
+        return { ok: true, status: 'completed', total_bytes: totalBytes, received_bytes: totalBytes }
+      }
+
+      const inlineHasher = offset === 0 ? createHash('sha256') : undefined
+      let sentThisAttempt = 0
+      const startedAt = Date.now()
+      const nodeStream = createReadStream(filePath, {
+        start: offset,
+        end: totalBytes - 1,
+        highWaterMark: 4 * 1024 * 1024,
+      })
+      const meter = new Transform({
+        transform(chunk, _enc, cb) {
+          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+          sentThisAttempt += buf.length
+          if (inlineHasher) inlineHasher.update(buf)
+          if (opts.onProgress) {
+            const elapsedSec = Math.max(0.05, (Date.now() - startedAt) / 1000)
+            opts.onProgress({
+              transferredBytes: Math.min(totalBytes, offset + sentThisAttempt),
+              totalBytes,
+              speedBps: Math.round(sentThisAttempt / elapsedSec),
+            })
+          }
+          cb(null, buf)
+        },
+      })
+      nodeStream.on('error', err => meter.destroy(err))
+      meter.on('close', () => {
+        if (!nodeStream.destroyed) nodeStream.destroy()
+      })
+      nodeStream.pipe(meter)
+      const onAbort = () => {
+        nodeStream.destroy()
+        meter.destroy()
+      }
+      opts.signal?.addEventListener('abort', onAbort, { once: true })
+
+      try {
+        const reqHeaders = this.transferDataHeaders({
+          'Content-Type': 'application/octet-stream',
+          'Content-Length': String(remaining),
+          ...(offset > 0 ? { 'Content-Range': `bytes ${offset}-${totalBytes - 1}/${totalBytes}` } : {}),
+        })
+        this.onRequest?.('PUT', safeUrl)
+        const webStream = Readable.toWeb(meter) as unknown as ReadableStream<Uint8Array>
+        const init: RequestInit & { duplex?: 'half' } = {
+          method: 'PUT',
+          headers: reqHeaders,
+          body: webStream as BodyInit,
+          signal: opts.signal,
+          duplex: 'half',
+        }
+        const resp = await this.fetchImpl(safeUrl, init)
+        const raw = await resp.text()
+        let parsed: Record<string, unknown> = {}
+        if (raw.trim()) {
+          try {
+            const json = JSON.parse(raw)
+            parsed = json && typeof json === 'object' ? (json as Record<string, unknown>) : { raw }
+          } catch {
+            parsed = { raw }
+          }
+        }
+        if (resp.ok) {
+          if (inlineHasher && sentThisAttempt === totalBytes) {
+            computedFullSha256 = inlineHasher.digest('hex')
+          }
+          const finalSha = String(parsed.sha256 ?? computedFullSha256 ?? opts.expectedSha256 ?? '').trim() || undefined
+          return {
+            ...parsed,
+            ok: true,
+            status: String(parsed.status ?? 'completed'),
+            total_bytes: Number(parsed.total_bytes ?? totalBytes),
+            received_bytes: Number(parsed.received_bytes ?? totalBytes),
+            ...(finalSha ? { sha256: finalSha } : {}),
+          }
+        }
+        const apiErr = this.parseErrorPayload(resp.status, raw, parsed)
+        if (apiErr.status === 409 && apiErr.code === 'transfer_already_completed') {
+          if (opts.woId && opts.transferId) {
+            try {
+              const statusRes = await this.getTransferStatus(opts.woId, opts.transferId, { refresh: true, signal: opts.signal })
+              return { ...statusRes, ok: true, status: 'completed' }
+            } catch { /* fall through to 409 payload */ }
+          }
+          const detail = apiErr.detail && typeof apiErr.detail === 'object' ? (apiErr.detail as Record<string, unknown>) : parsed
+          return {
+            ...detail,
+            ok: true,
+            status: 'completed',
+            total_bytes: totalBytes,
+            received_bytes: totalBytes,
+          }
+        }
+        throw apiErr
+      } catch (err) {
+        onAbort()
+        if (opts.signal?.aborted) throw err
+        const isRetryable = !(err instanceof OpsApiError)
+          || err.status >= 500
+          || err.status === 408
+          || err.status === 429
+          || (err.status === 400 && err.code === 'truncated_upload')
+        if (!isRetryable || attempt >= maxRetries) {
+          throw err
+        }
+        attempt++
+        await delay(Math.min(400 * attempt, 3000), undefined, { signal: opts.signal }).catch(() => {})
+        if (opts.signal?.aborted) throw err
+
+        // Probe server Upload-Offset via HEAD <upload_url> before resuming with Content-Range
+        let probed = false
+        try {
+          const head = await this.headTransferUploadOffset(safeUrl, opts.signal)
+          probed = true
+          if (head.transferStatus === 'completed') {
+            if (opts.woId && (opts.transferId || head.transferId)) {
+              const statusRes = await this.getTransferStatus(opts.woId, opts.transferId || head.transferId, {
+                refresh: true,
+                signal: opts.signal,
+              })
+              return { ...statusRes, ok: true, status: 'completed' }
+            }
+            return {
+              ok: true,
+              status: 'completed',
+              transfer_id: head.transferId || opts.transferId,
+              upload_id: head.uploadId,
+              total_bytes: totalBytes,
+              received_bytes: totalBytes,
+            }
+          }
+          if (head.transferStatus === 'cancelled' || head.transferStatus === 'expired' || head.transferStatus === 'failed') {
+            throw new OpsApiError(
+              409,
+              `transfer_${head.transferStatus}`,
+              `上传票据已进入终态（${head.transferStatus}），无法续传`,
+              { transfer_id: head.transferId || opts.transferId, status: head.transferStatus },
+            )
+          }
+          if (head.uploadOffset >= 0 && head.uploadOffset <= totalBytes) {
+            offset = head.uploadOffset
+          }
+        } catch (headErr) {
+          if (headErr instanceof OpsApiError && (headErr.status === 401 || headErr.status === 403 || headErr.status === 404 || headErr.status === 409)) {
+            throw headErr
+          }
+          // Fallback to server-reported `received_bytes` from `truncated_upload` if HEAD failed transiently
+          if (!probed && err instanceof OpsApiError && err.detail && typeof err.detail === 'object') {
+            const rec = Number((err.detail as Record<string, unknown>).received_bytes)
+            if (Number.isFinite(rec) && rec >= 0 && rec <= totalBytes) {
+              offset = Math.trunc(rec)
+            }
+          }
+        }
+      } finally {
+        opts.signal?.removeEventListener('abort', onAbort)
+        if (!nodeStream.destroyed) nodeStream.destroy()
+        if (!meter.destroyed) meter.destroy()
+      }
+    }
+  }
+
+  /**
+   * Streams a remote file from `GET <download_url>` directly onto disk (`partPath`) with constant low RAM,
+   * supporting `Range / 206 Partial Content` resume, streaming SHA-256 verification, and atomic `rename` to `destPath`.
+   * Zero Bearer token is ever sent on the data plane; `.part` files are guaranteed cleaned up on mismatch or abort.
+   */
+  async streamDownloadFromTicketUrl(
+    downloadUrl: string,
+    destPath: string,
+    partPath: string,
+    opts: StreamDownloadTicketOptions = {},
+  ): Promise<StreamDownloadTicketResult> {
+    const safeUrl = this.assertAllowedTransferDataUrl(downloadUrl, 'dl')
+    await mkdir(dirname(partPath), { recursive: true })
+    await mkdir(dirname(destPath), { recursive: true })
+    const maxRetries = Math.max(0, Math.trunc(opts.maxRetries ?? 4))
+    let attempt = 0
+    let usedResume = false
+    let knownTotalSize = typeof opts.expectedSizeBytes === 'number' && opts.expectedSizeBytes > 0
+      ? Math.trunc(opts.expectedSizeBytes)
+      : 0
+    let lastContentType = 'application/octet-stream'
+    let lastContentDisposition = ''
+    let lastHeaderSha256: string | undefined
+    let lastFileSource: string | undefined
+    let lastReadSource: string | undefined
+    let singlePassSha256: string | undefined
+
+    try {
+      while (true) {
+        if (opts.signal?.aborted) {
+          throw opts.signal.reason ?? new DOMException('Download aborted', 'AbortError')
+        }
+        let existingSize = 0
+        if (attempt > 0) {
+          try {
+            existingSize = (await stat(partPath)).size
+          } catch {
+            existingSize = 0
+          }
+        }
+        const reqHeaders = this.transferDataHeaders({
+          Accept: '*/*',
+          ...(existingSize > 0 ? { Range: `bytes=${existingSize}-` } : {}),
+        })
+        this.onRequest?.('GET', safeUrl)
+        let resp: Response
+        try {
+          resp = await this.fetchImpl(safeUrl, {
+            method: 'GET',
+            headers: reqHeaders,
+            signal: opts.signal,
+          })
+        } catch (netErr) {
+          if (opts.signal?.aborted || attempt >= maxRetries) throw netErr
+          attempt++
+          await delay(Math.min(400 * attempt, 3000), undefined, { signal: opts.signal }).catch(() => {})
+          continue
+        }
+
+        // HTTP 202 archive_recall_pending is a wait state, NEVER file bytes!
+        if (resp.status === 202) {
+          const raw = await resp.text().catch(() => '')
+          let parsed: Record<string, unknown> = {}
+          if (raw.trim()) {
+            try {
+              const json = JSON.parse(raw)
+              if (json && typeof json === 'object') parsed = json as Record<string, unknown>
+            } catch { parsed = { raw } }
+          }
+          const recallObj = parsed.recall && typeof parsed.recall === 'object' && !Array.isArray(parsed.recall)
+            ? (parsed.recall as Record<string, unknown>)
+            : undefined
+          const code = String(parsed.code ?? parsed.error ?? parsed.status ?? 'archive_recall_pending').trim() || 'archive_recall_pending'
+          const recallId = String(parsed.recall_id ?? recallObj?.recall_id ?? '').trim() || undefined
+          const message = String(parsed.message ?? '').trim()
+            || '历史材料已归档，正在后台调取准备中（HTTP 202 等待态，并非附件正文），请就绪后重试下载'
+          throw new OpsApiError(202, code, message, {
+            ...parsed,
+            pending_recall: true,
+            ready: false,
+            ...(recallId ? { recall_id: recallId } : {}),
+          })
+        }
+
+        if (resp.status === 416) {
+          const cr = resp.headers.get('content-range') ?? ''
+          const m = /bytes\s+\*\/(\d+)/i.exec(cr)
+          const totalFrom416 = m ? Number(m[1]) : 0
+          if (existingSize > 0 && totalFrom416 > 0 && existingSize === totalFrom416) {
+            knownTotalSize = totalFrom416
+            usedResume = true
+            break
+          }
+          await unlink(partPath).catch(() => {})
+          if (attempt >= maxRetries) {
+            throw new OpsApiError(416, 'range_not_satisfiable', `下载 Range 无效（${cr || '416'}）`)
+          }
+          attempt++
+          continue
+        }
+
+        if (!resp.ok) {
+          const raw = await resp.text().catch(() => '')
+          let parsed: Record<string, unknown> = {}
+          if (raw.trim()) {
+            try {
+              const json = JSON.parse(raw)
+              if (json && typeof json === 'object') parsed = json as Record<string, unknown>
+            } catch { /* ignore */ }
+          }
+          const err = parsed.code || parsed.error || parsed.detail
+            ? this.parseErrorPayload(resp.status, raw, parsed)
+            : new OpsApiError(resp.status, 'download_failed', raw || `HTTP ${resp.status}`)
+          const retryable = !opts.signal?.aborted && (resp.status >= 500 || resp.status === 408 || resp.status === 429)
+          if (!retryable || attempt >= maxRetries) throw err
+          attempt++
+          await delay(Math.min(400 * attempt, 3000), undefined, { signal: opts.signal }).catch(() => {})
+          continue
+        }
+
+        if (resp.status !== 200 && resp.status !== 206) {
+          const raw = await resp.text().catch(() => '')
+          throw new OpsApiError(resp.status, 'download_not_ready', raw || `Unexpected download HTTP ${resp.status}`)
+        }
+
+        const isPartial = resp.status === 206 && existingSize > 0
+        if (isPartial) {
+          const crHdr = (resp.headers.get('content-range') ?? '').trim()
+          const mCr = /^bytes\s+(\d+)-(\d+)\/(\d+|\*)$/i.exec(crHdr)
+          if (mCr) {
+            const crStart = Number(mCr[1])
+            if (crStart !== existingSize) {
+              // Server range offset mismatch -> restart cleanly from 0
+              await unlink(partPath).catch(() => {})
+              if (attempt >= maxRetries) {
+                throw new OpsApiError(502, 'download_range_mismatch', `服务端返回断点偏移不匹配（expected=${existingSize}, got=${crStart}）`)
+              }
+              attempt++
+              continue
+            }
+            if (mCr[3] && /^\d+$/.test(mCr[3])) {
+              knownTotalSize = Number(mCr[3])
+            }
+          }
+          usedResume = true
+        } else {
+          existingSize = 0
+          usedResume = false
+          singlePassSha256 = undefined
+        }
+
+        const rawClen = resp.headers.get('content-length')
+        const respContentLen = rawClen && /^\d+$/.test(rawClen.trim()) ? Number(rawClen.trim()) : -1
+        if (!isPartial && respContentLen > 0) {
+          knownTotalSize = respContentLen
+        } else if (isPartial && respContentLen > 0 && knownTotalSize <= 0) {
+          knownTotalSize = existingSize + respContentLen
+        }
+
+        lastContentType = resp.headers.get('content-type') ?? lastContentType
+        lastContentDisposition = resp.headers.get('content-disposition') ?? lastContentDisposition
+        const hdrShaRaw = (resp.headers.get('x-file-sha256') ?? '').trim().toLowerCase()
+        if (/^[0-9a-f]{64}$/.test(hdrShaRaw)) lastHeaderSha256 = hdrShaRaw
+        lastFileSource = (resp.headers.get('x-ops-file-source') ?? '').trim() || lastFileSource
+        lastReadSource = (resp.headers.get('x-ops-read-source') ?? '').trim() || lastReadSource
+
+        const ws = createWriteStream(partPath, { flags: isPartial ? 'a' : 'w' })
+        const inlineHasher = !isPartial ? createHash('sha256') : undefined
+        const startedAt = Date.now()
+        let streamedThisResp = 0
+        let streamFailed: unknown = null
+
+        try {
+          if (resp.body) {
+            const reader = resp.body.getReader()
+            try {
+              while (true) {
+                if (opts.signal?.aborted) {
+                  await reader.cancel().catch(() => {})
+                  throw opts.signal.reason ?? new DOMException('Download aborted', 'AbortError')
+                }
+                const { done, value } = await reader.read()
+                if (done) break
+                if (value && value.byteLength > 0) {
+                  await writeChunkWithBackpressure(ws, value, opts.signal)
+                  if (inlineHasher) inlineHasher.update(value)
+                  streamedThisResp += value.byteLength
+                  if (opts.onProgress) {
+                    const elapsedSec = Math.max(0.05, (Date.now() - startedAt) / 1000)
+                    const transferredNow = existingSize + streamedThisResp
+                    opts.onProgress({
+                      transferredBytes: transferredNow,
+                      totalBytes: knownTotalSize || transferredNow,
+                      speedBps: Math.round(streamedThisResp / elapsedSec),
+                    })
+                  }
+                }
+              }
+            } finally {
+              reader.releaseLock()
+            }
+          }
+          await closeWriteStreamAndWaitFd(ws)
+        } catch (err) {
+          streamFailed = err
+          await destroyWriteStreamAndWaitFd(ws).catch(() => {})
+        }
+
+        if (streamFailed) {
+          if (opts.signal?.aborted || attempt >= maxRetries) throw streamFailed
+          attempt++
+          await delay(Math.min(400 * attempt, 3000), undefined, { signal: opts.signal }).catch(() => {})
+          continue
+        }
+
+        const writtenNow = existingSize + streamedThisResp
+        const truncated = (respContentLen > 0 && streamedThisResp < respContentLen)
+          || (isPartial && knownTotalSize > 0 && writtenNow < knownTotalSize)
+        if (truncated) {
+          if (opts.signal?.aborted || attempt >= maxRetries) {
+            throw new OpsApiError(
+              502,
+              'download_truncated',
+              `下载流提前中断（已收 ${writtenNow}/${knownTotalSize || respContentLen} 字节），已清理临时文件`,
+            )
+          }
+          attempt++
+          await delay(Math.min(400 * attempt, 3000), undefined, { signal: opts.signal }).catch(() => {})
+          continue
+        }
+
+        if (inlineHasher) {
+          singlePassSha256 = inlineHasher.digest('hex')
+        }
+        break
+      }
+
+      const finalStat = await stat(partPath)
+      const actualSha256 = (!usedResume && singlePassSha256)
+        ? singlePassSha256
+        : await computeFileSha256Streaming(partPath)
+      const optShaRaw = (opts.expectedSha256 ?? '').trim().toLowerCase()
+      const expectedSha256 = lastHeaderSha256 ?? (/^[0-9a-f]{64}$/.test(optShaRaw) ? optShaRaw : undefined)
+      if (expectedSha256 && actualSha256 !== expectedSha256) {
+        await unlink(partPath).catch(() => {})
+        throw new OpsApiError(
+          502,
+          'download_integrity_mismatch',
+          `下载文件 SHA-256 校验不一致（expected=${expectedSha256.slice(0, 12)}..., actual=${actualSha256.slice(0, 12)}...），已拒绝保存`,
+          { expected_sha256: expectedSha256, actual_sha256: actualSha256, bytes: finalStat.size },
+        )
+      }
+      await atomicRenameFile(partPath, destPath)
+      return {
+        savedPath: destPath,
+        bytes: finalStat.size,
+        sha256: actualSha256,
+        sha256Verified: Boolean(expectedSha256),
+        contentType: lastContentType,
+        contentDisposition: lastContentDisposition,
+        ...(lastFileSource ? { fileSource: lastFileSource } : {}),
+        ...(lastReadSource ? { readSource: lastReadSource } : {}),
+      }
+    } catch (err) {
+      await unlink(partPath).catch(() => {})
+      throw err
+    }
+  }
 
   initChunkUpload(
     woId: string,
@@ -1490,14 +2295,14 @@ export class OpsApiClient {
   }
 
   /**
-   * Uploads any local file or image exclusively through T (no size limit, including >4 GiB approval proposals):
-   * - `total_bytes > smallBase64LimitBytes` (default 8 MiB) or `> 4 GiB` or resuming a `proposalId`: uses T streaming
-   *   chunked upload (`POST /org/work-orders/{wo}/uploads/init -> PUT /part?offset=... -> POST /complete`) with
-   *   server `received_bytes` resume, streaming SHA-256 verification, and 0-byte transfer prior to >4 GiB approval.
-   * - `total_bytes <= smallBase64LimitBytes`: uses T `POST /org/work-orders/{wo}/artifact` (with `workOrderId`).
+   * Uploads any local file or image exclusively through T's unified transfer ticket flow (CM-013):
+   * - Single-stream `POST /org/work-orders/{wo}/transfers/upload-ticket` -> streaming `PUT <upload_url>`
+   *   (ZERO client 100 MiB chunk loop, ZERO Bearer token on data plane, automatic `HEAD` + `Content-Range` resume).
+   * - Preserves >4 GiB `freezeAndHashLocalFile` pre-hash, 0-byte `pending_approval`, terminal proposal rejection,
+   *   and `source_changed` protection.
    */
   async uploadArtifact(
-    runId: string,
+    _runId: string,
     filePath: string,
     opts: {
       workOrderId?: string
@@ -1514,19 +2319,23 @@ export class OpsApiClient {
       expectedSha256?: string
       /** Optional pre-frozen expected byte length to verify source stability before resuming a proposal. */
       expectedSizeBytes?: number
-      /** Override 8 MiB threshold (primarily for tests). */
+      /** Deprecated compat option (unified ticket upload streams all file sizes directly). */
       smallBase64LimitBytes?: number
       /** Override 4 GiB large-file approval threshold (primarily for tests). */
       largeFileThresholdBytes?: number
-      /** Override 100 MiB chunk size (primarily for tests). */
+      /** Deprecated compat option (T server auto-chunks to M on data plane). */
       chunkBytes?: number
-      /** Retries per failed part (default 3). */
+      /** Max retries for transient stream disconnects (default 4). */
       maxPartRetries?: number
       /** Optional idempotency operation_id. */
       operationId?: string
+      /** Optional ticket TTL in seconds (60..21600). */
+      ttlSeconds?: number
+      /** Optional progress callback during streaming PUT. */
+      onProgress?: (sample: TransferProgressSample) => void
     } = {},
     signal?: AbortSignal,
-  ) {
+  ): Promise<Record<string, unknown>> {
     const info = await stat(filePath)
     const initialSize = info.size
     if (initialSize <= 0) {
@@ -1541,228 +2350,179 @@ export class OpsApiClient {
     const mime = guessMimeType(name)
     const role: OpsArtifactRole = opts.artifactRole ?? (isStandardImageFile(name) ? 'compare_image' : 'file')
     const postToChat = opts.postToChat ?? true
-    const smallLimit = opts.smallBase64LimitBytes ?? SMALL_BASE64_UPLOAD_LIMIT
     const largeFileThreshold = opts.largeFileThresholdBytes ?? AGENT_LARGE_FILE_APPROVAL_THRESHOLD_BYTES
     const cleanProposalId = opts.proposalId?.trim() || undefined
     const exceedsLargeThreshold = initialSize > largeFileThreshold
     const requiresProposalPreHash = exceedsLargeThreshold || Boolean(cleanProposalId)
 
-    if (initialSize > smallLimit || requiresProposalPreHash) {
-      const requestedChunk = Math.max(256 * 1024, Math.min(256 * 1024 * 1024, opts.chunkBytes ?? DEFAULT_CHUNK_UPLOAD_BYTES))
-      let totalBytes = initialSize
-      let precomputedSha256: string | undefined
-      let frozenMtimeMs: number | undefined
+    let totalBytes = initialSize
+    let precomputedSha256: string | undefined
+    let frozenMtimeMs: number | undefined
 
-      // For files > 4 GiB (or resuming an existing proposal_id), freeze snapshot & stream-compute exact size + SHA-256 BEFORE initChunkUpload!
-      if (requiresProposalPreHash) {
-        const frozen = await freezeAndHashLocalFile(filePath)
-        totalBytes = frozen.size
-        precomputedSha256 = frozen.sha256
-        frozenMtimeMs = frozen.mtimeMs
-        if (opts.expectedSizeBytes !== undefined && frozen.size !== opts.expectedSizeBytes) {
-          throw new OpsApiError(
-            409,
-            'source_changed',
-            `原审批文件大小已变化（原 ${opts.expectedSizeBytes} 字节，现 ${frozen.size} 字节），已停止上传，请重新发起审批`,
-            { proposal_id: cleanProposalId ?? null, expected_size: opts.expectedSizeBytes, actual_size: frozen.size },
-          )
-        }
-        if (opts.expectedSha256 && frozen.sha256 !== opts.expectedSha256.trim().toLowerCase()) {
-          throw new OpsApiError(
-            409,
-            'source_changed',
-            `原审批文件摘要已变化，已停止上传，请确认原件未改动或重新发起审批`,
-            { proposal_id: cleanProposalId ?? null, expected_sha256: opts.expectedSha256.trim().toLowerCase(), actual_sha256: frozen.sha256 },
-          )
-        }
-      }
-
-      let initRes: Record<string, unknown>
-      try {
-        initRes = await this.initChunkUpload(
-          woId,
-          {
-            filename: name,
-            total_bytes: totalBytes,
-            mime_type: mime,
-            note: opts.note ?? '',
-            category: opts.category ?? '',
-            post_to_chat: postToChat,
-            artifact_role: role,
-            compare_label: opts.compareLabel ?? stem,
-            source_batch_id: opts.sourceBatchId ?? '',
-            run_id: runId,
-            ...(precomputedSha256 ? { expected_sha256: precomputedSha256 } : {}),
-            ...(cleanProposalId ? { proposal_id: cleanProposalId } : {}),
-            ...(opts.operationId ? { operation_id: opts.operationId } : {}),
-            chunk_bytes: requestedChunk,
-          },
-          signal,
+    // For files > 4 GiB (or resuming an existing proposal_id), freeze snapshot & stream-compute exact size + SHA-256 BEFORE ticket creation!
+    if (requiresProposalPreHash) {
+      const frozen = await freezeAndHashLocalFile(filePath)
+      totalBytes = frozen.size
+      precomputedSha256 = frozen.sha256
+      frozenMtimeMs = frozen.mtimeMs
+      if (opts.expectedSizeBytes !== undefined && frozen.size !== opts.expectedSizeBytes) {
+        throw new OpsApiError(
+          409,
+          'source_changed',
+          `原审批文件大小已变化（原 ${opts.expectedSizeBytes} 字节，现 ${frozen.size} 字节），已停止上传，请重新发起审批`,
+          { proposal_id: cleanProposalId ?? null, expected_size: opts.expectedSizeBytes, actual_size: frozen.size },
         )
-      } catch (error) {
-        if (error instanceof OpsApiError) {
-          const detail = error.detail && typeof error.detail === 'object' ? (error.detail as Record<string, unknown>) : {}
-          const code = error.code.toLowerCase()
-          const pid = String(detail.proposal_id ?? cleanProposalId ?? '').trim() || null
-          if (error.status === 403 && code === 'large_file_approval_required') {
-            return {
-              ok: false,
-              status: 'pending_approval',
-              code: 'large_file_approval_required',
-              approval_kind: 'upload_proposal',
-              proposal_id: pid,
-              expected_sha256: precomputedSha256 ?? null,
-              total_bytes: totalBytes,
-              ...(frozenMtimeMs !== undefined ? { file_mtime_ms: frozenMtimeMs } : {}),
-              threshold_bytes: Number(detail.threshold_bytes ?? largeFileThreshold),
-              upload_id: null,
-              bytes_transferred: 0,
-              uploaded: false,
-              stop_polling: false,
-              in_progress: true,
-              message: error.rawMessage || '文件超过 4 GiB，已准备完整摘要并向工单提交审批卡片，批准前零字节传输',
-            }
-          }
-          if (
-            (error.status === 403 && (code === 'proposal_rejected' || code === 'engineer_rejected_large_file'))
-            || (error.status === 409 && (code === 'proposal_invalidated' || code === 'proposal_expired' || code === 'proposal_already_consumed'))
-          ) {
-            return {
-              ok: false,
-              status: 'failed',
-              code,
-              reason: code,
-              approval_kind: 'upload_proposal',
-              proposal_id: pid,
-              expected_sha256: precomputedSha256 ?? null,
-              total_bytes: totalBytes,
-              upload_id: null,
-              bytes_transferred: 0,
-              uploaded: false,
-              stop_polling: true,
-              in_progress: false,
-              message: error.rawMessage,
-            }
-          }
-        }
-        throw error
       }
-
-      // If server already committed this upload session on resume, return the existing receipt without re-uploading.
-      if (String(initRes.status ?? '').toLowerCase() === 'committed') {
-        return {
-          ...initRes,
-          upload_channel: 'chunked',
-          total_bytes: totalBytes,
-          ...(cleanProposalId ? { proposal_id: cleanProposalId } : {}),
-        }
-      }
-
-      const uploadId = String(initRes.upload_id ?? '').trim()
-      if (!uploadId) {
-        throw new OpsApiError(502, 'missing_upload_id', `uploads/init for ${woId} returned no upload_id`)
-      }
-      const rawServerChunk = Number(initRes.chunk_bytes ?? requestedChunk)
-      const effChunkBytes = Number.isFinite(rawServerChunk) && rawServerChunk >= 1
-        ? Math.trunc(rawServerChunk)
-        : requestedChunk
-      const maxRetries = Math.max(0, Math.trunc(opts.maxPartRetries ?? 3))
-      const rawReceived = Number(initRes.received_bytes ?? 0)
-      let offset = Number.isFinite(rawReceived) && rawReceived > 0 && rawReceived <= totalBytes
-        ? Math.trunc(rawReceived)
-        : 0
-
-      try {
-        while (offset < totalBytes) {
-          const partLen = Math.min(effChunkBytes, totalBytes - offset)
-          const endInclusive = offset + partLen - 1
-          let attempt = 0
-          let partResp: Record<string, unknown> = {}
-          while (true) {
-            try {
-              const nodeStream = createReadStream(filePath, {
-                start: offset,
-                end: endInclusive,
-                highWaterMark: 4 * 1024 * 1024,
-              })
-              const webStream = Readable.toWeb(nodeStream) as unknown as ReadableStream<Uint8Array>
-              partResp = await this.uploadChunkPart(woId, uploadId, offset, totalBytes, partLen, webStream, signal)
-              break
-            } catch (error) {
-              const nonRetryable = signal?.aborted
-                || (error instanceof OpsApiError && (error.status === 400 || error.status === 401 || error.status === 403 || error.status === 404 || error.status === 409 || error.status === 422))
-              if (nonRetryable || attempt >= maxRetries) throw error
-              attempt++
-              await delay(Math.min(1000 * attempt, 5000), undefined, { signal }).catch(() => {})
-            }
-          }
-          const serverReceived = Number(partResp.received_bytes)
-          offset = Number.isFinite(serverReceived) && serverReceived >= offset + partLen
-            ? Math.min(totalBytes, Math.trunc(serverReceived))
-            : offset + partLen
-        }
-        const sha256 = await computeFileSha256Streaming(filePath)
-        if (precomputedSha256 && sha256 !== precomputedSha256) {
-          throw new OpsApiError(
-            409,
-            'source_changed',
-            `文件 ${name} 在分片上传期间发生变化（摘要与审批提案不一致），已取消本次上传会话`,
-            { proposal_id: cleanProposalId ?? null, expected_sha256: precomputedSha256, actual_sha256: sha256 },
-          )
-        }
-        const completed = await this.completeChunkUpload(
-          woId,
-          uploadId,
-          {
-            expected_sha256: sha256,
-            note: opts.note ?? '',
-            post_to_chat: postToChat,
-            compare_label: opts.compareLabel ?? stem,
-            operation_id: `updone_${uploadId}`,
-          },
-          signal,
+      if (opts.expectedSha256 && frozen.sha256 !== opts.expectedSha256.trim().toLowerCase()) {
+        throw new OpsApiError(
+          409,
+          'source_changed',
+          `原审批文件摘要已变化，已停止上传，请确认原件未改动或重新发起审批`,
+          { proposal_id: cleanProposalId ?? null, expected_sha256: opts.expectedSha256.trim().toLowerCase(), actual_sha256: frozen.sha256 },
         )
-        return {
-          ...completed,
-          upload_channel: 'chunked',
-          upload_id: uploadId,
-          total_bytes: totalBytes,
-          sha256,
-          ...(cleanProposalId ? { proposal_id: cleanProposalId } : {}),
-        }
-      } catch (error) {
-        // Cancel on deterministic content integrity errors or explicit control halt; preserve resumable session on transient T outage/disconnect.
-        const shouldCancel = error instanceof OpsApiError && (
-          error.code === 'source_changed'
-          || error.code === 'control_halted'
-          || error.code === 'admin_override_stop'
-          || error.code === 'worker_stopped'
-          || error.status === 400
-          || error.status === 422
-        )
-        if (shouldCancel) {
-          await this.cancelChunkUpload(woId, uploadId).catch(() => {})
-        }
-        throw error
       }
     }
 
-    const raw = await readFile(filePath)
-    const dataUrl = `data:${mime};base64,${raw.toString('base64')}`
-    return this.request<Record<string, unknown>>('POST', `/org/work-orders/${encodeURIComponent(woId)}/artifact`, {
-      body: {
-        filename: name,
-        data_url: dataUrl,
-        artifact_role: role,
-        source_batch_id: opts.sourceBatchId ?? '',
-        compare_label: opts.compareLabel ?? stem,
-        note: opts.note ?? '',
-        post_to_chat: postToChat,
-        ...(runId ? { run_id: runId } : {}),
-        ...(opts.operationId ? { operation_id: opts.operationId } : {}),
-      },
-      signal,
-    })
+    let ticketRes: Record<string, unknown>
+    try {
+      ticketRes = await this.createUploadTicket(
+        woId,
+        {
+          filename: name,
+          total_bytes: totalBytes,
+          mime_type: mime,
+          note: opts.note ?? '',
+          category: opts.category ?? '',
+          post_to_chat: postToChat,
+          artifact_role: role,
+          compare_label: opts.compareLabel ?? stem,
+          source_batch_id: opts.sourceBatchId ?? '',
+          ...(precomputedSha256 ? { expected_sha256: precomputedSha256 } : {}),
+          ...(cleanProposalId ? { proposal_id: cleanProposalId } : {}),
+          ...(opts.ttlSeconds !== undefined ? { ttl_seconds: opts.ttlSeconds } : {}),
+          ...(opts.operationId ? { operation_id: opts.operationId } : {}),
+        },
+        signal,
+      )
+    } catch (error) {
+      if (error instanceof OpsApiError) {
+        const detail = error.detail && typeof error.detail === 'object' ? (error.detail as Record<string, unknown>) : {}
+        const code = error.code.toLowerCase()
+        const pid = String(detail.proposal_id ?? cleanProposalId ?? '').trim() || null
+        if (error.status === 403 && code === 'large_file_approval_required') {
+          return {
+            ok: false,
+            status: 'pending_approval',
+            code: 'large_file_approval_required',
+            approval_kind: 'upload_proposal',
+            proposal_id: pid,
+            expected_sha256: precomputedSha256 ?? null,
+            total_bytes: totalBytes,
+            ...(frozenMtimeMs !== undefined ? { file_mtime_ms: frozenMtimeMs } : {}),
+            threshold_bytes: Number(detail.threshold_bytes ?? largeFileThreshold),
+            upload_id: null,
+            bytes_transferred: 0,
+            uploaded: false,
+            stop_polling: false,
+            in_progress: true,
+            message: error.rawMessage || '文件超过 4 GiB，已准备完整摘要并向工单提交审批卡片，批准前零字节传输',
+          }
+        }
+        if (
+          (error.status === 403 && (code === 'proposal_rejected' || code === 'engineer_rejected_large_file'))
+          || (error.status === 409 && (code === 'proposal_invalidated' || code === 'proposal_expired' || code === 'proposal_already_consumed'))
+        ) {
+          return {
+            ok: false,
+            status: 'failed',
+            code,
+            reason: code,
+            approval_kind: 'upload_proposal',
+            proposal_id: pid,
+            expected_sha256: precomputedSha256 ?? null,
+            total_bytes: totalBytes,
+            upload_id: null,
+            bytes_transferred: 0,
+            uploaded: false,
+            stop_polling: true,
+            in_progress: false,
+            message: error.rawMessage,
+          }
+        }
+      }
+      throw error
+    }
+
+    const ticketStatus = String(ticketRes.status ?? '').trim().toLowerCase()
+    if (ticketStatus === 'pending_approval' || String(ticketRes.code ?? '').toLowerCase() === 'large_file_approval_required') {
+      return {
+        ...ticketRes,
+        ok: false,
+        status: 'pending_approval',
+        code: 'large_file_approval_required',
+        approval_kind: 'upload_proposal',
+        proposal_id: String(ticketRes.proposal_id ?? cleanProposalId ?? '').trim() || null,
+        expected_sha256: precomputedSha256 ?? null,
+        total_bytes: totalBytes,
+        ...(frozenMtimeMs !== undefined ? { file_mtime_ms: frozenMtimeMs } : {}),
+        bytes_transferred: 0,
+        uploaded: false,
+        stop_polling: false,
+        in_progress: true,
+      }
+    }
+
+    if (ticketStatus === 'completed' || ticketStatus === 'committed') {
+      return {
+        ...ticketRes,
+        ok: true,
+        status: 'completed',
+        upload_channel: 'transfer_ticket',
+        total_bytes: totalBytes,
+        ...(cleanProposalId ? { proposal_id: cleanProposalId } : {}),
+      }
+    }
+
+    const transferId = String(ticketRes.transfer_id ?? '').trim()
+    const uploadId = String(ticketRes.upload_id ?? '').trim()
+    const uploadUrl = String(ticketRes.upload_url ?? '').trim()
+    if (!uploadUrl) {
+      throw new OpsApiError(502, 'missing_transfer_url', `transfers/upload-ticket for ${woId} returned no upload_url`)
+    }
+
+    try {
+      const completed = await this.streamUploadToTicketUrl(uploadUrl, filePath, {
+        totalBytes,
+        expectedSha256: precomputedSha256,
+        woId,
+        transferId: transferId || uploadId || undefined,
+        maxRetries: opts.maxPartRetries ?? 4,
+        onProgress: opts.onProgress,
+        signal,
+      })
+      return {
+        ...completed,
+        ok: true,
+        status: String(completed.status ?? 'completed'),
+        upload_channel: 'transfer_ticket',
+        ...(transferId ? { transfer_id: transferId } : {}),
+        ...(uploadId ? { upload_id: uploadId } : {}),
+        total_bytes: totalBytes,
+        ...(cleanProposalId ? { proposal_id: cleanProposalId } : {}),
+      }
+    } catch (error) {
+      const shouldCancel = error instanceof OpsApiError && (
+        error.code === 'source_changed'
+        || error.code === 'control_halted'
+        || error.code === 'admin_override_stop'
+        || error.code === 'worker_stopped'
+        || error.status === 422
+      )
+      if (shouldCancel && (transferId || uploadId)) {
+        await this.cancelTransfer(woId, transferId || uploadId, error.code).catch(() => {})
+      }
+      throw error
+    }
   }
 
   updateSummary(
@@ -1788,7 +2548,7 @@ export class OpsApiClient {
 
   listChecklistItems(
     woId: string,
-    statusOrOpts?: string | { status?: string; query?: string; limit?: number; offset?: number } | AbortSignal,
+    statusOrOpts?: string | { status?: string; level?: string; owner?: string; query?: string; limit?: number; offset?: number } | AbortSignal,
     maybeSignal?: AbortSignal,
   ) {
     const isSignal = statusOrOpts && typeof statusOrOpts === 'object' && 'aborted' in statusOrOpts
@@ -1799,6 +2559,8 @@ export class OpsApiClient {
     return this.request<Record<string, unknown>>('GET', `/org/work-orders/${encodeURIComponent(woId)}/checklist-items`, {
       query: {
         ...(opts.status ? { status: opts.status } : {}),
+        ...(opts.level ? { level: opts.level } : {}),
+        ...(opts.owner ? { owner: opts.owner } : {}),
         ...(opts.query ? { query: opts.query } : {}),
         ...(opts.limit !== undefined ? { limit: opts.limit } : {}),
         ...(opts.offset !== undefined ? { offset: opts.offset } : {}),

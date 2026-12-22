@@ -281,7 +281,9 @@ describe('Task 5: 16 native ops/F2 Worker tools, external MCP/Skill pass-through
       fetchImpl: async (url, init) => {
         const u = String(url)
         const method = String(init?.method ?? 'GET').toUpperCase()
-        const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : {}
+        const body = typeof init?.body === 'string' && init.body.trim().startsWith('{')
+          ? JSON.parse(init.body) as Record<string, unknown>
+          : {}
         submitted.push({ method, url: u, body })
         if (u.includes('/dispatch-worker')) {
           const isKb = body.worker_role === 'kb_summary'
@@ -303,11 +305,42 @@ describe('Task 5: 16 native ops/F2 Worker tools, external MCP/Skill pass-through
             run: isKb ? null : { run_id: 'run-w1', division_version: 2 },
           }), { status: 200 })
         }
-        if (u.includes('/download')) {
+        if (u.endsWith('/transfers/download-ticket')) {
+          return new Response(JSON.stringify({
+            ok: true,
+            transfer_id: 'tf-dl-1',
+            batch_id: body.batch_id,
+            rel_path: body.rel_path,
+            filename: 'ng_01.png',
+            size_bytes: 4,
+            download_url: 'https://110.42.211.132:8080/personal-assistant/center/v1/transfers/dl/tk_dl_00000000000000000000000000000001',
+          }), { status: 200 })
+        }
+        if (u.includes('/transfers/dl/') || u.includes('/download')) {
           return new Response(new Uint8Array([0x89, 0x50, 0x4e, 0x47]), {
             status: 200,
             headers: { 'content-type': 'image/png', 'content-disposition': 'attachment; filename="ng_01.png"' },
           })
+        }
+        if (u.endsWith('/transfers/upload-ticket')) {
+          return new Response(JSON.stringify({
+            ok: true,
+            transfer_id: `tf-up-${submitted.length}`,
+            upload_id: `up-${submitted.length}`,
+            status: 'open',
+            upload_url: `https://110.42.211.132:8080/personal-assistant/center/v1/transfers/up/tk_up_${String(submitted.length).padStart(32, '0')}`,
+          }), { status: 200 })
+        }
+        if (u.includes('/transfers/up/')) {
+          if (init?.body && typeof (init.body as ReadableStream<Uint8Array>).getReader === 'function') {
+            const reader = (init.body as ReadableStream<Uint8Array>).getReader()
+            while (!(await reader.read()).done) { /* drain stream */ }
+          }
+          return new Response(JSON.stringify({
+            ok: true,
+            status: 'completed',
+            batch_id: `batch-up-${submitted.length}`,
+          }), { status: 200 })
         }
         if (u.endsWith('/mcp')) {
           const params = (body.params ?? {}) as Record<string, unknown>
@@ -439,10 +472,10 @@ describe('Task 5: 16 native ops/F2 Worker tools, external MCP/Skill pass-through
         kbSubmittedCalls.push({ woId, ticketId, cleanupDir })
       },
     }, ticket)
-    expect(tools).toHaveLength(36)
+    expect(tools).toHaveLength(39)
     const byName = new Map(tools.map(t => [t.name, t]))
     expect(byName.has('ops_reply_progress')).toBe(true)
-    for (const onDemandTool of ['ops_list_messages', 'ops_list_files', 'ops_checklist_items_list', 'ops_plan_items_list', 'ops_get_worker_context']) {
+    for (const onDemandTool of ['ops_list_messages', 'ops_list_files', 'ops_checklist_items_list', 'ops_plan_items_list', 'ops_get_worker_context', 'ops_transfer_status', 'ops_transfer_list', 'ops_transfer_cancel']) {
       expect(byName.has(onDemandTool)).toBe(true)
     }
     const execCtx = new AbortController().signal
@@ -498,11 +531,12 @@ describe('Task 5: 16 native ops/F2 Worker tools, external MCP/Skill pass-through
     await byName.get('ops_plan_item_delete')!.execute({ item_id: 'plan-001' }, execCtx)
     expect(submitted.some(s => s.method === 'DELETE' && s.url.endsWith('/plan-items/plan-001'))).toBe(true)
 
-    // ops_download_file passes rel_path query parameter and identifies images
+    // ops_download_file uses unified transfer ticket with rel_path and identifies images
     const dl = await byName.get('ops_download_file')!.execute({ batch_id: 'fb-1', rel_path: 'cam1/ng_01.png' }, execCtx) as Record<string, unknown>
     expect(dl.ok).toBe(true)
     expect(dl.is_image).toBe(true)
-    expect(submitted.some(s => s.url.includes('/files/fb-1/download?rel_path=cam1%2Fng_01.png'))).toBe(true)
+    expect(submitted.some(s => s.url.endsWith('/transfers/download-ticket') && s.body.batch_id === 'fb-1' && s.body.rel_path === 'cam1/ng_01.png')).toBe(true)
+    expect(submitted.some(s => s.method === 'GET' && s.url.includes('/transfers/dl/'))).toBe(true)
 
     // ops_upload_artifact & ops_report_progress & ops_update_summary & ops_archive_context
     const sampleCase = join(workDir, 'site_pack.pyccdcase')
@@ -513,9 +547,10 @@ describe('Task 5: 16 native ops/F2 Worker tools, external MCP/Skill pass-through
     await byName.get('ops_report_progress')!.execute({ action_text: '校验相机基准', step: 1, total: 3 }, execCtx)
     await byName.get('ops_update_summary')!.execute({ verified_facts: '基准线偏移 1.2mm', next_step: '现场校准后复测' }, execCtx)
     await byName.get('ops_archive_context')!.execute({ checkpoint_reason: 'hold', context_summary: '阶段检查点' }, execCtx)
-    expect(submitted.some(s => s.url.includes('/artifact') && s.body.artifact_role === 'compare_image' && s.body.post_to_chat === true)).toBe(true)
-    expect(submitted.some(s => s.url.includes('/artifact') && s.body.filename === 'site_pack.pyccdcase' && s.body.artifact_role === 'file' && s.body.post_to_chat === true && String(s.body.data_url).startsWith('data:application/octet-stream;base64,'))).toBe(true)
-    expect(submitted.some(s => s.url.includes('/artifact') && s.body.filename === 'site_pack.pyccdcase' && s.body.artifact_role === 'package' && s.body.post_to_chat === false)).toBe(true)
+    expect(submitted.some(s => s.url.endsWith('/transfers/upload-ticket') && s.body.artifact_role === 'compare_image' && s.body.post_to_chat === true)).toBe(true)
+    expect(submitted.some(s => s.url.endsWith('/transfers/upload-ticket') && s.body.filename === 'site_pack.pyccdcase' && s.body.artifact_role === 'file' && s.body.post_to_chat === true && s.body.mime_type === 'application/octet-stream')).toBe(true)
+    expect(submitted.some(s => s.url.endsWith('/transfers/upload-ticket') && s.body.filename === 'site_pack.pyccdcase' && s.body.artifact_role === 'package' && s.body.post_to_chat === false)).toBe(true)
+    expect(submitted.some(s => s.method === 'PUT' && s.url.includes('/transfers/up/'))).toBe(true)
     expect(submitted.some(s => s.url.includes('/worker-context') && s.body.checkpoint_reason === 'hold')).toBe(true)
 
     // F2 request_id schema rejects invalid colon character before hitting broker
