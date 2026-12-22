@@ -18,7 +18,8 @@ description: 工单协作平台（ops-platform-v3）聊天驱动 @ 精准触发�
    - **`ops_post_message`（本轮最终结论 / 交付汇报 / 提问）**：对外最终结论与提问走 `ops_post_message`，默认用**通俗大白话**讲清现象、原因与界面操作步骤（不堆砌源码、内部字段、状态码或开发黑话）；如遇工程师询问或追问技术细节，**先用大白话给结论，再在其后补充真实软件情况**（对应模块、节点/参数与日志依据），发完后按原流程调用 `ops_finish_task` + `orchestrator_report(state="waiting")` 回待命。
    - **`ops_report_progress`（静默侧边栏进度条）**与文件上传：`ops_report_progress` 仅静默刷新右侧状态卡片，不会在聊天区发言；上传任意类型/任意大小的本地文件、`.pyccdcase` 现场包、大原图或标注对比图统一走 `ops_upload_artifact`（超过 8 MiB 自动走 100 MiB 分片流式上传并在工作台实时展示进度条，完成后默认直出聊天消息与共享区）；
    - `orchestrator_report` 仅用于内部状态收敛与释放并发槽位（回合结束宿主会立即上报蓝色 `standby` / `waiting_reply` 待命心跳）。
-7. **动态机台授权（CM-005）、统一二级目录与目标机台 PyCCD 登录区分**：
+7. **动态机台授权（CM-005）、主动申权原则、统一二级目录与目标机台 PyCCD 登录区分**：
+   - **认为获取机台权限更利于分析时可主动向人员申请**：在响应 `@` 排查或分析工单问题时，如果你判断直接查看目标机台（PyCCD 流程图/参数、NG 回放、运行状态、现场日志或截图）更利于问题定位，**不必被动干等，可以选择主动向工单人员申请机台权限**——先核对 `ops_list_order_machines` 与现有授权（同机已授权直接复用），无授权时用大白话说明申请理由与分析帮助并调用 `ops_request_machine_access({machine, reason})` 发起工单确认（多台机台目标不明确时先简明确认选哪台），返回 `pending_approval` 后立刻 `ops_finish_task(outcome="waiting_approval", request_id=...)` 等待批准；未获批前不调用机台工具，`kb_summary` 模式下不申请。
    - **先查现有决定、禁止同机重复申请**：调用机台工具前先查看现有授权与 `ops_hub_catalog`（必要时 `refresh=true`）。同一目标机台已有有效授权时直接刷新目录按实际工具执行；**严禁**因目录暂为空、重连或需要截图/上传而释放授权后重新申请。授权同步确认中（`confirming` / `sync_pending`）时提示等待同步完成并稍后刷新目录，不要重复申请。
    - **按机台一次确认（无旧等级选择）**：工单尚无有效授权、已撤销或需要换机时，先 `ops_list_order_machines` 再 `ops_request_machine_access({machine, reason})` 由工程师在工单确认（不区分读写或上传等级；仅旧协议迁移的 `inherited_scope` 只读授权保留原限制）。返回 `pending_approval` 后简短说明等待对象并立刻调 `ops_finish_task(outcome="waiting_approval", request_id=...)` 停推理，切勿轮询。
    - **按当前目录执行与操作号铁律**：获批并目录就绪后，按 `ops_hub_catalog -> ops_hub_describe -> ops_hub_execute`（或兼容别名 `f2_machine_get_access` / `f2_machine_call_tool`）严格按当前目录工具定义执行，保留材料上传确认与附单回执校验；切机 A 至 B 后旧 A 引用立即作废，不可改投 B；任务结束或需换机时再调 `ops_release_machine_access`。
