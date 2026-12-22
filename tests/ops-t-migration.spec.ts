@@ -65,6 +65,62 @@ state = {"outage": False, "slim_extra": None}
 _orig_m_transport = peers.m_transport
 def _wrapped_m_transport(method, url, headers, body):
     st, raw = _orig_m_transport(method, url, headers, body)
+    path = url.split("?", 1)[0]
+    cap = path.rsplit("/", 1)[-1]
+    if st == 404 and cap in ("work.check", "work.context", "work.catalog"):
+        try:
+            err_obj = json.loads(raw.decode("utf-8"))
+        except Exception:
+            err_obj = {}
+        op_id = str(err_obj.get("operation_id") or "")
+        if cap == "work.check":
+            return 200, json.dumps({
+                "ok": True,
+                "operation_id": op_id,
+                "data": {
+                    "allowed": True,
+                    "reason": "",
+                    "state": "running",
+                    "binding_revision": 1,
+                    "run_revision": 1,
+                    "lease_revision": 1,
+                    "hold": None,
+                    "hold_revision": 0,
+                    "machine_catalog_revision": "",
+                    "allowed_actions": ["read", "reply"],
+                },
+            }, ensure_ascii=False).encode("utf-8")
+        if cap == "work.catalog":
+            return 200, json.dumps({
+                "ok": True,
+                "operation_id": op_id,
+                "data": {
+                    "revision": "m_cat_v1",
+                    "tools": [],
+                },
+            }, ensure_ascii=False).encode("utf-8")
+        try:
+            req_payload = json.loads(body.decode("utf-8")) if body else {}
+        except Exception:
+            req_payload = {}
+        req_data = req_payload.get("data", req_payload) if isinstance(req_payload, dict) else {}
+        lim = int(req_data.get("limit") or 20)
+        anchor_id = str(req_data.get("anchor_message_id") or "")
+        tail_msgs = list(peers.messages[-lim:]) if lim > 0 else list(peers.messages)
+        anchor_msg = next((m for m in reversed(peers.messages) if str(m.get("msg_id") or "") == anchor_id), None) if anchor_id else None
+        ctx_out = {
+            "summary": {"title": "测试工单"},
+            "messages": tail_msgs,
+            "next_cursor": str(len(peers.messages)),
+            "has_more": len(peers.messages) > len(tail_msgs),
+        }
+        if anchor_msg is not None:
+            ctx_out["anchor_message"] = anchor_msg
+        return 200, json.dumps({
+            "ok": True,
+            "operation_id": op_id,
+            "data": ctx_out,
+        }, ensure_ascii=False).encode("utf-8")
     extra = state.get("slim_extra")
     if extra and st == 200:
         try:
@@ -72,8 +128,6 @@ def _wrapped_m_transport(method, url, headers, body):
         except Exception:
             return st, raw
         if isinstance(obj, dict) and isinstance(obj.get("data"), dict):
-            path = url.split("?", 1)[0]
-            cap = path.rsplit("/", 1)[-1]
             if cap == "work.detail" and extra.get("detail"):
                 obj["data"].update(extra["detail"])
                 return st, json.dumps(obj, ensure_ascii=False).encode("utf-8")
@@ -149,6 +203,23 @@ def app(environ, start_response):
                 req,
             )
             out = {"status": st, "result": res}
+        elif act == "work_event":
+            ev_data = dict(body.get("data") or {})
+            mid = str(ev_data.get("message_id") or "")
+            if mid and not any(str(m.get("msg_id") or "") == mid for m in peers.messages):
+                peers.messages.append({
+                    "msg_id": mid,
+                    "seq": len(peers.messages) + 1,
+                    "sender_name": str(body.get("sender_name") or "程庆宇"),
+                    "sender_actor_id": str(ev_data.get("sender_id") or "human:eng1"),
+                    "sender_type": str(ev_data.get("sender_type") or "human"),
+                    "text": str(body.get("text") or ""),
+                })
+            ev_res = center.hub.tasks.work_event(
+                {"iss": "ops-api", "env_scope": "prod", "capability": "work.event"},
+                ev_data,
+            )
+            out = {"ok": True, "data": ev_res}
         elif act == "grant_f2":
             key = (body["work_order_id"], body["agent_id"])
             entry = {
@@ -396,6 +467,7 @@ describe('D -> T Full Work-Order Migration End-to-End against REAL Python Agent 
   function createDHost(opts: {
     isTurnRunning?: (ticketId: string) => boolean
     nowMs?: () => number
+    steerWorkerTurn?: (ticketId: string, requestId: string, text: string, signal?: AbortSignal) => Promise<void>
   } = {}) {
     const dir = mkdtempSync(join(tmpdir(), 'dsh-real-t-d-'))
     const skillsDir = join(dir, 'skills')
@@ -472,6 +544,7 @@ describe('D -> T Full Work-Order Migration End-to-End against REAL Python Agent 
       isTurnRunning: ticketId => opts.isTurnRunning ? opts.isTurnRunning(ticketId) : false,
       haltWorkerTurn: async (ticketId, reason) => { halted.push({ ticketId, reason }) },
       killResidualJobs: async () => {},
+      ...(opts.steerWorkerTurn ? { steerWorkerTurn: opts.steerWorkerTurn } : {}),
       ...(opts.nowMs ? { nowMs: opts.nowMs } : {}),
     })
 
@@ -2021,6 +2094,146 @@ describe('D -> T Full Work-Order Migration End-to-End against REAL Python Agent 
       const sentWhileIdle = await d.controller.maybeSendDynamicProgressReply(d.leases.getByInstanceKey(disp.instanceKey)!, sig)
       expect(sentWhileIdle).toBe(false)
 
+      d.assertZeroDirectMCalls()
+    } finally {
+      d.controller.dispose()
+    }
+  })
+
+  it('Same-WO mid-turn @ steer absorption (absorb_task + nextStep steer + 60s reply_progress unlock + target_not_claimed race fallback) E2E against REAL Python T', async () => {
+    let turnActive = true
+    const steered: Array<{ ticketId: string; requestId: string; text: string }> = []
+    const d = createDHost({
+      isTurnRunning: () => turnActive,
+      steerWorkerTurn: async (ticketId, requestId, text) => {
+        steered.push({ ticketId, requestId, text })
+      },
+    })
+    try {
+      const disp = await d.controller.ensureDispatchedWorkOrder('WO-STEER-1', '同工单中途嵌入真实T联测', '', {
+        workerSuffix: 'W1',
+        allowMultipleInstances: true,
+      })
+      const lease = d.leases.getByInstanceKey(disp.instanceKey)!
+      const wClient = d.leases.clientForInstance(disp.instanceKey)
+      const tools = d.makeTools(disp.ticketId)
+      const sig = new AbortController().signal
+
+      const triggerWorkEventAndDeliver = async (eventId: string, messageId: string, text: string) => {
+        const emitted = (await realT.ctrl({
+          action: 'work_event',
+          text,
+          sender_name: '程庆宇',
+          data: {
+            event_id: eventId,
+            type: 'agent.mentioned',
+            work_order_id: 'WO-STEER-1',
+            actor_id: lease.workerActorId,
+            agent_id: lease.agentId,
+            instance_id: lease.instanceId,
+            run_id: lease.runId,
+            binding_revision: lease.bindingRevision ?? 1,
+            run_revision: lease.runRevision ?? 1,
+            trigger_reason: 'direct_mention',
+            sender_type: 'human',
+            sender_id: 'human:eng1',
+            message_id: messageId,
+          },
+        })) as { ok: boolean; data: { task_ref: string; revision: number } }
+        expect(emitted.ok).toBe(true)
+        const taskRef = emitted.data.task_ref
+        const taskRevision = emitted.data.revision ?? 1
+        await d.controller.handleDirectedOrgEvent(disp.instanceKey, {
+          seqId: 0,
+          event: 'agent.mentioned',
+          eventId,
+          hubInstanceId: '',
+          envScope: 'prod',
+          runId: lease.runId,
+          workOrderId: 'WO-STEER-1',
+          commandId: '',
+          action: 'mentioned',
+          instanceId: lease.instanceId,
+          taskRef,
+          taskRevision,
+          triggerReason: 'direct_mention',
+          triggerMessageId: messageId,
+          data: {
+            event_id: eventId,
+            task_ref: taskRef,
+            revision: taskRevision,
+            trigger_reason: 'direct_mention',
+            trigger_message_id: messageId,
+            sender_id: 'human:eng1',
+            sender_name: '程庆宇',
+            sender_type: 'human',
+            text,
+          },
+        })
+        return { task_ref: taskRef, revision: taskRevision }
+      }
+
+      // 1. Primary task WO_TASK_* starts running on REAL T
+      const ev1 = await triggerWorkEventAndDeliver('evt_real_steer_1', 'msg_steer_1', '@W2 开始排查产线相机掉帧')
+      expect(d.workerMcp.getInboxTask(disp.instanceKey, ev1.task_ref, ev1.revision)).toMatchObject({ state: 'dispatched' })
+      expect(d.leases.getByInstanceKey(disp.instanceKey)!.activeTaskRef).toBe(ev1.task_ref)
+      expect(d.leases.getByInstanceKey(disp.instanceKey)!.activeTaskState).toBe('claimed')
+
+      // Consume REAL T's 60s progress-reply soft throttle window (2nd call throttled!)
+      const pr1 = (await tools.get('ops_reply_progress')!.execute({ message: '已开始拉取日志并核对帧率曲线' }, sig)) as Record<string, unknown>
+      expect(pr1.chat_posted).toBe(true)
+      expect(pr1.throttled).toBe(false)
+      const pr2 = (await tools.get('ops_reply_progress')!.execute({ message: '紧接再发一次应触发60秒节流' }, sig)) as Record<string, unknown>
+      expect(pr2.throttled).toBe(true)
+      expect(pr2.chat_posted).toBe(false)
+
+      // 2. Mid-turn @ #1 arrives while W2 is running -> D calls REAL T `absorb_task` + `steerWorkerTurn`, AND T unlocks 60s throttle!
+      const ev2 = await triggerWorkEventAndDeliver('evt_real_steer_2', 'msg_steer_2', '@W2 顺便把温度曲线也一起看下')
+      expect(steered).toHaveLength(1)
+      expect(steered[0]!.requestId).toBe(`ops:steer:${ev2.task_ref}:${ev2.revision}`)
+      expect(steered[0]!.text).toContain('顺便把温度曲线也一起看下')
+      expect(steered[0]!.text).toContain('ops_reply_progress')
+      expect(d.workerMcp.getInboxTask(disp.instanceKey, ev2.task_ref, ev2.revision)?.state).toBe('absorbed')
+
+      // REAL T `get_task` confirms state='absorbed' & absorbed_into_task_ref === ev1.task_ref
+      const gt2 = await wClient.mcpGetTask('WO-STEER-1', lease.runId, { task_ref: ev2.task_ref, revision: ev2.revision }, sig)
+      expect(gt2.state).toBe('absorbed')
+      expect(gt2.absorbed_into_task_ref).toBe(ev1.task_ref)
+
+      // Immediate ops_reply_progress right after absorb_task MUST bypass the prior 60s throttle on REAL T!
+      const pr3 = (await tools.get('ops_reply_progress')!.execute({ message: '已收到您的补充指令，已并入当前排查轮次，会顺带核查温度曲线。' }, sig)) as Record<string, unknown>
+      expect(pr3.chat_posted).toBe(true)
+      expect(pr3.throttled).toBe(false)
+
+      // 3. Mid-turn @ #2 arrives while W2 is still running -> absorbed_count_on_target=2, steered immediately!
+      const ev3 = await triggerWorkEventAndDeliver('evt_real_steer_3', 'msg_steer_3', '@W2 再核对一下昨天的光源电流记录')
+      expect(steered).toHaveLength(2)
+      expect(steered[1]!.text).toContain('第 2 条')
+      expect(steered[1]!.text).toContain('昨天的光源电流记录')
+      expect(d.workerMcp.getInboxTask(disp.instanceKey, ev3.task_ref, ev3.revision)?.state).toBe('absorbed')
+
+      // 4. Primary turn finishes -> absorbed tasks are NEVER re-claimed!
+      const fin1 = (await tools.get('ops_finish_task')!.execute({ outcome: 'done', summary: '排查与两项中途补充均已完成' }, sig)) as Record<string, unknown>
+      expect(fin1.ok).toBe(true)
+      turnActive = false
+      await d.controller.handleWorkerIdle(disp.ticketId, sig)
+      expect(d.workerMcp.listPendingInboxTasks(disp.instanceKey)).toHaveLength(0)
+
+      // 5. Race test (`409 target_not_claimed` on REAL T): simulate local lease still believing ev1 is claimed + turnActive=true,
+      //    while ev1 is ALREADY completed on REAL T -> absorb_task returns target_not_claimed -> D seamlessly falls back to claim_task(ev4)!
+      d.leases.updateControlStateByKey(disp.instanceKey, {
+        activeTaskRef: ev1.task_ref,
+        activeTaskRevision: ev1.revision,
+        activeTaskState: 'claimed',
+      })
+      turnActive = true
+      const ev4 = await triggerWorkEventAndDeliver('evt_real_steer_4', 'msg_steer_4', '@W2 刚才那轮刚结束后的新追问')
+      expect(steered).toHaveLength(2) // NOT steered!
+      expect(d.workerMcp.getInboxTask(disp.instanceKey, ev4.task_ref, ev4.revision)?.state).toBe('dispatched')
+      expect(d.leases.getByInstanceKey(disp.instanceKey)!.activeTaskRef).toBe(ev4.task_ref)
+      expect(d.leases.getByInstanceKey(disp.instanceKey)!.activeTaskState).toBe('claimed')
+
+      await tools.get('ops_finish_task')!.execute({ outcome: 'done', summary: '新追问完成' }, sig)
       d.assertZeroDirectMCalls()
     } finally {
       d.controller.dispose()

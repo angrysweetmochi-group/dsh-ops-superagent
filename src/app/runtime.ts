@@ -320,6 +320,9 @@ export class Runtime extends Service implements SourceHost {
           this.sessions.releaseDesktopWorkstation(ticketId, 'environment')
         },
         killResidualJobs: ticketId => executor.killResidualJobs(ticketId),
+        steerWorkerTurn: async (ticketId, requestId, text) => {
+          await this.sessions.prompt(workerSessionId(ticketId), requestId, text, 'steer')
+        },
         clearDesktopEscPause: ticketId => { desktopSlot.clearEscPause(ticketId) },
         isDesktopPausedByEsc: ticketId => Boolean(desktopSlot.isPausedByEsc(ticketId)),
         logger: ctx.logger,

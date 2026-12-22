@@ -69,9 +69,9 @@ export interface PersistedTaskQueueItem {
    * - `claimed`: claimed on Center (`claim_task` succeeded); NOT yet handed to executor (recoverable across restart/workspace delay)
    * - `dispatched`: handed to executor (`deliverDirect` confirmed durably persisted & linked via `executorTriggerId`)
    * - `pending_verification`: context anchor missing (`trigger_message_unavailable`) or awaiting Center verification; does NOT advance cursor
-   * - `waiting_approval` / `done` / `failed` / `deferred` / `expired`: sealed / terminal states
+   * - `waiting_approval` / `absorbed` / `done` / `failed` / `deferred` / `expired`: sealed / terminal states
    */
-  state: 'queued' | 'inbox' | 'claimed' | 'dispatched' | 'pending_verification' | 'waiting_approval' | 'done' | 'failed' | 'deferred' | 'expired'
+  state: 'queued' | 'inbox' | 'claimed' | 'dispatched' | 'pending_verification' | 'waiting_approval' | 'absorbed' | 'done' | 'failed' | 'deferred' | 'expired'
   claimedAt?: string
   dispatchedAt?: string
   executorTriggerId?: string

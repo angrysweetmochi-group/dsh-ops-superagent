@@ -1925,7 +1925,10 @@ export class WorkerMcpSessionManager {
     const lease = this.assertBoundActiveV11Lease(instanceKey, '认领执行任务')
     const taskSig = `${opts.taskRef}:${opts.taskRevision}`
     const inboxItem = this.getInboxTask(instanceKey, opts.taskRef, opts.taskRevision)
-    const alreadyDispatched = inboxItem?.state === 'dispatched' || inboxItem?.state === 'done' || inboxItem?.state === 'waiting_approval'
+    const alreadyDispatched = inboxItem?.state === 'dispatched'
+      || inboxItem?.state === 'done'
+      || inboxItem?.state === 'waiting_approval'
+      || inboxItem?.state === 'absorbed'
 
     let startedSet = this.startedTasksByInstance.get(instanceKey)
     if (!startedSet) {
@@ -1963,6 +1966,10 @@ export class WorkerMcpSessionManager {
     )
     const taskState = String(taskInfo.state ?? '').trim().toLowerCase()
     const isTaskDone = taskState === 'done' || taskState === 'completed' || taskState === 'finished'
+    if (taskState === 'absorbed') {
+      this.markInboxTaskState(instanceKey, opts.taskRef, opts.taskRevision, 'absorbed')
+      throw new OpsApiError(410, 'task_expired', `任务 ${opts.taskRef} 已被并入其他执行轮次 (absorbed)`)
+    }
     if (taskState === 'cancelled' || taskState === 'canceled' || taskState === 'expired' || isTaskDone || taskState === 'failed') {
       this.markInboxTaskState(instanceKey, opts.taskRef, opts.taskRevision, isTaskDone ? 'done' : taskState === 'failed' ? 'failed' : 'expired')
       throw new OpsApiError(410, 'task_expired', `任务 ${opts.taskRef} 已处于终止态 (${taskState})`)

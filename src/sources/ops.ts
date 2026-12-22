@@ -35,6 +35,7 @@ import {
   type ControlStateWorkerHold,
   type EnvScope,
   type OpsApiClient,
+  type OpsSteerAbsorbedInfo,
   type WorkerActivityState,
 } from '../ops/client.ts'
 import type { ContextArchiver } from '../ops/context-archive.ts'
@@ -220,6 +221,30 @@ function buildMentionTriggerPrompt(senderName: string, senderType: string, seq: 
     `[收到 @ 触发 | 发送人：${senderName}(${senderType || 'human'}) | seq=${seq}]`,
     text,
     '（提示：休眠期间工单内可能已有新的普通对话或共享区文件，请先调用 ops_get_work_order(after_seq=0) 查看最新完整对话历史与共享区文件清单，按需用 ops_download_file 取件后再答复。）',
+  ].join('\n')
+}
+
+/** Builds the mandatory mid-turn steer prompt injected into `agent.inbox.nextStep` after `absorb_task` succeeds. */
+export function buildMidTurnSteerPrompt(opts: {
+  sender: string
+  text: string
+  taskRef: string
+  intoTaskRef: string
+  triggerMessageId?: string
+  absorbedCount?: number
+}): string {
+  const senderLabel = opts.sender.trim() || '工程师'
+  const cleanText = opts.text.trim()
+  const countTag = opts.absorbedCount && opts.absorbedCount > 0 ? `（第 ${opts.absorbedCount} 条）` : ''
+  const bodyLine = cleanText
+    ? `内容：${cleanText}`
+    : `内容：（请立即调用 ops_list_messages 读取最新消息${opts.triggerMessageId ? `，目标 message_id=${opts.triggerMessageId}` : ''} 获取完整补充内容）`
+  return [
+    `【工程师中途补充指令 · 已并入当前执行轮次${countTag}】`,
+    `发送人：${senderLabel}`,
+    bodyLine,
+    `来源任务：${opts.taskRef} -> 主任务：${opts.intoTaskRef}${opts.triggerMessageId ? `（message_id=${opts.triggerMessageId}）` : ''}`,
+    '【强制动作】请先立刻调用 ops_reply_progress（非终态）简短回复用户一次，明确告知已收到该补充、已并入当前执行轮次以及接下来怎么调整/一并处理（T 侧已自动解锁本次 60 秒节流），不要先闷头跑完工具才说话；回复后再顺势调整后续步骤，全部完成后仍按当前主任务统一汇总并 ops_finish_task。',
   ].join('\n')
 }
 
@@ -460,6 +485,8 @@ export interface OpsControllerHost {
   isTurnRunning(ticketId: string): boolean
   haltWorkerTurn(ticketId: string, reason: string): Promise<void>
   killResidualJobs(ticketId: string): Promise<void>
+  /** Delivers an absorbed mid-turn `@` supplement directly into the running Worker session (`agent.inbox.nextStep` via `AgentDelivery` `'steer'`). */
+  steerWorkerTurn?: (ticketId: string, requestId: string, text: string, signal?: AbortSignal) => Promise<void>
   /** Clears any active operator `ESC` desktop pause latch when a fresh human instruction wakes `ticketId`. */
   clearDesktopEscPause?: (ticketId: string) => void
   /** Returns true while `ticketId` is paused due to a local operator pressing `ESC` on the D host desktop. */
@@ -2774,7 +2801,7 @@ export class OpsWorkOrderController {
     toolName = 'DSH-Worker',
     targetName = '',
     signal?: AbortSignal,
-    activity?: { activityState?: WorkerActivityState; waitingFor?: string },
+    activity?: { activityState?: WorkerActivityState; waitingFor?: string; steerAbsorbed?: OpsSteerAbsorbedInfo },
   ): Promise<boolean> {
     const lease = this.host.leases.getByInstanceKey(instanceKey)
     if (!lease || lease.workerRole !== 'worker' || lease.status !== 'active' || !lease.runId || !lease.workerToken) {
@@ -2792,6 +2819,7 @@ export class OpsWorkOrderController {
           target_name: targetName || lease.woId,
           ...(activity?.activityState ? { activity_state: activity.activityState } : {}),
           ...(activity?.waitingFor !== undefined ? { waiting_for: activity.waitingFor } : {}),
+          ...(activity?.steerAbsorbed ? { steer_absorbed: activity.steerAbsorbed } : {}),
           ...(piggybackEvents.length > 0 ? { token_usage_events: piggybackEvents } : {}),
         },
         signal,
@@ -2834,7 +2862,7 @@ export class OpsWorkOrderController {
     toolName = 'DSH-Worker',
     targetName = '',
     signal?: AbortSignal,
-    activity?: { activityState?: WorkerActivityState; waitingFor?: string },
+    activity?: { activityState?: WorkerActivityState; waitingFor?: string; steerAbsorbed?: OpsSteerAbsorbedInfo },
   ): Promise<boolean> {
     const lease = this.host.leases.get(woId)
     if (!lease) return false
@@ -3841,80 +3869,325 @@ export class OpsWorkOrderController {
         break
       }
 
-      // Step 5 & 6 (21-03): Serialize per session while an earlier task is genuinely `claimed`.
-      // However, if the Worker turn is NOT running (idle after abnormal exit / prior round / T auto-transition),
-      // verify `activeTaskRef` against Center via read-only `get_task` so an abnormal/already-closed old task NEVER blocks waking!
+      // Step 5 & 6 (21-03) + Mid-turn Steer Absorption (same work-order direct_mention -> absorb_task + nextStep steer):
+      // Serialize per session while an earlier task is genuinely `claimed`, EXCEPT when a same-work-order,
+      // same-instance `direct_mention` arrives while the Worker turn is actively running (and not paused/stopped/ESC-paused)
+      // and the host supports `steerWorkerTurn`: atomically absorb on T and steer into `agent.inbox.nextStep`!
       const busyWithOtherClaimedTask = lease.activeTaskState === 'claimed'
         && Boolean(lease.activeTaskRef)
         && lease.activeTaskRef !== item.taskRef
       if (busyWithOtherClaimedTask) {
-        let stillClaimedRemotely = true
-        if (!this.host.isTurnRunning(lease.ticketId) && lease.workerToken) {
+        const turnRunning = this.host.isTurnRunning(lease.ticketId)
+        const eligibleForSteer = Boolean(
+          typeof this.host.steerWorkerTurn === 'function'
+          && turnRunning
+          && (item.state === 'inbox' || item.state === 'queued')
+          && item.triggerReason === 'direct_mention'
+          && item.workOrderId === lease.woId
+          && (!item.runId || item.runId === lease.runId)
+          && lease.status === 'active'
+          && !lease.adminOverrideStopped
+          && !lease.removedFromOrder
+          && !this.host.isDesktopPausedByEsc?.(lease.ticketId)
+          && Boolean(lease.workerToken),
+        )
+
+        if (eligibleForSteer) {
+          const intoTaskRef = lease.activeTaskRef!
+          const intoTaskRev = lease.activeTaskRevision ?? 1
+          const client = this.host.leases.clientForInstance(instanceKey)
+          let steerHandled = false
+          let fallThroughToClaim = false
+          let stopLoop = false
+
           try {
-            const prevActiveTaskRef = lease.activeTaskRef!
-            const prevActiveTaskRev = lease.activeTaskRevision ?? 1
-            const prevInfo = await this.host.leases.clientForInstance(instanceKey).mcpGetTask(
+            const absorbRes = await client.mcpAbsorbTask(
               lease.woId,
               lease.runId,
-              { task_ref: prevActiveTaskRef, revision: prevActiveTaskRev },
+              {
+                task_ref: item.taskRef,
+                revision: item.taskRevision,
+                into_task_ref: intoTaskRef,
+                into_revision: intoTaskRev,
+                reason: 'next_step_steer',
+              },
               signal,
             )
-            const remoteState = String(prevInfo.state ?? '').trim().toLowerCase()
-            if (remoteState && remoteState !== 'claimed') {
-              stillClaimedRemotely = false
-              const isRemoteDone = remoteState === 'done' || remoteState === 'completed' || remoteState === 'finished'
-              const isRemoteTerminalOther = remoteState === 'failed' || remoteState === 'cancelled' || remoteState === 'canceled' || remoteState === 'expired'
-              const mappedLeaseState = remoteState === 'waiting_approval'
-                ? 'waiting_approval'
-                : isRemoteDone
-                  ? 'done'
-                  : remoteState === 'failed'
-                    ? 'failed'
-                    : 'idle'
-              lease = this.host.leases.updateControlStateByKey(instanceKey, {
-                activeTaskState: mappedLeaseState,
-                ...(isRemoteDone || isRemoteTerminalOther
-                  ? {
-                    activeTaskRef: undefined,
-                    activeTaskRevision: undefined,
-                    pendingApprovalRequestId: undefined,
-                    pendingApprovalTaskRef: undefined,
+            if (absorbRes.absorbed === true || String(absorbRes.state ?? '').trim().toLowerCase() === 'absorbed') {
+              let steerTextContent = String(absorbRes.text ?? item.text ?? '').trim()
+              let steerSender = String(item.senderName || absorbRes.sender_id || item.senderId || '工程师').trim()
+              const trigMsgId = String(absorbRes.trigger_message_id ?? item.triggerMessageId ?? '').trim()
+
+              if (!steerTextContent && trigMsgId) {
+                try {
+                  const msgPage = await client.listMessages(lease.woId, { limit: 10 }, signal)
+                  const rawMsgs = Array.isArray(msgPage.messages)
+                    ? (msgPage.messages as Array<Record<string, unknown>>)
+                    : Array.isArray(msgPage.items)
+                      ? (msgPage.items as Array<Record<string, unknown>>)
+                      : []
+                  const matched = rawMsgs.find(m => String(m.msg_id ?? m.id ?? '').trim() === trigMsgId)
+                  if (matched) {
+                    const mText = String(matched.text ?? matched.content ?? '').trim()
+                    const mSender = String(matched.sender_name ?? matched.author_name ?? matched.sender_id ?? '').trim()
+                    if (mText) steerTextContent = mText
+                    if (mSender) steerSender = mSender
                   }
-                  : {}),
-              }) ?? lease
-              if (isRemoteDone || isRemoteTerminalOther) {
-                this.workerMcp.updateInboxTask(
+                } catch { /* Best-effort text hydration; steer prompt includes triggerMessageId fallback. */ }
+              }
+
+              const absorbedCount = typeof absorbRes.absorbed_count_on_target === 'number'
+                ? absorbRes.absorbed_count_on_target
+                : undefined
+              const steerNotice = String(absorbRes.steer_notice_text ?? '').trim()
+                || `已接收中途补充指令${absorbedCount ? `（第 ${absorbedCount} 条）` : ''}，将在下一步嵌入处理`
+              const steerPrompt = buildMidTurnSteerPrompt({
+                sender: steerSender,
+                text: steerTextContent,
+                taskRef: item.taskRef,
+                intoTaskRef,
+                ...(trigMsgId ? { triggerMessageId: trigMsgId } : {}),
+                ...(absorbedCount !== undefined ? { absorbedCount } : {}),
+              })
+              const steerRequestId = `ops:steer:${item.taskRef}:${item.taskRevision}`
+
+              // Deliver into `agent.inbox.nextStep` via AgentDelivery (`mode='steer'`).
+              // Race-safety fallback: because T already sealed `item.taskRef` as `absorbed`, if direct steer throws
+              // (e.g. session disposed at turn end), hand off durably via `deliverDirect` so ZERO messages are lost!
+              try {
+                await this.host.steerWorkerTurn!(lease.ticketId, steerRequestId, steerPrompt, signal)
+              } catch (steerErr) {
+                this.host.logger?.warn(
+                  '[ops-v11] steerWorkerTurn failed after absorb_task %s -> %s on %s, falling back to durable deliverDirect: %s',
+                  item.taskRef,
+                  intoTaskRef,
                   instanceKey,
-                  prevActiveTaskRef,
-                  prevActiveTaskRev,
-                  { state: isRemoteDone ? 'done' : remoteState === 'failed' ? 'failed' : 'expired' },
+                  String(steerErr),
                 )
+                const fallbackTrig = this.buildTrigger(
+                  key('ops', 'steer-fallback', instanceKey, item.taskRef, String(item.taskRevision)),
+                  lease.woId,
+                  item.senderId || String(absorbRes.sender_id ?? 'ops-center'),
+                  true,
+                  steerPrompt,
+                  item.createdAt || new Date().toISOString(),
+                  {
+                    taskRef: item.taskRef,
+                    taskRevision: item.taskRevision,
+                    absorbedIntoTaskRef: intoTaskRef,
+                    triggerReason: 'direct_mention',
+                    eventId: item.eventId,
+                    instanceKey,
+                    instanceId: lease.instanceId,
+                    ...(trigMsgId ? { triggerMessageId: trigMsgId } : {}),
+                  },
+                )
+                this.host.engine.deliverDirect(lease.ticketId, fallbackTrig, 'direct_mention')
+              }
+
+              if (item.seq && item.seq > this.lastSeqOf(instanceKey, lease.woId)) {
+                this.setLastSeq(instanceKey, lease.woId, item.seq)
+              }
+              this.workerMcp.updateInboxTask(instanceKey, item.taskRef, item.taskRevision, {
+                state: 'absorbed',
+                dispatchedAt: new Date().toISOString(),
+                executorTriggerId: steerRequestId,
+                lastAttemptAt: new Date().toISOString(),
+                lastError: undefined,
+              })
+              this.recordLeaseTriggerAttribution(instanceKey, {
+                triggerActorId: String(item.senderId || absorbRes.sender_id || '').trim() || undefined,
+                triggerActorName: steerSender || undefined,
+                triggerActorType: String(item.senderType || absorbRes.sender_type || 'human').trim() || undefined,
+                triggerMessageId: trigMsgId || undefined,
+              })
+              this.host.leases.resetMentionFallbackState(instanceKey, {
+                lastFallbackSeq: item.seq ?? 0,
+                grantReplyOnce: false,
+              })
+              this.clearBusyRetry(instanceKey)
+              dispatchedCount++
+              this.host.logger?.info(
+                '[ops-v11] Absorbed & steered mid-turn @ task %s (rev=%d) into %s on %s (count=%d replay=%s)',
+                item.taskRef,
+                item.taskRevision,
+                intoTaskRef,
+                instanceKey,
+                absorbedCount ?? 1,
+                String(Boolean(absorbRes.idempotent_replay)),
+              )
+              const steerAbsorbedPayload: OpsSteerAbsorbedInfo = {
+                task_ref: String(absorbRes.task_ref ?? item.taskRef),
+                revision: typeof absorbRes.revision === 'number' ? absorbRes.revision : item.taskRevision,
+                into_task_ref: String(absorbRes.into_task_ref ?? intoTaskRef),
+                into_revision: typeof absorbRes.into_revision === 'number' ? absorbRes.into_revision : intoTaskRev,
+                ...(trigMsgId ? { trigger_message_id: trigMsgId } : {}),
+                ...(absorbRes.sender_type || item.senderType ? { sender_type: String(absorbRes.sender_type ?? item.senderType) } : {}),
+                ...(absorbRes.sender_id || item.senderId ? { sender_id: String(absorbRes.sender_id ?? item.senderId) } : {}),
+                ...(typeof absorbRes.absorbed_at === 'number' ? { absorbed_at: absorbRes.absorbed_at } : {}),
+                ...(absorbedCount !== undefined ? { absorbed_count: absorbedCount } : {}),
+              }
+              await this.sendHeartbeatByKey(
+                instanceKey,
+                steerNotice,
+                'DSH-Worker',
+                lease.woId,
+                signal,
+                {
+                  activityState: 'working',
+                  waitingFor: '',
+                  steerAbsorbed: steerAbsorbedPayload,
+                },
+              ).catch(() => {})
+              steerHandled = true
+            }
+          } catch (absorbErr) {
+            if (absorbErr instanceof OpsApiError) {
+              const code = absorbErr.code.trim().toLowerCase()
+              if (code === 'target_not_claimed') {
+                // Race guard hit: primary task just ended on T -> seamlessly refresh local lease & fall through to normal claim_task!
+                this.host.logger?.info(
+                  '[ops-v11] absorb_task %s -> %s returned target_not_claimed on %s; falling back immediately to normal claim_task',
+                  item.taskRef,
+                  intoTaskRef,
+                  instanceKey,
+                )
+                lease = this.host.leases.updateControlStateByKey(instanceKey, {
+                  activeTaskState: 'idle',
+                  activeTaskRef: undefined,
+                  activeTaskRevision: undefined,
+                }) ?? lease
+                fallThroughToClaim = true
+              } else if (code === 'cross_work_order_forbidden' || code === 'absorb_not_eligible' || code === 'stale_binding') {
+                // Hard safety boundary: NEVER steer -> stay in serial inbox!
+                this.host.logger?.warn(
+                  '[ops-v11] absorb_task rejected (%s) for %s -> %s on %s; retaining in serial queue',
+                  code,
+                  item.taskRef,
+                  intoTaskRef,
+                  instanceKey,
+                )
+                stopLoop = true
+              } else if (code === 'paused') {
+                this.host.leases.updateControlStateByKey(instanceKey, { status: 'paused' })
+                this.workerMcp.invalidateInstance(instanceKey)
+                stopLoop = true
+              } else if (code === 'task_expired' || absorbErr.status === 410) {
+                this.workerMcp.updateInboxTask(instanceKey, item.taskRef, item.taskRevision, {
+                  state: 'expired',
+                  lastAttemptAt: new Date().toISOString(),
+                  lastError: `${absorbErr.status} ${code}`,
+                })
+                steerHandled = true
+              } else if (code === 'denied' || code === 'agent_membership_revoked' || code === 'agent_must_reinvite' || absorbErr.status === 403) {
+                if (code === 'agent_membership_revoked' || code === 'agent_must_reinvite') {
+                  this.host.leases.updateControlStateByKey(instanceKey, { status: 'revoked', removedFromOrder: true, workerToken: '' })
+                  this.workerMcp.terminateInstance(instanceKey)
+                }
+                stopLoop = true
+              } else if (code === 'version_conflict') {
+                // Verify real remote task state via read-only `get_task` without duplicate steering
+                try {
+                  const info = await client.mcpGetTask(lease.woId, lease.runId, { task_ref: item.taskRef, revision: item.taskRevision }, signal)
+                  const st = String(info.state ?? '').trim().toLowerCase()
+                  if (st === 'absorbed') {
+                    this.workerMcp.updateInboxTask(instanceKey, item.taskRef, item.taskRevision, { state: 'absorbed', lastAttemptAt: new Date().toISOString() })
+                    steerHandled = true
+                  } else if (st === 'done' || st === 'completed' || st === 'finished') {
+                    this.workerMcp.updateInboxTask(instanceKey, item.taskRef, item.taskRevision, { state: 'done', lastAttemptAt: new Date().toISOString() })
+                    steerHandled = true
+                  } else if (st === 'failed' || st === 'expired' || st === 'cancelled' || st === 'canceled') {
+                    this.workerMcp.updateInboxTask(instanceKey, item.taskRef, item.taskRevision, { state: st === 'failed' ? 'failed' : 'expired', lastAttemptAt: new Date().toISOString() })
+                    steerHandled = true
+                  } else {
+                    stopLoop = true
+                  }
+                } catch {
+                  stopLoop = true
+                }
+              } else {
+                // Backward compatibility (e.g. older T without absorb_task or transient 5xx): stay serially queued safely
+                this.host.logger?.warn('[ops-v11] absorb_task fallback to serial queue (%d %s): %s', absorbErr.status, code, absorbErr.rawMessage)
+                stopLoop = true
+              }
+            } else {
+              this.host.logger?.warn('[ops-v11] absorb_task transient error on %s, retaining in serial queue: %s', instanceKey, String(absorbErr))
+              stopLoop = true
+            }
+          }
+
+          if (steerHandled) continue
+          if (stopLoop) break
+          if (!fallThroughToClaim) break
+        } else {
+          let stillClaimedRemotely = true
+          if (!turnRunning && lease.workerToken) {
+            try {
+              const prevActiveTaskRef = lease.activeTaskRef!
+              const prevActiveTaskRev = lease.activeTaskRevision ?? 1
+              const prevInfo = await this.host.leases.clientForInstance(instanceKey).mcpGetTask(
+                lease.woId,
+                lease.runId,
+                { task_ref: prevActiveTaskRef, revision: prevActiveTaskRev },
+                signal,
+              )
+              const remoteState = String(prevInfo.state ?? '').trim().toLowerCase()
+              if (remoteState && remoteState !== 'claimed') {
+                stillClaimedRemotely = false
+                const isRemoteDone = remoteState === 'done' || remoteState === 'completed' || remoteState === 'finished'
+                const isRemoteTerminalOther = remoteState === 'failed' || remoteState === 'cancelled' || remoteState === 'canceled' || remoteState === 'expired' || remoteState === 'absorbed'
+                const mappedLeaseState = remoteState === 'waiting_approval'
+                  ? 'waiting_approval'
+                  : isRemoteDone
+                    ? 'done'
+                    : remoteState === 'failed'
+                      ? 'failed'
+                      : 'idle'
+                lease = this.host.leases.updateControlStateByKey(instanceKey, {
+                  activeTaskState: mappedLeaseState,
+                  ...(isRemoteDone || isRemoteTerminalOther
+                    ? {
+                      activeTaskRef: undefined,
+                      activeTaskRevision: undefined,
+                      pendingApprovalRequestId: undefined,
+                      pendingApprovalTaskRef: undefined,
+                    }
+                    : {}),
+                }) ?? lease
+                if (isRemoteDone || isRemoteTerminalOther) {
+                  this.workerMcp.updateInboxTask(
+                    instanceKey,
+                    prevActiveTaskRef,
+                    prevActiveTaskRev,
+                    { state: isRemoteDone ? 'done' : remoteState === 'absorbed' ? 'absorbed' : remoteState === 'failed' ? 'failed' : 'expired' },
+                  )
+                }
+              }
+            } catch (prevErr) {
+              if (
+                prevErr instanceof OpsApiError
+                && (
+                  prevErr.status === 400
+                  || prevErr.status === 404
+                  || prevErr.status === 410
+                  || (prevErr.status === 409 && (prevErr.code === 'version_conflict' || prevErr.code === 'stale_run' || prevErr.code === 'task_expired'))
+                )
+              ) {
+                stillClaimedRemotely = false
+                lease = this.host.leases.updateControlStateByKey(instanceKey, {
+                  activeTaskState: 'idle',
+                  activeTaskRef: undefined,
+                  activeTaskRevision: undefined,
+                }) ?? lease
               }
             }
-          } catch (prevErr) {
-            if (
-              prevErr instanceof OpsApiError
-              && (
-                prevErr.status === 400
-                || prevErr.status === 404
-                || prevErr.status === 410
-                || (prevErr.status === 409 && (prevErr.code === 'version_conflict' || prevErr.code === 'stale_run' || prevErr.code === 'task_expired'))
-              )
-            ) {
-              stillClaimedRemotely = false
-              lease = this.host.leases.updateControlStateByKey(instanceKey, {
-                activeTaskState: 'idle',
-                activeTaskRef: undefined,
-                activeTaskRevision: undefined,
-              }) ?? lease
+          }
+          if (stillClaimedRemotely) {
+            if (!turnRunning) {
+              this.scheduleBusyRetry(instanceKey, signal)
             }
+            break
           }
-        }
-        if (stillClaimedRemotely) {
-          if (!this.host.isTurnRunning(lease.ticketId)) {
-            this.scheduleBusyRetry(instanceKey, signal)
-          }
-          break
         }
       }
 
@@ -3985,7 +4258,7 @@ export class OpsWorkOrderController {
             || error.code === 'task_not_found'
           ) {
             const existingState = this.workerMcp.getInboxTask(instanceKey, item.taskRef, item.taskRevision)?.state
-            if (existingState !== 'done' && existingState !== 'failed') {
+            if (existingState !== 'done' && existingState !== 'failed' && existingState !== 'absorbed') {
               this.workerMcp.updateInboxTask(instanceKey, item.taskRef, item.taskRevision, {
                 state: 'expired',
                 lastAttemptAt: new Date().toISOString(),

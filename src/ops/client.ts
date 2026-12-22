@@ -39,6 +39,40 @@ export interface OpsUploadProgress {
   finished?: boolean
 }
 
+export interface OpsSteerAbsorbedInfo {
+  task_ref: string
+  revision?: number
+  into_task_ref: string
+  into_revision?: number
+  trigger_message_id?: string
+  sender_type?: string
+  sender_id?: string
+  absorbed_at?: number
+  absorbed_count?: number
+}
+
+export interface AgentMcpAbsorbTaskResult {
+  ok?: boolean
+  absorbed?: boolean
+  idempotent_replay?: boolean
+  task_ref?: string
+  revision?: number
+  into_task_ref?: string
+  into_revision?: number
+  work_order_id?: string
+  run_id?: string
+  state?: string
+  receipt_id?: string
+  trigger_message_id?: string
+  sender_type?: string
+  sender_id?: string
+  text?: string
+  absorbed_at?: number
+  absorbed_count_on_target?: number
+  steer_notice_text?: string
+  [key: string]: unknown
+}
+
 /** M RC2 Agent single-file approval threshold (strictly `> 4 GiB` triggers engineer approval). */
 export const AGENT_LARGE_FILE_APPROVAL_THRESHOLD_BYTES = 4 * 1024 * 1024 * 1024
 const STANDARD_IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp', '.svg'])
@@ -651,6 +685,9 @@ export function mapMcpErrorCodeToStatus(code: string): number {
     case 'source_changed':
     case 'machine_switched':
     case 'machine_access_revoked':
+    case 'target_not_claimed':
+    case 'cross_work_order_forbidden':
+    case 'absorb_not_eligible':
       return 409
     case 'task_expired':
       return 410
@@ -1477,6 +1514,7 @@ export class OpsApiClient {
       activity_state?: WorkerActivityState
       waiting_for?: string
       upload_progress?: OpsUploadProgress
+      steer_absorbed?: OpsSteerAbsorbedInfo
       token_usage?: PersistedTokenUsageEvent
       token_usage_events?: PersistedTokenUsageEvent[]
     } = {},
@@ -1487,6 +1525,7 @@ export class OpsApiClient {
       activity_state?: WorkerActivityState
       waiting_for?: string
       upload_progress?: OpsUploadProgress
+      steer_absorbed?: OpsSteerAbsorbedInfo
       token_usage?: PersistedTokenUsageEvent
       token_usage_events?: PersistedTokenUsageEvent[]
     } | AbortSignal,
@@ -1506,6 +1545,7 @@ export class OpsApiClient {
         activity_state: payload.activity_state ?? 'idle',
         ...(payload.waiting_for !== undefined ? { waiting_for: payload.waiting_for.slice(0, 80) } : {}),
         ...(payload.upload_progress ? { upload_progress: payload.upload_progress } : {}),
+        ...(payload.steer_absorbed ? { steer_absorbed: payload.steer_absorbed } : {}),
         ...(payload.token_usage ? { token_usage: payload.token_usage } : {}),
         ...(payload.token_usage_events && payload.token_usage_events.length > 0
           ? { token_usage_events: payload.token_usage_events.slice(0, 100) }
@@ -2987,6 +3027,21 @@ export class OpsApiClient {
 
   mcpClaimTask(woId: string, runId: string, args: { task_ref: string; revision: number }, signal?: AbortSignal) {
     return this.callAgentMcpTool<Record<string, unknown>>(woId, runId, 'claim_task', args, signal)
+  }
+
+  mcpAbsorbTask(
+    woId: string,
+    runId: string,
+    args: {
+      task_ref: string
+      revision: number
+      into_task_ref: string
+      into_revision?: number
+      reason?: string
+    },
+    signal?: AbortSignal,
+  ) {
+    return this.callAgentMcpTool<AgentMcpAbsorbTaskResult>(woId, runId, 'absorb_task', args, signal)
   }
 
   mcpGetContext(
