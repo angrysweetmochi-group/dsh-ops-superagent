@@ -14,6 +14,8 @@ import type { Sessions } from '../sessions.ts'
 import type { Settings } from '../settings.ts'
 import type { Store } from '../store.ts'
 import type { OpsApiClient } from '../../ops/client.ts'
+import type { LocalF2Router } from '../../ops/f2-local.ts'
+import { f2LocalTools } from './f2-local.ts'
 import { AcknowledgementSchema, readTool, tool, type Tool } from './tool.ts'
 
 const RoutingNoteSchema = z.string().trim()
@@ -30,6 +32,7 @@ export interface MainToolsHost {
   readonly resources: ResourceHost
   readonly skillsDir?: string
   readonly opsClient?: () => OpsApiClient | undefined
+  readonly f2Local?: LocalF2Router
   readonly dispatchWorkOrder?: (woId: string, note?: string, initialTask?: boolean) => Promise<Record<string, unknown>>
   /** Schedules a pass to carry out work queued by an Engine command (such as an Eval or ticket resume). */
   requestPass(): void
@@ -344,5 +347,6 @@ export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
         }
       },
     }),
+    ...(host.f2Local && host.f2Local.entry().active ? f2LocalTools(host.f2Local, agent) : []),
   ]
 }

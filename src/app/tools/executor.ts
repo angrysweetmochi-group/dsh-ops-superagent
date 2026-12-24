@@ -1,10 +1,13 @@
-/** Executor Session tools: internal ticket coordination + scoped ops-platform-v3, dynamic Hub/machine-auth, and F2-compat Worker tools. */
+/** Executor Session tools: internal ticket coordination + scoped ops-platform-v3, dynamic Hub/machine-auth, F2-compat, and cloud-host local F2 tools. */
+import type { Agent } from '@deepseek-ai/dsh-agent'
 import { z } from 'zod'
 import { liveTicket, type EngineForExecutor, type Ticket } from '../../core/index.ts'
+import type { LocalF2Router } from '../../ops/f2-local.ts'
 import { readResource, type ResourceHost } from '../resources.ts'
 import type { Store } from '../store.ts'
 import { reportRelay, threadFollowedNotice } from '../notices.ts'
 import type { Sessions } from '../sessions.ts'
+import { f2LocalTools } from './f2-local.ts'
 import { opsWorkerTools, type OpsWorkerToolsHost } from './ops-worker.ts'
 import { readTool, tool, type Tool } from './tool.ts'
 
@@ -14,14 +17,18 @@ export interface ExecutorToolsHost {
   readonly sessions: Pick<Sessions, 'relay' | 'notify'>
   readonly resources: ResourceHost
   readonly opsWorker?: OpsWorkerToolsHost
+  readonly f2Local?: LocalF2Router
   sendReplies(): Promise<void>
 }
 
-export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
+export function executorTools(host: ExecutorToolsHost, ticket: Ticket, agent?: Agent): Tool[] {
   const ticketId = ticket.id
   const nativeOpsTools = host.opsWorker ? opsWorkerTools(host.opsWorker, ticket) : []
   const boundLease = host.opsWorker?.leases.getByTicket(ticketId)
   const isKbSummary = boundLease?.workerRole === 'kb_summary' || host.opsWorker?.leases.modeOf(ticketId) === 'kb_summary'
+  const localF2Tools = !isKbSummary && host.f2Local && host.f2Local.entry().active
+    ? f2LocalTools(host.f2Local, agent)
+    : []
   const coordinationTools: Tool[] = [
     readTool(
       'Read one page of a resource of this ticket that the resource parameter lists. Follow next_offset, and next_resource where a page names one.',
@@ -88,5 +95,5 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
       },
     }),
   ]
-  return [...nativeOpsTools, ...coordinationTools]
+  return [...nativeOpsTools, ...localF2Tools, ...coordinationTools]
 }

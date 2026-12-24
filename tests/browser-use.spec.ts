@@ -153,15 +153,15 @@ describe('DSH browser-use integration (Playwright MCP)', () => {
     }
 
     expect(describeWorkerToolActivityPlain('mcp__playwright-mcp__browser_navigate')).toEqual({
-      label: '通过宿主机浏览器打开网页核查信息',
+      label: '通过云端浏览器打开网页核查信息',
       stage: 'waiting_tool',
     })
     expect(describeWorkerToolActivityPlain('mcp__playwright-mcp__browser_take_screenshot')).toEqual({
-      label: '通过宿主机浏览器截取网页画面',
+      label: '通过云端浏览器截取网页画面',
       stage: 'waiting_tool',
     })
     expect(describeWorkerToolActivityPlain('mcp__playwright-mcp__browser_click')).toEqual({
-      label: '通过宿主机浏览器查阅与操作网页',
+      label: '通过云端浏览器查阅与操作网页',
       stage: 'waiting_tool',
     })
     expect(describeWorkerToolActivityPlain('ops_hub_execute', { tool: 'browser.open' })).toEqual({

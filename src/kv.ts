@@ -310,6 +310,12 @@ export interface PersistedWorkerLease {
   status: 'active' | 'paused' | 'stopped' | 'completed' | 'revoked'
   adminOverrideStopped?: boolean
   removedFromOrder?: boolean
+  /** Permanently marks that the work order reached a terminal state (`closed`/`merged`/`cancelled`/`archived`/404) so stopped-lease restart polling never re-queries it. */
+  orderClosed?: boolean
+  /** Explicit flag suppressing periodic stopped-lease restart reconciliation for this lease. */
+  restartCheckSuppressed?: boolean
+  /** Latest M `business_revision` observed for this work order, sent as `since_revision` on lightweight catch-up reads. */
+  lastBusinessRevision?: number
   expiresAt: string
   updatedAt: string
 }
@@ -357,6 +363,7 @@ export const KV = {
     lastSeqByInstance: family<number, [instanceKey: string]>('ops-inst-seq:'),
     holdCheckpointedByInstance: family<string, [instanceKey: string]>('ops-inst-hold-cp:'),
     pendingWorkspaceCleanupByTicket: family<string, [ticketId: string]>('ops-ticket-cleanup:'),
+    pendingSessionArchiveByTicket: family<string, [ticketId: string]>('ops-ticket-archive-session:'),
     taskInboxByInstance: family<PersistedTaskQueueItem[], [instanceKey: string]>('ops-inst-tasks:'),
     earlyTasksByWo: family<PersistedEarlyTaskEvent[], [woKey: string]>('ops-early-tasks:'),
     processedEventsByInstance: family<string[], [instanceKey: string]>('ops-inst-events:'),

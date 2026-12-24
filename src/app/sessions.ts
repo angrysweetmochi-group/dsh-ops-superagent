@@ -3,6 +3,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-cua'
 import type {} from '@deepseek-ai/dsh-user-questions'
+import type { ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
 import type { MessageId } from '@deepseek-ai/dsh-llm'
 import { scopeParentOf } from '@deepseek-ai/dsh-scope'
 import type { SessionId } from '@deepseek-ai/dsh-session'
@@ -28,6 +29,7 @@ import { bundledSkills, scanExternalSkills } from './skill-files.ts'
 import { SKILL_PREFIX, type PromptVersion, type Prompts } from './prompts.ts'
 import type { Store } from './store.ts'
 import { KV } from '../kv.ts'
+import { F2_RENDER_IMAGES_KEY } from './tools/f2-local.ts'
 import type { RegisterTool, Tool } from './tools/tool.ts'
 
 /** Host dependencies used by `Sessions`. */
@@ -57,12 +59,20 @@ export interface SessionsHost {
   onWorkerSessionEvent?: (ticketId: string, sessionId: string, event: SessionUsageEventLike, meta: { subagent: boolean }) => void
   /** Optional observer called when a decorated Agent session is disposed. */
   onWorkerSessionDisposed?: (sessionId: string) => void
+  /** Optional observer called whenever a live Worker agent transitions to `idle` (even after `stopTicket`). */
+  onWorkerAgentIdle?: (ticketId: string) => void | Promise<void>
   /** Optional shared host desktop workstation lock ("唯一工位限制") enforcing single-Worker CUA occupancy. */
   desktopSlot?: DesktopWorkstationLock
   /** Optional extra guard run before acquiring the host desktop lock (e.g. blocks `kb_summary` or paused/revoked leases). */
   canUseDesktopWorkstation?: (ticketId: string, toolName: string) => string | undefined
   /** Optional guard for isolated per-Session browser-use tools (e.g. blocks `kb_summary` or paused/stopped/revoked leases). */
   canUseBrowser?: (ticketId: string, toolName: string) => string | undefined
+  /** Optional guard for cloud-host local F2 tools (`f2_discover` / `f2_call`, e.g. blocks `kb_summary` or paused/stopped/revoked leases). */
+  canUseLocalF2?: (ticketId: string, toolName: string) => string | undefined
+  /** Returns true when legacy direct local PyCCD MCP tools must be suppressed (F2 active or explicitly required/unavailable). */
+  suppressLegacyLocalPyccdMcp?: () => boolean
+  /** Returns true when direct online knowledge MCP tools must be suppressed because online knowledge is explicitly routed via F2. */
+  suppressLegacyOnlineKnowledgeMcp?: () => boolean
 }
 
 /**
@@ -96,6 +106,31 @@ export const DENIED_WORKER_TOOLS: readonly string[] = [
 export const DENIED_ROUTER_TOOLS: readonly string[] = [...COMPUTER_USE_TOOL_NAMES]
 
 const ROUTER_CUA_DENIED = '主控会话（Router）不负责执行宿主机桌面操作，Computer Use 仅向持有唯一工位的工单 Worker 开放。'
+const LEGACY_LOCAL_PYCCD_MCP_DENIED = '已启用或要求云端 F2 统一技能入口，禁止回退旧直连本地 PyCCD MCP 工具，请改用 f2_discover / f2_call（或核查云端 F2 运行件配置）。'
+const LEGACY_ONLINE_KNOWLEDGE_MCP_DENIED = '在线知识库已配置由云端 F2 统一入口承载，禁止重复调用旧直连在线知识库 MCP，请改用 f2_discover / f2_call。'
+
+/** Returns true for cloud-host local F2 unified router tools (`f2_discover`, `f2_call`, or MCP-prefixed equivalents). */
+export function isF2LocalTool(name: string): boolean {
+  const n = name.trim().toLowerCase()
+  return n === 'f2_discover' || n === 'f2_call' || n === 'mcp__f2__f2_discover' || n === 'mcp__f2__f2_call'
+}
+
+/**
+ * Returns true for legacy direct local PyCCD MCP tools (`mcp__pyccd-flow-debugger__*`, `mcp__pyccd__*`),
+ * strictly excluding independent online knowledge MCP (`mcp__pyccd-online-knowledge__*`), T `ops_*`, and `f2_machine_*`.
+ */
+export function isLegacyLocalPyccdMcpTool(name: string): boolean {
+  const n = name.trim().toLowerCase()
+  if (!n.startsWith('mcp__')) return false
+  if (n.startsWith('mcp__pyccd-online-knowledge__') || n.startsWith('mcp__pyccd_online_knowledge__')) return false
+  return n.startsWith('mcp__pyccd-flow-debugger__') || n.startsWith('mcp__pyccd_flow_debugger__') || n.startsWith('mcp__pyccd__')
+}
+
+/** Returns true for direct online PyCCD knowledge MCP tools (`mcp__pyccd-online-knowledge__*`). */
+export function isLegacyOnlineKnowledgeMcpTool(name: string): boolean {
+  const n = name.trim().toLowerCase()
+  return n.startsWith('mcp__pyccd-online-knowledge__') || n.startsWith('mcp__pyccd_online_knowledge__')
+}
 
 /** Filters a denylist down to tools actually present in the parent scope (DSH `restrict` refuses unknown names). */
 export function selectDeniedTools(availableNames: Iterable<string>, denylist: readonly string[]): string[] {
@@ -197,6 +232,7 @@ export class Sessions {
         const ticketId = ticketOfSession(agent.id)
         if (ticketId && binding && !binding.subagent) {
           this.releaseDesktopWorkstation(ticketId, 'inputs', agent)
+          void Promise.resolve(this.host.onWorkerAgentIdle?.(ticketId)).catch(() => {})
         }
       }
     })
@@ -233,6 +269,10 @@ export class Sessions {
   /** Resolves or creates session `id` in workspace `cwd`, initializes its role model, decorates it with prompts/skills/tools, sets `danger-full-access` permissions, and renames it to `title`. */
   async ensure(id: string, cwd: string, title: string, role: 'orchestrator' | 'worker'): Promise<Agent> {
     const ctx = this.ctx
+    const registry = ctx.workspaceRegistry
+    if (registry?.archivedSessionIds?.includes(id as SessionId) && typeof registry.unarchiveSession === 'function') {
+      await registry.unarchiveSession(id as SessionId).catch(() => {})
+    }
     let result = await ctx.sessionController.resolveAgent(id as SessionId)
     if ('error' in result && result.error.code === 'session/not-found') {
       const workspace = await ctx.workspaceRegistry.create(cwd)
@@ -248,6 +288,71 @@ export class Sessions {
     ctx.permissionPresets.set(result.agent.session, 'danger-full-access')
     await ctx.sessionController.rename({ sessionId: id as SessionId, title })
     return result.agent
+  }
+  /**
+   * Archives a finished Worker session via DSH's durable `workspaceRegistry.archiveSession` WITHOUT deleting
+   * any persisted session transcript/logs. Strictly refuses non-worker sessions and the Router (`masterId`).
+   */
+  async archiveWorkerSession(
+    sessionId: string,
+  ): Promise<'archived' | 'already_archived' | 'not_found' | 'active' | 'unsupported'> {
+    if (!sessionId || sessionId === this.host.masterId || !ticketOfSession(sessionId)) {
+      return 'unsupported'
+    }
+    const registry = this.ctx.workspaceRegistry
+    if (!registry || typeof registry.archiveSession !== 'function') {
+      return 'unsupported'
+    }
+    const sid = sessionId as SessionId
+    if (Array.isArray(registry.archivedSessionIds) && registry.archivedSessionIds.includes(sid)) {
+      return 'already_archived'
+    }
+    try {
+      await registry.archiveSession(sid, { stopActivity: false })
+      return 'archived'
+    } catch (error) {
+      const name = error instanceof Error ? error.name : ''
+      const msg = error instanceof Error ? error.message : String(error)
+      if (name === 'WorkspaceUnknownSessionError' || /unknown session|not found/i.test(msg)) {
+        return 'not_found'
+      }
+      if (name === 'WorkspaceActiveSessionError' || /active/i.test(msg)) {
+        return 'active'
+      }
+      throw error
+    }
+  }
+  /** Lists all known unarchived `worker-*` DSH session IDs (never includes Router `masterId`). */
+  async listUnarchivedWorkerSessionIds(): Promise<string[]> {
+    const registry = this.ctx.workspaceRegistry
+    const archived = new Set<string>(
+      Array.isArray(registry?.archivedSessionIds) ? registry.archivedSessionIds.map(String) : [],
+    )
+    const found = new Set<string>()
+    const collect = (rawId: unknown): void => {
+      const id = String(rawId ?? '').trim()
+      if (!id || id === this.host.masterId || !ticketOfSession(id) || archived.has(id)) return
+      found.add(id)
+    }
+    if (this.ctx.sessionPersistence && typeof this.ctx.sessionPersistence.list === 'function') {
+      try {
+        const snapshots = await this.ctx.sessionPersistence.list()
+        for (const snap of snapshots) collect(snap?.header?.id)
+      } catch { /* Fall back to registry & live agents if persistence listing is unavailable. */ }
+    }
+    if (registry && typeof registry.list === 'function') {
+      try {
+        for (const ws of registry.list()) {
+          for (const sid of ws.sessionIds ?? []) collect(sid)
+        }
+      } catch { /* Ignore registry listing errors here. */ }
+    }
+    if (this.ctx.agents && typeof this.ctx.agents.list === 'function') {
+      try {
+        for (const agent of this.ctx.agents.list()) collect(agent?.id)
+      } catch { /* Ignore agent iteration errors here. */ }
+    }
+    return [...found]
   }
   /** Returns whether `sessionId` already holds the message delivered under `requestId`, or `false` if the session does not exist. */
   async holds(sessionId: string, requestId: string): Promise<boolean> {
@@ -298,14 +403,25 @@ export class Sessions {
   mayRead(sessionId: string, revision: number): boolean {
     return revision === this.promptVersion(sessionId).revision || (this.host.store.get(KV.sessions.prompts(sessionId)) ?? []).includes(revision)
   }
-  /** Returns a tool registrar for `agent` that renders tool output as JSON text and attaches `output.image` as an image when present. */
+  /** Returns a tool registrar for `agent` that renders tool output as JSON text and attaches `output.image` / F2 image blocks when present. */
   private registerTool(agent: Agent, binding: SessionBinding): RegisterTool {
     return (name, description, schema, execute) => {
       binding.disposers.push(agent.ctx.tools.register({ name, description, parameters: z.toJSONSchema(schema),
         output: { schema: { type: 'object', additionalProperties: true }, render: (_args, value) => {
-          const text = { type: 'text' as const, text: JSON.stringify(value) }
-          const image = value && typeof value === 'object' && 'image' in value ? (value as { image: never }).image : undefined
-          return image ? [text, { type: 'image' as const, attachment: image }] : [text]
+          const image = value && typeof value === 'object' && 'image' in value ? (value as unknown as { image: ImageAttachmentRef }).image : undefined
+          const extraImages = value && typeof value === 'object' && F2_RENDER_IMAGES_KEY in value
+            ? (value as Record<string, unknown>)[F2_RENDER_IMAGES_KEY] as ImageAttachmentRef[] | undefined
+            : undefined
+          const textValue = extraImages && value && typeof value === 'object' && !Array.isArray(value)
+            ? Object.fromEntries(Object.entries(value as Record<string, unknown>).filter(([k]) => k !== F2_RENDER_IMAGES_KEY))
+            : value
+          const text = { type: 'text' as const, text: JSON.stringify(textValue) }
+          const parts: Array<{ type: 'text'; text: string } | { type: 'image'; attachment: ImageAttachmentRef }> = [text]
+          if (image) parts.push({ type: 'image' as const, attachment: image })
+          if (Array.isArray(extraImages)) {
+            for (const ref of extraImages) parts.push({ type: 'image' as const, attachment: ref })
+          }
+          return parts
         } },
         execute: (args, execution) => execute(schema.parse(args), execution.signal) }))
     }
@@ -361,10 +477,15 @@ export class Sessions {
       // Main Router session keeps full local chat, pwsh/bash, fs write/edit, subagent, and external MCP/Skill installation,
       // while Computer Use (`cua` / `cua_run_code` / `mcp__*cua*`) is strictly denied on Router.
       const parent = scopeParentOf(agent)
-      const deny = DENIED_ROUTER_TOOLS.filter(name => agent.ctx.tools.get(name, parent))
+      const deny = [
+        ...DENIED_ROUTER_TOOLS.filter(name => agent.ctx.tools.get(name, parent)),
+        ...this.suppressedLegacyMcpNames(agent, parent),
+      ]
       if (deny.length) binding.disposers.push(agent.ctx.tools.restrict({ deny }))
       binding.disposers.push(agent.ctx.tools.guard(execution => {
         if (isComputerUseTool(execution.name)) return ROUTER_CUA_DENIED
+        const legacyDenial = this.legacyMcpDenial(execution.name)
+        if (legacyDenial) return legacyDenial
         return noWait(execution, () => this.routed(agent))
       }))
     } else {
@@ -391,16 +512,48 @@ export class Sessions {
    * (see the executor). Read inherited tools through the parent scope, which includes the preset's tools. The global view
    * misses preset tools; the agent's own view also includes local tools such as subagent, which restrict refuses to name.
    */
+  private suppressedLegacyMcpNames(agent: Agent, parent: ReturnType<typeof scopeParentOf>): string[] {
+    const suppressPyccd = this.host.suppressLegacyLocalPyccdMcp?.() === true
+    const suppressKb = this.host.suppressLegacyOnlineKnowledgeMcp?.() === true
+    if (!suppressPyccd && !suppressKb) return []
+    const getAll = agent.ctx.tools.getAll
+    if (typeof getAll !== 'function') return []
+    const names: string[] = []
+    for (const def of getAll.call(agent.ctx.tools, parent)) {
+      const name = def?.name
+      if (!name) continue
+      if (suppressPyccd && isLegacyLocalPyccdMcpTool(name)) names.push(name)
+      else if (suppressKb && isLegacyOnlineKnowledgeMcpTool(name)) names.push(name)
+    }
+    return names
+  }
+  private legacyMcpDenial(toolName: string): string | undefined {
+    if (this.host.suppressLegacyLocalPyccdMcp?.() && isLegacyLocalPyccdMcpTool(toolName)) {
+      return LEGACY_LOCAL_PYCCD_MCP_DENIED
+    }
+    if (this.host.suppressLegacyOnlineKnowledgeMcp?.() && isLegacyOnlineKnowledgeMcpTool(toolName)) {
+      return LEGACY_ONLINE_KNOWLEDGE_MCP_DENIED
+    }
+    return undefined
+  }
   private workOnly(agent: Agent, ticketId: string, isSubagent = false): (() => void)[] {
     const store = this.host.store
     const parent = scopeParentOf(agent)
-    const deny = DENIED_WORKER_TOOLS.filter(name => agent.ctx.tools.get(name, parent))
+    const deny = [
+      ...DENIED_WORKER_TOOLS.filter(name => agent.ctx.tools.get(name, parent)),
+      ...this.suppressedLegacyMcpNames(agent, parent),
+    ]
     const disposers: (() => void)[] = []
     if (deny.length) disposers.push(agent.ctx.tools.restrict({ deny }))
     disposers.push(agent.ctx.tools.guard(execution => {
       const current = store.tickets.get(ticketId)
       if (!current || !liveTicket(current)) return 'Ticket ended; new work needs a new authorized ticket'
-      if (isComputerUseTool(execution.name)) {
+      const legacyDenial = this.legacyMcpDenial(execution.name)
+      if (legacyDenial) return legacyDenial
+      if (isF2LocalTool(execution.name)) {
+        const f2Denial = this.host.canUseLocalF2?.(ticketId, execution.name)
+        if (f2Denial) return f2Denial
+      } else if (isComputerUseTool(execution.name)) {
         const policyDenial = this.host.canUseDesktopWorkstation?.(ticketId, execution.name)
         if (policyDenial) return policyDenial
         const workOrderId = current.execution?.name || current.title || ticketId

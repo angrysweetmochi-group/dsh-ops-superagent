@@ -25,7 +25,7 @@ import {
   type Trigger,
 } from '../core/index.ts'
 import type { Store } from '../app/store.ts'
-import { workerSessionId } from '../executor/dsh.ts'
+import { ticketOfSession, workerSessionId } from '../executor/dsh.ts'
 import { resolveWorkOrderFolderName } from '../infra/environment.ts'
 import { KV, type PersistedEarlyTaskEvent, type PersistedMachineHold, type PersistedPendingControlAck, type PersistedWorkerLease } from '../kv.ts'
 import {
@@ -35,6 +35,7 @@ import {
   type ControlStateWorkerHold,
   type EnvScope,
   type OpsApiClient,
+  type OpsArchiveNotifyItem,
   type OpsSteerAbsorbedInfo,
   type WorkerActivityState,
 } from '../ops/client.ts'
@@ -71,16 +72,103 @@ export const OpsSourceConfigSchema = z.object({
   pollSeconds: z.number().int().min(5).max(300).default(15),
   controlPollSeconds: z.number().int().min(2).max(60).default(5),
   cleanupWorkspaceOnClose: z.boolean().default(true),
+  notifyArchiveDm: z.boolean().default(true),
+  archiveNotifyRecipient: z.string().trim().max(120).default(''),
 }).strict()
 
-export type OpsSourceConfig = z.infer<typeof OpsSourceConfigSchema>
+export type OpsSourceConfig = Omit<z.infer<typeof OpsSourceConfigSchema>, 'notifyArchiveDm' | 'archiveNotifyRecipient'> & {
+  notifyArchiveDm?: boolean
+  archiveNotifyRecipient?: string
+}
 
 const HEARTBEAT_INTERVAL_MS = 45_000
+const WORKER_SSE_FALLBACK_SYNC_INTERVAL_MS = 10 * 60_000
+const WORKER_SSE_FALLBACK_JITTER_MAX_MS = 120_000
+const POOL_SSE_FALLBACK_INTERVAL_MS = 5 * 60_000
+const SESSION_ARCHIVE_RECONCILE_INTERVAL_MS = 60 * 60 * 1000
+const SESSION_ARCHIVE_INITIAL_DELAY_MS = 60_000
+const SESSION_ARCHIVE_GRACE_PERIOD_MS = 10 * 60_000
 const AUTO_PROGRESS_FIRST_SILENCE_MS = 90_000
 const AUTO_PROGRESS_REPEAT_SILENCE_MS = 120_000
 const AUTO_PROGRESS_LONG_STEP_MS = 90_000
 const BUSY_RETRY_DELAYS_MS = [5_000, 10_000, 20_000] as const
 const MAX_BUSY_RETRY_ATTEMPTS = 6
+
+const TERMINAL_WORK_ORDER_STATES = new Set(['closed', 'merged', 'cancelled', 'canceled', 'archived'])
+
+/** Returns true ONLY when a work-order overview/detail payload explicitly indicates a closed/merged/cancelled/archived terminal state. */
+export function isTerminalWorkOrderState(raw: Record<string, unknown> | undefined | null): boolean {
+  if (!raw || typeof raw !== 'object') return false
+  const wo = (raw.work_order && typeof raw.work_order === 'object' ? raw.work_order : raw) as Record<string, unknown>
+  const status = String(wo.status ?? raw.status ?? '').trim().toLowerCase()
+  const stage = String(wo.stage ?? raw.stage ?? '').trim().toLowerCase()
+  if (TERMINAL_WORK_ORDER_STATES.has(status) || TERMINAL_WORK_ORDER_STATES.has(stage)) return true
+  const closedAt = String(wo.closed_at ?? raw.closed_at ?? '').trim()
+  const mergedAt = String(wo.merged_at ?? raw.merged_at ?? '').trim()
+  const archivedAt = String(wo.archived_at ?? raw.archived_at ?? '').trim()
+  return Boolean(closedAt || mergedAt || archivedAt)
+}
+
+export type WorkerArchiveNotifySource = 'closure' | 'post_turn_idle' | 'hourly_reconcile'
+
+function formatArchiveReasonPlain(reason: string): string {
+  switch (reason) {
+    case 'work_order_archived':
+      return '服务器结案归档完成'
+    case 'reconcile_order_archived':
+      return '服务端工单已结案/归档'
+    case 'reconcile_order_missing':
+      return '服务端工单已不存在（404）'
+    case 'reconcile_orphan_ended_worker':
+      return '本地历史已结束会话整理'
+    default:
+      return reason || '工单已结案归档'
+  }
+}
+
+function formatArchiveSourcePlain(source: WorkerArchiveNotifySource): string {
+  if (source === 'closure') return '服务器结案同步归档'
+  if (source === 'post_turn_idle') return '结案总结轮次结束后自动归档'
+  return '每小时进行中工单温和对账'
+}
+
+/** Formats a clear plain-Chinese Mattermost DM notification summarizing newly archived cloud Worker sessions. */
+export function formatWorkerArchiveDmNotification(
+  source: WorkerArchiveNotifySource,
+  items: readonly OpsArchiveNotifyItem[],
+): { title: string; text: string } {
+  const sourceLabel = formatArchiveSourcePlain(source)
+  if (items.length === 1) {
+    const it = items[0]!
+    const woLabel = it.work_order_id
+      ? `${it.work_order_id}${it.title && it.title !== it.work_order_id ? `「${it.title}」` : ''}`
+      : `未关联工单（${it.session_id}）`
+    const title = `【云端 Worker 会话已归档】${woLabel}`
+    const text = [
+      title,
+      `- 归档来源：${sourceLabel}`,
+      `- 归档原因：${formatArchiveReasonPlain(it.reason)}`,
+      `- 已封存会话：\`${it.session_id}\``,
+      '- 说明：云端历史会话数据已完整保留未删除，仅从活跃会话列表移入归档区；若后续重开工单将自动恢复。',
+    ].join('\n')
+    return { title, text }
+  }
+  const title = `【云端 Worker 会话已归档】本次共归档 ${items.length} 个 Worker 会话（${sourceLabel}）`
+  const maxLines = 20
+  const lines = [title]
+  for (let i = 0; i < Math.min(items.length, maxLines); i++) {
+    const it = items[i]!
+    const woLabel = it.work_order_id
+      ? `${it.work_order_id}${it.title && it.title !== it.work_order_id ? `「${it.title}」` : ''}`
+      : '未关联工单'
+    lines.push(`${i + 1}. ${woLabel} — ${formatArchiveReasonPlain(it.reason)}（会话 \`${it.session_id}\`）`)
+  }
+  if (items.length > maxLines) {
+    lines.push(`……等共 ${items.length} 个 Worker 会话`)
+  }
+  lines.push('说明：云端历史会话数据已完整保留未删除，仅从活跃会话列表移入归档区；若后续重开工单将自动恢复。')
+  return { title, text: lines.join('\n') }
+}
 
 const BOOKKEEPING_TOOLS = new Set([
   'orchestrator_report',
@@ -124,6 +212,12 @@ export function describeWorkerToolActivityPlain(
   if (name.startsWith('ops_checklist_item') || name.startsWith('ops_plan_item') || name === 'ops_update_summary') {
     return { label: '更新工单排查清单和处理计划', stage: 'working' }
   }
+  if (name === 'f2_discover' || name === 'mcp__f2__f2_discover') {
+    return { label: '查看云端本机软件与技能目录', stage: 'working' }
+  }
+  if (name === 'f2_call' || name === 'mcp__f2__f2_call') {
+    return { label: '通过云端本机专用软件工具执行查询与诊断', stage: 'waiting_tool' }
+  }
   if (
     name === 'ops_list_order_machines'
     || name === 'ops_hub_catalog'
@@ -157,19 +251,19 @@ export function describeWorkerToolActivityPlain(
     return null
   }
   if (name === 'cua_reset') {
-    return { label: '重置本机桌面自动化环境', stage: 'working' }
+    return { label: '重置云端桌面自动化环境', stage: 'working' }
   }
   if (name === 'cua' || name === 'cua_run_code' || name.startsWith('cua_') || (name.startsWith('mcp__') && name.includes('cua'))) {
-    return { label: '在宿主机桌面界面查看并操作软件', stage: 'waiting_tool' }
+    return { label: '在云端桌面界面查看并操作软件', stage: 'waiting_tool' }
   }
   if (
     name.startsWith('mcp__playwright-mcp__')
     || name.startsWith('mcp__chrome-devtools-mcp__')
     || (name.startsWith('mcp__') && (name.includes('playwright') || name.includes('browser-use') || name.includes('browser_use')))
   ) {
-    if (name.includes('screenshot')) return { label: '通过宿主机浏览器截取网页画面', stage: 'waiting_tool' }
-    if (name.includes('navigate')) return { label: '通过宿主机浏览器打开网页核查信息', stage: 'waiting_tool' }
-    return { label: '通过宿主机浏览器查阅与操作网页', stage: 'waiting_tool' }
+    if (name.includes('screenshot')) return { label: '通过云端浏览器截取网页画面', stage: 'waiting_tool' }
+    if (name.includes('navigate')) return { label: '通过云端浏览器打开网页核查信息', stage: 'waiting_tool' }
+    return { label: '通过云端浏览器查阅与操作网页', stage: 'waiting_tool' }
   }
   if (name.includes('knowledge') || name === 'skill_search' || name === 'skill_read' || name === 'skill_list') {
     return { label: '查阅 PyCCD 知识库核对软件功能', stage: 'working' }
@@ -178,13 +272,13 @@ export function describeWorkerToolActivityPlain(
     return { label: '核对 PyCCD 流程图与节点配置', stage: 'working' }
   }
   if (name === 'pwsh' || name === 'bash' || name === 'shell' || name === 'run_command') {
-    return { label: '在本机分析现场日志与图像数据', stage: 'working' }
+    return { label: '在云端分析现场日志与图像数据', stage: 'working' }
   }
   if (name === 'subagent' || name === 'delegation') {
     return { label: '并行深入分析现场数据', stage: 'working' }
   }
   if (name.includes('read') || name.includes('search') || name.includes('grep') || name.includes('list') || name.includes('glob')) {
-    return { label: '查阅本地文件与数据', stage: 'working' }
+    return { label: '查阅云端工作区文件与数据', stage: 'working' }
   }
   return { label: '继续核查当前问题', stage: 'working' }
 }
@@ -497,9 +591,41 @@ export interface OpsControllerHost {
   autoProgressFirstSilenceMs?: number
   /** Optional silence threshold (ms) between subsequent host auto progress replies during a long turn (default 120s). */
   autoProgressRepeatSilenceMs?: number
+  /** Optional hook to archive a finished Worker DSH session (preserves transcript/logs; never archives Router). */
+  archiveWorkerSession?: (sessionId: string) => Promise<'archived' | 'already_archived' | 'not_found' | 'active' | 'unsupported'>
+  /** Optional hook returning all currently unarchived `worker-*` DSH session IDs. */
+  listUnarchivedWorkerSessions?: () => Promise<string[]>
+  /** Optional interval (ms) between gentle hourly Worker session archive reconciliations (default 1 hour). */
+  archiveReconcileIntervalMs?: number
+  /** Optional grace period (ms) before archiving a session missing from pool without an explicit closure marker (default 10 min). */
+  archiveSessionGraceMs?: number
+  /** Optional safety-net interval (ms) for active Worker lightweight `work.detail` catch-up while its SSE stream is healthy (default 10 min). */
+  workerSseFallbackIntervalMs?: number
+  /** Optional maximum random per-Worker jitter (ms) added to the SSE-online fallback interval to prevent synchronized spikes (default 2 min). */
+  workerSseFallbackJitterMaxMs?: number
+  /** Optional safety-net interval (ms) for `autoClaimPool` while the controller SSE stream is healthy (default 5 min). */
+  poolSseFallbackIntervalMs?: number
+  /** Optional observer called whenever one or more Worker sessions are newly archived (e.g. to record in Router context). */
+  onWorkerSessionsArchived?: (info: {
+    source: WorkerArchiveNotifySource
+    requestId: string
+    title: string
+    text: string
+    items: OpsArchiveNotifyItem[]
+  }) => void
   /** Optional clock provider for deterministic tests (defaults to `Date.now`). */
   nowMs?: () => number
   logger?: { info(msg: string, ...args: unknown[]): void; warn(msg: string, ...args: unknown[]): void }
+}
+
+export interface SessionArchiveReconcileResult {
+  checked: number
+  archived: number
+  deferred: number
+  skippedActive: number
+  skippedPendingKb: number
+  skippedGrace: number
+  aborted?: string
 }
 
 export interface MasterCatchupResult {
@@ -548,8 +674,17 @@ export class OpsWorkOrderController {
   private readonly tokenFlushTimers = new Map<string, ReturnType<typeof setTimeout>>()
   private readonly turnProgress = new Map<string, ActiveTurnProgressState>()
   private masterCatchupInFlight?: Promise<MasterCatchupResult>
+  private sessionArchiveReconcileInFlight?: Promise<SessionArchiveReconcileResult>
   private masterCatchupNeedsRescan = false
   private masterCatchupStalledUntil = 0
+  private controllerSseConnected = false
+  private readonly workerSseConnected = new Map<string, boolean>()
+  private initialPoolSynced = false
+  private initialStoppedReconciled = false
+  private readonly initialWorkerSynced = new Set<string>()
+  private lastPoolFallbackMs = 0
+  private readonly lastWorkerFallbackSyncMs = new Map<string, number>()
+  private readonly workerFallbackJitterMs = new Map<string, number>()
   private migratedLegacyOnce = false
   private readonly ignoredRestartRuns = new Set<string>()
   private tOutage: { since: string; error: string } | null = null
@@ -1786,6 +1921,7 @@ export class OpsWorkOrderController {
 
     const existingTicketId = existingLease?.ticketId || (!explicitTarget ? this.host.leases.ticketIdFor(woId) : undefined)
     if (existingTicketId && !opts.preDispatchedLease) {
+      this.host.store.delete(KV.ops.pendingSessionArchiveByTicket(existingTicketId))
       const priorLease = existingLease ?? this.host.leases.getByTicket(existingTicketId)
       if (
         priorLease
@@ -1943,11 +2079,29 @@ export class OpsWorkOrderController {
       let resolvedFolderKey = String(opts.folderKey ?? '').trim()
       if (lease.workerToken) {
         try {
-          const initDetail = await this.host.leases.clientForInstance(instKey).getWorkOrder(woId, 0, opts.signal)
+          const initDetail = await this.host.leases.clientForInstance(instKey).getWorkOrder(
+            woId,
+            {
+              after_seq: 0,
+              include_messages: true,
+              include_files: false,
+              include_events: false,
+              include_checklist: false,
+              include_plan: false,
+              include_merged: false,
+              include_runs: false,
+              lite: true,
+            },
+            opts.signal,
+          )
           const initWo = (initDetail.work_order && typeof initDetail.work_order === 'object' ? initDetail.work_order : initDetail) as Record<string, unknown>
           const serverFolderKey = String(initWo.folder_key ?? initDetail.folder_key ?? '').trim()
           if (serverFolderKey) resolvedFolderKey = serverFolderKey
-          const initLatestSeq = Number(initWo.latest_seq ?? initDetail.latest_seq ?? 0)
+          const initBizRev = Number(initWo.business_revision ?? initDetail.business_revision)
+          if (Number.isFinite(initBizRev) && initBizRev >= 0) {
+            this.host.leases.updateControlStateByKey(instKey, { lastBusinessRevision: Math.trunc(initBizRev) })
+          }
+          const initLatestSeq = Number(initWo.latest_message_seq ?? initWo.latest_seq ?? initDetail.latest_message_seq ?? initDetail.latest_seq ?? 0)
           const initMsgs = Array.isArray(initWo.messages)
             ? (initWo.messages as Array<Record<string, unknown>>)
             : Array.isArray(initDetail.messages)
@@ -1957,6 +2111,8 @@ export class OpsWorkOrderController {
             ? Math.trunc(initLatestSeq)
             : initMsgs.reduce((acc, m) => Math.max(acc, Number(m.seq ?? 0) || 0), 0)
           if (initMaxSeq > 0) this.setLastSeq(instKey, woId, initMaxSeq)
+          this.initialWorkerSynced.add(instKey)
+          this.lastWorkerFallbackSyncMs.set(instKey, this.nowTimestampMs())
         } catch { /* Initial cursor defaults to 0 and folder falls back to opts.folderKey / woId. */ }
       }
 
@@ -2698,82 +2854,121 @@ export class OpsWorkOrderController {
       }
     }
     const catchup = await this.reconcileMasterPendingTasks(signal, { fromZero: true }).catch(() => ({ pages: 0, fetched: 0, merged: 0, dispatched: 0 }))
+    if (cfg.autoClaimPool) {
+      await this.claimOpenPoolOrders(signal).catch(() => 0)
+    }
+    await this.reconcileAllStoppedLeases(signal).catch(() => {})
     return { checked, terminated, caughtUp: catchup.merged, adopted: adoption.adopted.length }
   }
 
+  /** Tracks live health of the organization controller T SSE stream (`watchControllerEvents`). */
+  setControllerSseConnected(connected: boolean): void {
+    this.controllerSseConnected = connected
+    if (connected && this.lastPoolFallbackMs === 0) {
+      this.lastPoolFallbackMs = this.nowTimestampMs()
+    }
+  }
+
+  /** Returns true while the organization controller T SSE stream is connected and healthy. */
+  isControllerSseConnected(): boolean {
+    return this.controllerSseConnected
+  }
+
+  /** Tracks live health of one independent Worker T SSE stream (`watchWorkerEventStreams`). */
+  setWorkerSseConnected(instanceKey: string, connected: boolean): void {
+    if (connected) {
+      this.workerSseConnected.set(instanceKey, true)
+      if (!this.lastWorkerFallbackSyncMs.has(instanceKey)) {
+        this.lastWorkerFallbackSyncMs.set(instanceKey, this.nowTimestampMs())
+      }
+    } else {
+      this.workerSseConnected.delete(instanceKey)
+    }
+  }
+
+  /** Returns true while `instanceKey`'s dedicated Worker T SSE stream is connected and healthy. */
+  isWorkerSseConnected(instanceKey: string): boolean {
+    return this.workerSseConnected.get(instanceKey) === true
+  }
+
+  /** Returns true once `instanceKey` has completed at least one initial lightweight work-order catch-up sync in this process. */
+  hasInitialWorkerSynced(instanceKey: string): boolean {
+    return this.initialWorkerSynced.has(instanceKey)
+  }
+
   /**
-   * Periodic sync pass (100% routed via Agent Center T):
-   * 1) Runs safe legacy cache migration & legacy-to-T lease adoption once.
-   * 2) If `autoClaimPool` is enabled, discovers open work orders in T `GET /org/work-orders/pool` matching `envScope`.
-   * 3) For EVERY active Worker instance independently, pulls incremental messages (`after_seq`) and reconciles pending ops/proposals.
-   * 4) Reconciles restart-eligible stopped/revoked instances against remote runs.
+   * Durably marks every persisted lease for `woId` in `envScope` as terminal (`orderClosed` + `restartCheckSuppressed`),
+   * permanently removing closed/merged/cancelled/archived/404 work orders from `listRestartEligible()`.
    */
-  async syncOnce(signal?: AbortSignal): Promise<{ dispatched: number; messages: number }> {
+  markOrderClosed(woId: string, envScope: EnvScope = this.envScope()): number {
+    let marked = 0
+    for (const row of this.host.leases.listByWo(woId, envScope)) {
+      if (row.orderClosed && row.restartCheckSuppressed) continue
+      const updated = this.host.leases.updateControlStateByKey(leaseKeyOf(row), {
+        orderClosed: true,
+        restartCheckSuppressed: true,
+      })
+      if (updated) marked++
+    }
+    return marked
+  }
+
+  private jitterMsForInstance(instanceKey: string): number {
+    let jitter = this.workerFallbackJitterMs.get(instanceKey)
+    if (jitter === undefined) {
+      const maxJitter = Math.max(0, this.host.workerSseFallbackJitterMaxMs ?? WORKER_SSE_FALLBACK_JITTER_MAX_MS)
+      jitter = maxJitter > 0 ? Math.floor(Math.random() * maxJitter) : 0
+      this.workerFallbackJitterMs.set(instanceKey, jitter)
+    }
+    return jitter
+  }
+
+  private async claimOpenPoolOrders(signal?: AbortSignal): Promise<number> {
     const client = this.host.masterClient()
     const cfg = this.host.config()
-    if (!client || !cfg) return { dispatched: 0, messages: 0 }
-
-    await this.ensureLegacyMigrationOnce(signal)
-
+    if (!client || !cfg || !cfg.autoClaimPool) return 0
     let dispatched = 0
-    let messages = 0
-
-    if (cfg.autoClaimPool) {
-      const pool = await client.listPool({ stage: 'all' }, signal)
-      this.clearTOutage()
-      const wantDemo = cfg.envScope === 'demo'
-      const poolRows = Array.isArray(pool.work_orders) ? pool.work_orders : (pool.items ?? [])
-      for (const item of poolRows) {
-        const woId = String(item.work_order_id ?? '').trim()
-        if (!woId) continue
-        const itemScope = String(item.env_scope ?? '').trim().toLowerCase()
-        if (itemScope ? itemScope !== cfg.envScope : Boolean(item.is_demo) !== wantDemo) continue
-        if (isPlatformBugOrder(item)) continue
-        const status = String(item.status ?? '').trim().toLowerCase()
-        const stage = String(item.stage ?? '').trim().toLowerCase()
-        if (status === 'closed' || status === 'merged' || status === 'cancelled' || stage === 'closed' || stage === 'merged') continue
-        if (this.host.leases.listByWo(woId, cfg.envScope).length > 0) continue
-        const title = String(item.issue_title ?? woId).trim()
-        try {
-          const res = await this.ensureDispatchedWorkOrder(
-            woId,
-            title,
-            buildInitialIntakePrompt(woId, title),
-            { folderKey: String(item.folder_key ?? '').trim() || undefined, signal },
-          )
-          if (res.created) dispatched++
-        } catch (error) {
-          if (
-            error instanceof OpsApiError
-            && (error.status === 400 || error.status === 403 || error.status === 404 || error.status === 409 || error.code === 'platform_bug_bot_forbidden')
-          ) {
-            this.host.logger?.warn('Skipped open-pool work order %s (%d %s): %s', woId, error.status, error.code, error.rawMessage)
-            continue
-          }
-          throw error
+    const pool = await client.listPool({ stage: 'active' }, signal)
+    this.clearTOutage()
+    this.initialPoolSynced = true
+    this.lastPoolFallbackMs = this.nowTimestampMs()
+    const wantDemo = cfg.envScope === 'demo'
+    const poolRows = Array.isArray(pool.work_orders) ? pool.work_orders : (pool.items ?? [])
+    for (const item of poolRows) {
+      const woId = String(item.work_order_id ?? '').trim()
+      if (!woId) continue
+      const itemScope = String(item.env_scope ?? '').trim().toLowerCase()
+      if (itemScope ? itemScope !== cfg.envScope : Boolean(item.is_demo) !== wantDemo) continue
+      if (isPlatformBugOrder(item)) continue
+      if (isTerminalWorkOrderState(item)) continue
+      if (this.host.leases.listByWo(woId, cfg.envScope).length > 0) continue
+      const title = String(item.issue_title ?? woId).trim()
+      try {
+        const res = await this.ensureDispatchedWorkOrder(
+          woId,
+          title,
+          buildInitialIntakePrompt(woId, title),
+          { folderKey: String(item.folder_key ?? '').trim() || undefined, signal },
+        )
+        if (res.created) dispatched++
+      } catch (error) {
+        if (
+          error instanceof OpsApiError
+          && (error.status === 400 || error.status === 403 || error.status === 404 || error.status === 409 || error.code === 'platform_bug_bot_forbidden')
+        ) {
+          this.host.logger?.warn('Skipped open-pool work order %s (%d %s): %s', woId, error.status, error.code, error.rawMessage)
+          continue
         }
+        throw error
       }
     }
+    return dispatched
+  }
 
-    for (const lease of this.host.leases.listActive(cfg.envScope)) {
-      if (lease.workerRole === 'kb_summary') continue
-      const instKey = leaseKeyOf(lease)
-      const bindingReady = isLeaseBindingReady(lease)
-      if (lease.protocolMode === 'v1.1' && bindingReady) {
-        // Wake & drain ready tasks FIRST so pending control ACKs or pending operation receipts NEVER delay or block Agent wake!
-        await this.drainEarlyTasksForInstance(instKey, signal).catch(() => {})
-        await this.retryPendingControlAcks(instKey, signal).catch(() => {})
-        await this.workerMcp.reconcilePendingOperations(instKey, signal).catch(() => {})
-      } else if (lease.protocolMode !== 'v1.1') {
-        await this.workerMcp.reconcilePendingLocalUploadProposals(instKey, signal).catch(() => {})
-      }
-      if (lease.status === 'active') {
-        messages += await this.syncWorkOrderMessagesAndHold(lease, signal).catch(() => 0)
-      }
-    }
-
-    await this.reconcileMasterPendingTasks(signal, { fromZero: false }).catch(() => {})
-
+  private async reconcileAllStoppedLeases(signal?: AbortSignal): Promise<void> {
+    const cfg = this.host.config()
+    if (!cfg) return
+    this.initialStoppedReconciled = true
     for (const stoppedLease of this.host.leases.listRestartEligible(cfg.envScope)) {
       try {
         await this.reconcileStoppedLeaseRestart(stoppedLease, signal)
@@ -2790,6 +2985,82 @@ export class OpsWorkOrderController {
         }
         throw error
       }
+    }
+  }
+
+  /**
+   * Periodic sync pass (100% routed via Agent Center T, SSE-first zero idle polling):
+   * 1) Runs safe legacy cache migration & legacy-to-T lease adoption once.
+   * 2) When `autoClaimPool` is enabled, polls open active orders ONLY on startup, when controller SSE is offline,
+   *    or after the low-frequency safety-net interval (`>= 5m`).
+   * 3) For active Workers, drains local/T pending queues first; skips `work.detail` completely while that Worker's
+   *    independent T SSE stream is healthy (only running lightweight catch-up on startup, SSE reconnect, offline SSE,
+   *    or after `>= 10m + per-Worker jitter`).
+   * 4) Reconciles non-closed stopped leases ONLY on startup, SSE reconnect, or when controller SSE is offline
+   *    (terminal/404 orders are permanently marked `orderClosed` so they are never polled again).
+   */
+  async syncOnce(
+    signal?: AbortSignal,
+    opts?: { forcePool?: boolean; forceWorkerSync?: boolean; forceStoppedCheck?: boolean },
+  ): Promise<{ dispatched: number; messages: number }> {
+    const client = this.host.masterClient()
+    const cfg = this.host.config()
+    if (!client || !cfg) return { dispatched: 0, messages: 0 }
+
+    await this.ensureLegacyMigrationOnce(signal)
+
+    const nowMs = this.nowTimestampMs()
+    const poolFallbackMs = this.host.poolSseFallbackIntervalMs ?? POOL_SSE_FALLBACK_INTERVAL_MS
+    const workerFallbackMs = this.host.workerSseFallbackIntervalMs ?? WORKER_SSE_FALLBACK_SYNC_INTERVAL_MS
+
+    let dispatched = 0
+    let messages = 0
+
+    if (cfg.autoClaimPool) {
+      const shouldPollPool = Boolean(opts?.forcePool)
+        || !this.controllerSseConnected
+        || !this.initialPoolSynced
+        || (nowMs - this.lastPoolFallbackMs >= poolFallbackMs)
+      if (shouldPollPool) {
+        dispatched += await this.claimOpenPoolOrders(signal)
+      }
+    }
+
+    for (const lease of this.host.leases.listActive(cfg.envScope)) {
+      if (lease.workerRole === 'kb_summary') continue
+      const instKey = leaseKeyOf(lease)
+      const bindingReady = isLeaseBindingReady(lease)
+      if (lease.protocolMode === 'v1.1' && bindingReady) {
+        // Wake & drain ready tasks FIRST so pending control ACKs or pending operation receipts NEVER delay or block Agent wake!
+        await this.drainEarlyTasksForInstance(instKey, signal).catch(() => {})
+        await this.retryPendingControlAcks(instKey, signal).catch(() => {})
+        await this.workerMcp.reconcilePendingOperations(instKey, signal).catch(() => {})
+      } else if (lease.protocolMode !== 'v1.1') {
+        await this.workerMcp.reconcilePendingLocalUploadProposals(instKey, signal).catch(() => {})
+      }
+      if (lease.status === 'active') {
+        const sseHealthy = this.isWorkerSseConnected(instKey)
+        const lastWorkerSync = this.lastWorkerFallbackSyncMs.get(instKey) ?? 0
+        const workerFallbackDue = nowMs - lastWorkerSync >= workerFallbackMs + this.jitterMsForInstance(instKey)
+        const shouldSyncWorker = Boolean(opts?.forceWorkerSync)
+          || !sseHealthy
+          || !this.initialWorkerSynced.has(instKey)
+          || workerFallbackDue
+        if (shouldSyncWorker) {
+          messages += await this.syncWorkOrderMessagesAndHold(lease, signal).catch(() => 0)
+        }
+      }
+    }
+
+    if (!this.controllerSseConnected || this.masterCatchupNeedsRescan) {
+      await this.reconcileMasterPendingTasks(signal, { fromZero: false }).catch(() => {})
+    }
+
+    const shouldCheckStopped = Boolean(opts?.forceStoppedCheck)
+      || !this.controllerSseConnected
+      || !this.initialStoppedReconciled
+    if (shouldCheckStopped) {
+      await this.reconcileAllStoppedLeases(signal)
     }
     return { dispatched, messages }
   }
@@ -3104,21 +3375,40 @@ export class OpsWorkOrderController {
     lease: PersistedWorkerLease,
     signal?: AbortSignal,
   ): Promise<void> {
+    if (lease.orderClosed || lease.restartCheckSuppressed) return
     const { woId, runId: stoppedRunId, workerActorId, workerSuffix, roundNo: lastRoundNo } = lease
     const client = this.host.masterClient()
     if (!client) return
     let detail: Record<string, unknown>
     try {
-      detail = await client.getWorkOrder(woId, 0, signal)
+      detail = await client.getWorkOrder(
+        woId,
+        {
+          after_seq: 0,
+          include_messages: false,
+          include_files: false,
+          include_events: false,
+          include_checklist: false,
+          include_plan: false,
+          include_merged: false,
+          include_runs: true,
+          lite: true,
+        },
+        signal,
+      )
     } catch (error) {
-      if (error instanceof OpsApiError && error.status === 403 && error.code === 'agent_must_reinvite') {
+      if (error instanceof OpsApiError && error.status === 404) {
+        this.markOrderClosed(woId, lease.envScope ?? this.envScope())
+      } else if (error instanceof OpsApiError && error.status === 403 && error.code === 'agent_must_reinvite') {
         this.host.leases.updateControlStateByKey(leaseKeyOf(lease), { status: 'revoked', removedFromOrder: true, workerToken: '' })
       }
       return
     }
     const wo = (detail.work_order && typeof detail.work_order === 'object' ? detail.work_order : detail) as Record<string, unknown>
-    const status = String(wo.status ?? '').trim().toLowerCase()
-    if (status === 'closed' || status === 'merged' || status === 'cancelled') return
+    if (isTerminalWorkOrderState(wo)) {
+      this.markOrderClosed(woId, lease.envScope ?? this.envScope())
+      return
+    }
     const platformBug = isPlatformBugOrder(wo)
 
     const candidates: Array<Record<string, unknown>> = []
@@ -3183,7 +3473,12 @@ export class OpsWorkOrderController {
     }, signal)
   }
 
-  private async syncWorkOrderMessagesAndHold(
+  /**
+   * Lightweight incremental work-order message & hold catch-up for ONE Worker instance.
+   * Sends lightweight section flags (`include_files/events/checklist/plan/merged/runs=false`, `lite=true`)
+   * plus `since_revision` so unchanged orders return M's ~450 B `unchanged=true` fast path.
+   */
+  async syncWorkOrderMessagesAndHold(
     lease: PersistedWorkerLease,
     signal?: AbortSignal,
   ): Promise<number> {
@@ -3194,15 +3489,55 @@ export class OpsWorkOrderController {
     let detail: Record<string, unknown>
     try {
       const lastSeq = this.lastSeqOf(instKey, woId)
-      detail = await this.host.leases.clientForInstance(instKey).getWorkOrder(woId, lastSeq, signal)
+      const freshBefore = this.host.leases.getByInstanceKey(instKey) ?? lease
+      const lastBizRev = typeof freshBefore.lastBusinessRevision === 'number' && Number.isFinite(freshBefore.lastBusinessRevision)
+        ? freshBefore.lastBusinessRevision
+        : undefined
+      detail = await this.host.leases.clientForInstance(instKey).getWorkOrder(
+        woId,
+        {
+          after_seq: lastSeq,
+          include_messages: true,
+          include_files: false,
+          include_events: false,
+          include_checklist: false,
+          include_plan: false,
+          include_merged: false,
+          include_runs: false,
+          lite: true,
+          ...(lastBizRev !== undefined ? { since_revision: lastBizRev } : {}),
+        },
+        signal,
+      )
     } catch (error) {
-      if (error instanceof OpsApiError && (error.status === 401 || error.status === 403 || error.status === 404)) {
+      if (error instanceof OpsApiError && error.status === 404) {
+        this.markOrderClosed(woId, lease.envScope ?? this.envScope())
+        this.initialWorkerSynced.add(instKey)
+        this.lastWorkerFallbackSyncMs.set(instKey, this.nowTimestampMs())
+        return 0
+      }
+      if (error instanceof OpsApiError && (error.status === 401 || error.status === 403)) {
         return 0
       }
       throw error
     }
 
+    this.initialWorkerSynced.add(instKey)
+    this.lastWorkerFallbackSyncMs.set(instKey, this.nowTimestampMs())
+
     const wo = (detail.work_order && typeof detail.work_order === 'object' ? detail.work_order : detail) as Record<string, unknown>
+    const remoteBizRev = Number(wo.business_revision ?? detail.business_revision)
+    if (Number.isFinite(remoteBizRev) && remoteBizRev >= 0) {
+      const revInt = Math.trunc(remoteBizRev)
+      const currentLease = this.host.leases.getByInstanceKey(instKey)
+      if (currentLease && currentLease.lastBusinessRevision !== revInt) {
+        this.host.leases.updateControlStateByKey(instKey, { lastBusinessRevision: revInt })
+      }
+    }
+    if (isTerminalWorkOrderState(wo)) {
+      this.markOrderClosed(woId, lease.envScope ?? this.envScope())
+    }
+
     const hold = wo.active_hold && typeof wo.active_hold === 'object' ? (wo.active_hold as Record<string, unknown>) : null
     if (hold && String(hold.status ?? '').toLowerCase() === 'active') {
       const holdSig = String(hold.hold_id ?? hold.updated_at ?? hold.reason ?? 'active')
@@ -3210,8 +3545,16 @@ export class OpsWorkOrderController {
       if (!this.host.isTurnRunning(ticketId)) {
         await this.checkpointNegotiatedHoldIfIdle(instKey, woId, ticketId, holdSig, signal)
       }
-    } else {
+    } else if (!(wo.unchanged === true && !('active_hold' in wo))) {
       this.activeHolds.delete(instKey)
+    }
+
+    if (wo.unchanged === true || detail.unchanged === true) {
+      const latestSeq = Number(wo.latest_message_seq ?? detail.latest_message_seq ?? 0)
+      if (Number.isFinite(latestSeq) && latestSeq > this.lastSeqOf(instKey, woId)) {
+        this.setLastSeq(instKey, woId, Math.trunc(latestSeq))
+      }
+      return 0
     }
 
     const rawMessages = Array.isArray(wo.messages)
@@ -3387,7 +3730,7 @@ export class OpsWorkOrderController {
             taskRef: fresh.activeTaskRef,
             taskRevision: fresh.activeTaskRevision ?? 1,
             outcome: 'done',
-            summary: '现场操作人员在宿主机按下 ESC 紧急介入暂停，已立即停止桌面操作并释放键鼠与桌面工位，等待人工确认后继续。',
+            summary: '管理员在云端按下 ESC 紧急介入暂停，已立即停止云端桌面操作并释放键鼠与桌面工位，等待人工确认后继续。',
             signal,
           })
           sealedTask = true
@@ -3409,7 +3752,7 @@ export class OpsWorkOrderController {
           const reqId = key('esc-intervene', instKey, String(this.host.nowMs ? this.host.nowMs() : Date.now()))
           await this.host.leases.clientForInstance(instKey).postMessage(
             woId,
-            '⏸️ **已响应宿主机人工 ESC 介入暂停**\n\n现场操作人员已在宿主机按下 `ESC` 键，我已立刻停止当前桌面操作，并释放了鼠标、键盘与宿主机桌面工位，目前已暂停待命。\n\n请先确认电脑桌面当前画面；准备好让我继续时，直接在工单里 `@` 我即可。',
+            '⏸️ **已响应云端人工 ESC 介入暂停**\n\n管理员已在云端按下 `ESC` 键，我已立刻停止当前云端桌面操作，并释放了鼠标、键盘与云端桌面工位，目前已暂停待命。\n\n请先确认云端电脑当前画面；准备好让我继续时，直接在工单里 `@` 我即可。',
             reqId,
             signal,
           )
@@ -3434,13 +3777,7 @@ export class OpsWorkOrderController {
     const instKey = lease ? leaseKeyOf(lease) : woId
     await this.withInstanceLock(instKey, async () => {
       await this.flushTokenUsageForInstance(instKey, signal).catch(() => {})
-      const pendingDir = this.host.store.get(KV.ops.pendingWorkspaceCleanupByTicket(ticketId))
-        ?? this.host.store.get(KV.ops.pendingWorkspaceCleanupByWo(woId))
-      if (pendingDir && this.host.stateDir && !this.host.isTurnRunning(ticketId)) {
-        await this.host.archiver.cleanupWorkspace(pendingDir, this.host.stateDir).catch(() => false)
-        this.host.store.delete(KV.ops.pendingWorkspaceCleanupByTicket(ticketId))
-        this.host.store.delete(KV.ops.pendingWorkspaceCleanupByWo(woId))
-      }
+      await this.flushPendingPostTurnCleanup(ticketId)
       const holdSig = this.activeHolds.get(instKey)
       if (holdSig) {
         await this.checkpointNegotiatedHoldInner(instKey, woId, ticketId, holdSig, signal)
@@ -5425,19 +5762,59 @@ export class OpsWorkOrderController {
       { jobId, kbSummary: true },
     )
 
+    const isKbSummaryDisabledErr = (error: unknown): boolean => (
+      error instanceof OpsApiError
+      && (error.status === 403 || error.status === 503)
+      && (error.code === 'kb_summary_disabled' || /kb_summary_disabled/i.test(error.rawMessage))
+    )
+
     if (existingTicketId && this.host.store.tickets.get(existingTicketId)) {
+      this.host.store.delete(KV.ops.pendingSessionArchiveByTicket(existingTicketId))
       const priorLease = this.host.leases.getByTicket(existingTicketId)
       if (priorLease) this.workerMcp.terminateInstance(leaseKeyOf(priorLease))
-      await this.host.leases.ensureKbSummaryLease(woId, existingTicketId, signal)
+      try {
+        await this.host.leases.ensureKbSummaryLease(woId, existingTicketId, signal)
+      } catch (error) {
+        if (isKbSummaryDisabledErr(error)) {
+          this.host.store.delete(KV.ops.activeArchiveJobByWo(woId))
+          this.host.logger?.warn('[ops-kb] Knowledge summary disabled on server for %s (job=%s); skipping silently.', woId, jobId)
+          return
+        }
+        throw error
+      }
       this.host.engine.wakeForSummary(existingTicketId, trig, `kb_summary:${jobId}`)
     } else {
       const predictedTicketId = key('ticket', key('decision', 'direct', trig.id))
-      const lease = await this.host.leases.ensureKbSummaryLease(woId, predictedTicketId, signal)
+      let lease: PersistedWorkerLease
+      try {
+        lease = await this.host.leases.ensureKbSummaryLease(woId, predictedTicketId, signal)
+      } catch (error) {
+        if (isKbSummaryDisabledErr(error)) {
+          this.host.store.delete(KV.ops.activeArchiveJobByWo(woId))
+          this.host.logger?.warn('[ops-kb] Knowledge summary disabled on server for %s (job=%s); skipping silently.', woId, jobId)
+          return
+        }
+        throw error
+      }
       const instKey = leaseKeyOf(lease)
       let resolvedFolderKey = String(data.folder_key ?? '').trim()
       if (!resolvedFolderKey) {
         try {
-          const detail = await this.host.leases.clientForInstance(instKey).getWorkOrder(woId, 0, signal)
+          const detail = await this.host.leases.clientForInstance(instKey).getWorkOrder(
+            woId,
+            {
+              after_seq: 0,
+              include_messages: false,
+              include_files: false,
+              include_events: false,
+              include_checklist: false,
+              include_plan: false,
+              include_merged: false,
+              include_runs: false,
+              lite: true,
+            },
+            signal,
+          )
           const woObj = (detail.work_order && typeof detail.work_order === 'object' ? detail.work_order : detail) as Record<string, unknown>
           resolvedFolderKey = String(woObj.folder_key ?? detail.folder_key ?? '').trim()
         } catch { /* Fall back to exact woId if detail lookup fails transiently. */ }
@@ -5508,29 +5885,457 @@ export class OpsWorkOrderController {
     return triggered
   }
 
+  archiveReconcileIntervalMs(): number {
+    return this.host.archiveReconcileIntervalMs ?? SESSION_ARCHIVE_RECONCILE_INTERVAL_MS
+  }
+
+  private resolveWorkOrderIdForTicket(ticketId: string): string | undefined {
+    const byLease = this.host.leases.getByTicket(ticketId)?.woId
+    if (byLease) return byLease
+    const byLegacyMap = this.host.leases.woIdFor(ticketId)
+    if (byLegacyMap) return byLegacyMap
+    const ticket = this.host.store.tickets.get(ticketId)
+    if (!ticket) return undefined
+    for (const follow of ticket.follows ?? []) {
+      const th = String(follow.thread ?? '').trim()
+      if (th.startsWith('ops:') && th.length > 4) return th.slice(4)
+    }
+    const origin = this.host.store.triggers?.get?.(ticket.origin.triggerId)
+    if (origin?.source === 'ops') {
+      const metaWo = String(origin.meta?.workOrderId ?? '').trim()
+      if (metaWo) return metaWo
+      const th = origin.threads.find(t => t.source === 'ops')
+      if (th?.id) return th.id
+    }
+    return undefined
+  }
+
+  /**
+   * Archives a Worker's local DSH session via `workspaceRegistry.archiveSession` (preserving ALL logs/data)
+   * once its turn is idle; if the turn is still running, persists a deferred marker flushed on agent idle.
+   */
+  async scheduleOrArchiveWorkerSession(
+    ticketId: string,
+    reason: string,
+  ): Promise<'archived' | 'already_archived' | 'deferred' | 'not_found' | 'active' | 'skipped'> {
+    if (!ticketId || !this.host.archiveWorkerSession) return 'skipped'
+    if (this.host.isTurnRunning(ticketId)) {
+      this.host.store.set(KV.ops.pendingSessionArchiveByTicket(ticketId), reason)
+      return 'deferred'
+    }
+    const sessionId = workerSessionId(ticketId)
+    try {
+      const res = await this.host.archiveWorkerSession(sessionId)
+      if (res === 'archived' || res === 'already_archived' || res === 'not_found') {
+        this.host.store.delete(KV.ops.pendingSessionArchiveByTicket(ticketId))
+        if (res === 'archived') {
+          this.host.logger?.info('[ops-archive] Archived Worker session %s (%s)', sessionId, reason)
+        }
+        return res
+      }
+      if (res === 'active') {
+        this.host.store.set(KV.ops.pendingSessionArchiveByTicket(ticketId), reason)
+        return 'active'
+      }
+      return 'skipped'
+    } catch (err) {
+      this.host.logger?.warn('[ops-archive] Failed to archive Worker session %s (%s): %s', sessionId, reason, String(err))
+      this.host.store.set(KV.ops.pendingSessionArchiveByTicket(ticketId), reason)
+      return 'deferred'
+    }
+  }
+
+  private buildArchiveNotifyItem(ticketId: string, reason: string, fallbackWoId?: string): OpsArchiveNotifyItem {
+    const woId = fallbackWoId || this.resolveWorkOrderIdForTicket(ticketId)
+    const ticket = this.host.store.tickets.get(ticketId)
+    const cleanTitle = String(ticket?.title ?? '')
+      .replace(/^\[结案总结\]\s*/, '')
+      .trim()
+    return {
+      ...(woId ? { work_order_id: woId } : {}),
+      ...(cleanTitle ? { title: cleanTitle.slice(0, 120) } : {}),
+      session_id: workerSessionId(ticketId),
+      ticket_id: ticketId,
+      reason,
+      archived_at: new Date(this.nowTimestampMs()).toISOString(),
+    }
+  }
+
+  /**
+   * Notifies the administrator via Mattermost DM (routed strictly through Agent Center T `POST /org/notify/dm` ->
+   * M's 「机台消息中心」 notifier bot, zero Mattermost credentials held on D) AND records the event in the Router session.
+   * Best-effort: never fails or rolls back completed local Worker archival if T/M DM bridge is unavailable.
+   */
+  private async notifyWorkerSessionsArchived(
+    source: WorkerArchiveNotifySource,
+    items: readonly OpsArchiveNotifyItem[],
+    signal?: AbortSignal,
+  ): Promise<boolean> {
+    if (items.length === 0) return false
+    const sortedSessions = [...items].map(i => i.session_id).sort()
+    const requestId = `archdm_${key('ops', 'archive-dm', source, ...sortedSessions)}`.slice(0, 128)
+    const { title, text } = formatWorkerArchiveDmNotification(source, items)
+    this.host.onWorkerSessionsArchived?.({
+      source,
+      requestId,
+      title,
+      text,
+      items: [...items],
+    })
+    const cfg = this.host.config()
+    const client = this.host.masterClient()
+    if (!cfg || !client || cfg.notifyArchiveDm === false) return false
+    const recipient = String(cfg.archiveNotifyRecipient ?? '').trim()
+    try {
+      const resp = await client.notifyAdminDm(
+        {
+          event_type: 'worker_session_archived',
+          request_id: requestId,
+          ...(recipient ? { recipient } : {}),
+          title,
+          text,
+          items: [...items],
+        },
+        signal,
+      )
+      return Boolean(resp?.ok !== false && resp?.delivered !== false)
+    } catch (err) {
+      if (err instanceof OpsApiError && (err.status === 404 || err.status === 501)) {
+        this.host.logger?.info('[ops-archive] T/M /org/notify/dm not deployed yet; recorded archive notice in Router session only (%s)', requestId)
+      } else {
+        this.host.logger?.warn('[ops-archive] Failed to send Mattermost archive DM (%s): %s', requestId, String(err))
+      }
+      return false
+    }
+  }
+
+  /**
+   * Flushes any deferred workspace cleanup and session archival for `ticketId` as soon as its Worker agent is idle
+   * (including tickets whose `stopTicket` already fired before the final turn exited).
+   */
+  async flushPendingPostTurnCleanup(ticketId: string, signal?: AbortSignal): Promise<void> {
+    if (!ticketId || this.host.isTurnRunning(ticketId)) return
+    const woId = this.resolveWorkOrderIdForTicket(ticketId)
+    const pendingDir = this.host.store.get(KV.ops.pendingWorkspaceCleanupByTicket(ticketId))
+      ?? (woId ? this.host.store.get(KV.ops.pendingWorkspaceCleanupByWo(woId)) : undefined)
+    if (pendingDir && this.host.stateDir) {
+      await this.host.archiver.cleanupWorkspace(pendingDir, this.host.stateDir).catch(() => false)
+      this.host.store.delete(KV.ops.pendingWorkspaceCleanupByTicket(ticketId))
+      if (woId) this.host.store.delete(KV.ops.pendingWorkspaceCleanupByWo(woId))
+    }
+    const pendingArchiveReason = this.host.store.get(KV.ops.pendingSessionArchiveByTicket(ticketId))
+    if (pendingArchiveReason) {
+      const res = await this.scheduleOrArchiveWorkerSession(ticketId, pendingArchiveReason)
+      if (res === 'archived') {
+        await this.notifyWorkerSessionsArchived(
+          'post_turn_idle',
+          [this.buildArchiveNotifyItem(ticketId, pendingArchiveReason, woId)],
+          signal,
+        )
+      }
+    }
+  }
+
+  /**
+   * Gentle hourly reconciliation of local unarchived Worker sessions against M's in-progress work orders (via T).
+   * - Never touches Router (`masterId`) and NEVER deletes archived session logs (uses DSH `archiveSession`).
+   * - Fail-closed on T/M errors or pagination truncation so active sessions are NEVER falsely archived.
+   * - Performs secondary `getWorkOrder` confirmation for work orders absent from `pool` (handling >250 or excluded orders).
+   */
+  async reconcileArchivedWorkerSessions(signal?: AbortSignal): Promise<SessionArchiveReconcileResult> {
+    if (this.sessionArchiveReconcileInFlight) return this.sessionArchiveReconcileInFlight
+    const run = this.reconcileArchivedWorkerSessionsInner(signal).finally(() => {
+      if (this.sessionArchiveReconcileInFlight === run) {
+        this.sessionArchiveReconcileInFlight = undefined
+      }
+    })
+    this.sessionArchiveReconcileInFlight = run
+    return run
+  }
+
+  private async reconcileArchivedWorkerSessionsInner(signal?: AbortSignal): Promise<SessionArchiveReconcileResult> {
+    const out: SessionArchiveReconcileResult = {
+      checked: 0,
+      archived: 0,
+      deferred: 0,
+      skippedActive: 0,
+      skippedPendingKb: 0,
+      skippedGrace: 0,
+    }
+    const newlyArchivedItems: OpsArchiveNotifyItem[] = []
+    // 1. Always drain any previously deferred post-turn archive/cleanup markers whose turn is now idle.
+    for (const k of this.host.store.keys(KV.ops.pendingSessionArchiveByTicket)) {
+      const tkId = k.slice(KV.ops.pendingSessionArchiveByTicket.prefix.length)
+      if (!tkId || this.host.isTurnRunning(tkId)) continue
+      const reason = this.host.store.get(KV.ops.pendingSessionArchiveByTicket(tkId))
+      if (!reason) continue
+      const res = await this.scheduleOrArchiveWorkerSession(tkId, reason)
+      if (res === 'archived') {
+        out.archived++
+        newlyArchivedItems.push(this.buildArchiveNotifyItem(tkId, reason))
+      } else if (res === 'deferred' || res === 'active') {
+        out.deferred++
+      }
+    }
+
+    const client = this.host.masterClient()
+    const cfg = this.host.config()
+    if (!client || !cfg || !this.host.archiveWorkerSession || !this.host.listUnarchivedWorkerSessions) {
+      if (newlyArchivedItems.length > 0) {
+        await this.notifyWorkerSessionsArchived('hourly_reconcile', newlyArchivedItems, signal)
+      }
+      return out
+    }
+
+    const unarchivedSessions = await this.host.listUnarchivedWorkerSessions()
+    if (unarchivedSessions.length === 0) {
+      if (newlyArchivedItems.length > 0) {
+        await this.notifyWorkerSessionsArchived('hourly_reconcile', newlyArchivedItems, signal)
+      }
+      return out
+    }
+
+    // 2. Fetch ALL in-progress work orders from M via T (fail-closed if pool fetch errors or truncates).
+    const activeWoIds = new Set<string>()
+    let poolOffset = 0
+    const pageLimit = 50
+    const maxPages = 20
+    let poolTruncated = false
+    for (let page = 0; page < maxPages; page++) {
+      let resp: Awaited<ReturnType<OpsApiClient['listPool']>>
+      try {
+        resp = await client.listPool({ limit: pageLimit, offset: poolOffset }, signal)
+      } catch (err) {
+        this.host.logger?.warn('[ops-archive] Skipping hourly session archive reconcile (listPool failed): %s', String(err))
+        out.aborted = 'pool_fetch_failed'
+        return out
+      }
+      if (!resp || typeof resp !== 'object') {
+        out.aborted = 'pool_invalid_response'
+        return out
+      }
+      const items = Array.isArray(resp.work_orders)
+        ? resp.work_orders
+        : Array.isArray(resp.items)
+          ? resp.items
+          : []
+      for (const wo of items) {
+        const id = String(wo?.work_order_id ?? wo?.id ?? '').trim()
+        if (!id) continue
+        if (!isTerminalWorkOrderState(wo)) activeWoIds.add(id)
+      }
+      if (resp.has_more !== true || items.length === 0) break
+      const nextOff = Number(resp.next_offset)
+      const nextOffset = Number.isFinite(nextOff) && nextOff > poolOffset ? Math.trunc(nextOff) : poolOffset + items.length
+      if (nextOffset <= poolOffset) break
+      poolOffset = nextOffset
+      if (page === maxPages - 1) poolTruncated = true
+    }
+    if (poolTruncated) {
+      this.host.logger?.warn('[ops-archive] Skipping hourly session archive reconcile: listPool truncated past %d pages', maxPages)
+      out.aborted = 'pool_truncated'
+      return out
+    }
+
+    // 3. Best-effort check pending closure knowledge summaries ONLY when at least one unarchived session is absent from `activeWoIds`.
+    const hasMissingOrderCandidate = unarchivedSessions.some(sessionId => {
+      const tkId = ticketOfSession(sessionId)
+      if (!tkId || this.host.isTurnRunning(tkId)) return false
+      const woId = this.resolveWorkOrderIdForTicket(tkId)
+      return Boolean(woId && !activeWoIds.has(woId))
+    })
+    const pendingKbWoIds = new Set<string>()
+    if (hasMissingOrderCandidate) {
+      let kbOffset = 0
+      for (let page = 0; page < 10; page++) {
+        let overview: Record<string, unknown>
+        try {
+          overview = await client.getArchiveOverview({ limit: 50, offset: kbOffset }, signal)
+        } catch {
+          break
+        }
+        const jobs = Array.isArray(overview.jobs) ? (overview.jobs as Array<Record<string, unknown>>) : []
+        for (const job of jobs) {
+          const jobScope = String(job.env_scope ?? '').trim().toLowerCase()
+          if (jobScope && jobScope !== cfg.envScope) continue
+          const kbStatus = String(job.kb_summary_status ?? '').trim().toLowerCase()
+          if (kbStatus === 'dispatched' || kbStatus === 'pending' || kbStatus === 'required') {
+            const jWo = String(job.work_order_id ?? '').trim()
+            if (jWo) pendingKbWoIds.add(jWo)
+          }
+        }
+        if (overview.has_more !== true || jobs.length === 0) break
+        const nextOff = Number(overview.next_offset)
+        const nextOffset = Number.isFinite(nextOff) && nextOff > kbOffset ? Math.trunc(nextOff) : kbOffset + jobs.length
+        if (nextOffset <= kbOffset) break
+        kbOffset = nextOffset
+      }
+    }
+
+    const nowMs = this.nowTimestampMs()
+    const graceMs = this.host.archiveSessionGraceMs ?? SESSION_ARCHIVE_GRACE_PERIOD_MS
+    const detailCheckCache = new Map<string, 'active' | 'terminal' | 'missing' | 'unknown'>()
+
+    const confirmClosedOrMissing = async (woId: string): Promise<'active' | 'terminal' | 'missing' | 'unknown'> => {
+      const cached = detailCheckCache.get(woId)
+      if (cached) return cached
+      try {
+        const detail = await client.getWorkOrder(
+          woId,
+          {
+            include_messages: false,
+            include_files: false,
+            include_events: false,
+            include_checklist: false,
+            include_plan: false,
+            include_merged: false,
+            include_runs: false,
+            lite: true,
+          },
+          signal,
+        )
+        const verdict = isTerminalWorkOrderState(detail) ? 'terminal' : 'active'
+        detailCheckCache.set(woId, verdict)
+        return verdict
+      } catch (err) {
+        if (err instanceof OpsApiError && err.status === 404) {
+          detailCheckCache.set(woId, 'missing')
+          return 'missing'
+        }
+        detailCheckCache.set(woId, 'unknown')
+        return 'unknown'
+      }
+    }
+
+    for (const sessionId of unarchivedSessions) {
+      const ticketId = ticketOfSession(sessionId)
+      if (!ticketId) continue
+      out.checked++
+      if (this.host.isTurnRunning(ticketId)) {
+        out.skippedActive++
+        continue
+      }
+
+      const woId = this.resolveWorkOrderIdForTicket(ticketId)
+      const lease = this.host.leases.getByTicket(ticketId)
+      const ticket = this.host.store.tickets.get(ticketId)
+
+      if (woId) {
+        if (activeWoIds.has(woId)) {
+          out.skippedActive++
+          continue
+        }
+        if (pendingKbWoIds.has(woId) || this.host.store.get(KV.ops.activeArchiveJobByWo(woId))) {
+          out.skippedPendingKb++
+          continue
+        }
+
+        const explicitDone = Boolean(
+          this.host.store.get(KV.ops.pendingSessionArchiveByTicket(ticketId))
+          || lease?.status === 'completed',
+        )
+        if (!explicitDone) {
+          const newestIso = lease?.updatedAt || ticket?.updatedAt || ticket?.createdAt
+          const newestMs = newestIso ? Date.parse(newestIso) : Number.NaN
+          if (Number.isFinite(newestMs) && nowMs - newestMs < graceMs) {
+            out.skippedGrace++
+            continue
+          }
+        }
+
+        const verdict = explicitDone ? 'terminal' : await confirmClosedOrMissing(woId)
+        if (verdict !== 'terminal' && verdict !== 'missing') {
+          out.skippedActive++
+          continue
+        }
+
+        // Converge any lingering local lease/ticket for the closed/missing work order so heartbeats/streams stop cleanly.
+        if (lease && lease.status !== 'completed' && lease.status !== 'stopped' && lease.status !== 'revoked') {
+          const instKey = leaseKeyOf(lease)
+          this.workerMcp.terminateInstance(instKey)
+          this.transfers.abortInstanceTransfers(instKey, 'work_order_archived_reconcile')
+          this.host.leases.updateControlStateByKey(instKey, {
+            status: 'completed',
+            workerToken: '',
+            orderClosed: true,
+            restartCheckSuppressed: true,
+          })
+        } else {
+          this.markOrderClosed(woId, cfg.envScope)
+        }
+        if (ticket && liveTicket(ticket)) {
+          this.host.engine.stopTicket(ticketId, verdict === 'missing' ? 'work_order_not_found' : 'work_order_archived_reconcile')
+        }
+
+        const archiveReason = verdict === 'missing' ? 'reconcile_order_missing' : 'reconcile_order_archived'
+        const res = await this.scheduleOrArchiveWorkerSession(ticketId, archiveReason)
+        if (res === 'archived') {
+          out.archived++
+          newlyArchivedItems.push(this.buildArchiveNotifyItem(ticketId, archiveReason, woId))
+        } else if (res === 'deferred' || res === 'active') {
+          out.deferred++
+        }
+      } else {
+        // Non-ops or orphaned `worker-*` session: ONLY archive if Ticket is gone or already ended (never touch live non-ops Tickets).
+        if (ticket && liveTicket(ticket)) {
+          out.skippedActive++
+          continue
+        }
+        const res = await this.scheduleOrArchiveWorkerSession(ticketId, 'reconcile_orphan_ended_worker')
+        if (res === 'archived') {
+          out.archived++
+          newlyArchivedItems.push(this.buildArchiveNotifyItem(ticketId, 'reconcile_orphan_ended_worker'))
+        } else if (res === 'deferred' || res === 'active') {
+          out.deferred++
+        }
+      }
+    }
+    if (newlyArchivedItems.length > 0) {
+      await this.notifyWorkerSessionsArchived('hourly_reconcile', newlyArchivedItems, signal)
+    }
+    return out
+  }
+
   async markArchiveJobCompleted(woId: string, cleanupDir?: string, ticketIdArg?: string): Promise<void> {
     const jobId = this.host.store.get(KV.ops.activeArchiveJobByWo(woId)) ?? woId
     this.host.store.set(KV.ops.kbCompletedByJob(jobId), new Date().toISOString())
     this.host.store.delete(KV.ops.activeArchiveJobByWo(woId))
+    this.markOrderClosed(woId, this.envScope())
     const ticketId = ticketIdArg || this.host.leases.ticketIdFor(woId)
-    if (!ticketId) return
-    const kbLease = this.host.leases.getByTicket(ticketId)
-    if (kbLease) {
-      await this.flushTokenUsageForInstance(leaseKeyOf(kbLease)).catch(() => {})
+    const ticketIdsToArchive = new Set<string>()
+    if (ticketId) ticketIdsToArchive.add(ticketId)
+    for (const woLease of this.host.leases.listByWo(woId, this.envScope())) {
+      if (woLease.ticketId) ticketIdsToArchive.add(woLease.ticketId)
     }
-    const ticket = this.host.store.tickets.get(ticketId)
-    if (ticket && liveTicket(ticket)) {
-      this.host.engine.stopTicket(ticketId, 'kb_summary_completed')
-    }
-    if (cleanupDir && this.host.stateDir) {
-      if (this.host.isTurnRunning(ticketId)) {
-        this.host.store.set(KV.ops.pendingWorkspaceCleanupByTicket(ticketId), cleanupDir)
-        this.host.store.set(KV.ops.pendingWorkspaceCleanupByWo(woId), cleanupDir)
-      } else {
-        await this.host.archiver.cleanupWorkspace(cleanupDir, this.host.stateDir).catch(() => false)
-        this.host.store.delete(KV.ops.pendingWorkspaceCleanupByTicket(ticketId))
-        this.host.store.delete(KV.ops.pendingWorkspaceCleanupByWo(woId))
+    if (ticketId) {
+      const kbLease = this.host.leases.getByTicket(ticketId)
+      if (kbLease) {
+        await this.flushTokenUsageForInstance(leaseKeyOf(kbLease)).catch(() => {})
       }
+      const ticket = this.host.store.tickets.get(ticketId)
+      if (ticket && liveTicket(ticket)) {
+        this.host.engine.stopTicket(ticketId, 'kb_summary_completed')
+      }
+      if (cleanupDir && this.host.stateDir) {
+        if (this.host.isTurnRunning(ticketId)) {
+          this.host.store.set(KV.ops.pendingWorkspaceCleanupByTicket(ticketId), cleanupDir)
+          this.host.store.set(KV.ops.pendingWorkspaceCleanupByWo(woId), cleanupDir)
+        } else {
+          await this.host.archiver.cleanupWorkspace(cleanupDir, this.host.stateDir).catch(() => false)
+          this.host.store.delete(KV.ops.pendingWorkspaceCleanupByTicket(ticketId))
+          this.host.store.delete(KV.ops.pendingWorkspaceCleanupByWo(woId))
+        }
+      }
+    }
+    const archivedItems: OpsArchiveNotifyItem[] = []
+    for (const tkId of ticketIdsToArchive) {
+      const res = await this.scheduleOrArchiveWorkerSession(tkId, 'work_order_archived')
+      if (res === 'archived') {
+        archivedItems.push(this.buildArchiveNotifyItem(tkId, 'work_order_archived', woId))
+      }
+    }
+    if (archivedItems.length > 0) {
+      await this.notifyWorkerSessionsArchived('closure', archivedItems)
     }
   }
 }
@@ -5560,6 +6365,8 @@ export const opsKind: SourceKind<OpsSourceConfig> = {
     { key: 'analysisHost', type: 'text', label: { zh: '本机分析主机名', en: 'Analysis Host Name' } },
     { key: 'autoClaimPool', type: 'switch', label: { zh: '默认自动接开放池新工单', en: 'Auto-dispatch open pool work orders' } },
     { key: 'cleanupWorkspaceOnClose', type: 'switch', label: { zh: '结案归档后自动清理本单临时目录', en: 'Clean temporary workspace after closure archive' } },
+    { key: 'notifyArchiveDm', type: 'switch', label: { zh: 'Worker 会话归档后通过机台消息中心私聊通知', en: 'Send Mattermost DM via platform notifier when Worker sessions are archived' } },
+    { key: 'archiveNotifyRecipient', type: 'text', advanced: true, label: { zh: '归档私聊接收人（Mattermost 用户名 / actor_id / 姓名，留空使用服务端默认管理员）', en: 'Archive DM recipient (Mattermost username / actor_id / name; blank uses server default)' } },
     { key: 'pollSeconds', type: 'number', advanced: true, min: 5, max: 300, label: { zh: '工单增量对账间隔 / 秒', en: 'Sync interval / seconds' } },
     { key: 'controlPollSeconds', type: 'number', advanced: true, min: 2, max: 60, label: { zh: '活跃 Worker 控制面轮询 / 秒', en: 'Control poll interval / seconds' } },
   ],
@@ -5644,6 +6451,7 @@ async function watchControllerEvents(ctx: Context, source: SourceContext, signal
         if (ev.event === 'connected') {
           backoffMs = 2_000
           opsController.clearTOutage()
+          opsController.setControllerSseConnected(true)
           const prevHubId = source.state.get(KV.ops.lastHubInstanceId)
           if (ev.hubInstanceId && prevHubId && prevHubId !== ev.hubInstanceId) {
             source.state.set(KV.ops.controllerEventCursorByEnv(cfg.envScope), 0)
@@ -5654,12 +6462,13 @@ async function watchControllerEvents(ctx: Context, source: SourceContext, signal
             source.state.set(KV.ops.lastHubInstanceId, ev.hubInstanceId)
           }
           source.report('ops-sse', { state: 'ready', detail: `T Controller SSE connected (${ev.envScope || cfg.envScope})`, at: new Date().toISOString() })
-          await opsController.reconcilePendingArchives(signal)
           return
         }
         await opsController.handleDirectedOrgEvent(null, ev, signal)
       })
+      opsController.setControllerSseConnected(false)
     } catch (error) {
+      opsController.setControllerSseConnected(false)
       if (!signal.aborted) {
         opsController.recordTOutage(error)
         source.report('ops-sse', {
@@ -5683,6 +6492,7 @@ async function watchWorkerEventStreams(ctx: Context, source: SourceContext, sign
   const stopWatcher = (instKey: string) => {
     const entry = activeWatchers.get(instKey)
     if (!entry) return
+    ctx.orchestrator.opsController?.setWorkerSseConnected(instKey, false)
     entry.abort.abort()
     activeWatchers.delete(instKey)
   }
@@ -5694,6 +6504,8 @@ async function watchWorkerEventStreams(ctx: Context, source: SourceContext, sign
 
     const done = (async () => {
       let backoffMs = 1_500
+      let connectedOnce = false
+      let needsReconnectCatchup = false
       try {
         while (!workerAbort.signal.aborted && !signal.aborted) {
           const opsController = ctx.orchestrator.opsController
@@ -5708,6 +6520,16 @@ async function watchWorkerEventStreams(ctx: Context, source: SourceContext, sign
             await workerClient.streamAgentEvents(lastId, workerAbort.signal, async ev => {
               if (ev.event === 'connected') {
                 backoffMs = 1_500
+                opsController.setWorkerSseConnected(instKey, true)
+                const shouldCatchUp = needsReconnectCatchup || !opsController.hasInitialWorkerSynced(instKey)
+                connectedOnce = true
+                needsReconnectCatchup = false
+                if (shouldCatchUp) {
+                  const fresh = leases.getByInstanceKey(instKey)
+                  if (fresh && fresh.status === 'active') {
+                    await opsController.syncWorkOrderMessagesAndHold(fresh, workerAbort.signal).catch(() => 0)
+                  }
+                }
                 return
               }
               const res = await opsController.handleDirectedOrgEvent(instKey, ev, workerAbort.signal)
@@ -5716,8 +6538,12 @@ async function watchWorkerEventStreams(ctx: Context, source: SourceContext, sign
                 workerAbort.abort()
               }
             })
+            opsController.setWorkerSseConnected(instKey, false)
+            if (connectedOnce && !streamClosed) needsReconnectCatchup = true
             if (streamClosed) break
           } catch (error) {
+            opsController.setWorkerSseConnected(instKey, false)
+            if (connectedOnce) needsReconnectCatchup = true
             if (workerAbort.signal.aborted || signal.aborted) break
             if (error instanceof OpsApiError && error.status === 401) {
               // Single Worker token revoked/stopped -> isolate and terminate ONLY this Worker!
@@ -5741,6 +6567,7 @@ async function watchWorkerEventStreams(ctx: Context, source: SourceContext, sign
           backoffMs = Math.min(backoffMs * 2, 30_000)
         }
       } finally {
+        ctx.orchestrator.opsController?.setWorkerSseConnected(instKey, false)
         signal.removeEventListener('abort', onParentAbort)
         if (activeWatchers.get(instKey)?.abort === workerAbort) {
           activeWatchers.delete(instKey)
@@ -5808,6 +6635,7 @@ async function watchSyncAndControl(ctx: Context, source: SourceContext, signal: 
   if (!source.configured()) { source.report('ops', health('paused', 'setupPending')); return }
   let lastFullSync = 0
   let lastHeartbeat = 0
+  let lastArchiveReconcile = Date.now() - SESSION_ARCHIVE_RECONCILE_INTERVAL_MS + SESSION_ARCHIVE_INITIAL_DELAY_MS
   let failures = 0
   while (!signal.aborted) {
     const cfg = source.config<OpsSourceConfig>('ops')
@@ -5827,7 +6655,6 @@ async function watchSyncAndControl(ctx: Context, source: SourceContext, signal: 
       }
       if (nowMs - lastFullSync >= cfg.pollSeconds * 1000) {
         const stats = await opsController.syncOnce(signal)
-        const kbCount = await opsController.reconcilePendingArchives(signal)
         const pendingBindings = ctx.orchestrator.leases?.listPendingBindings(cfg.envScope) ?? []
         const conflicts = ctx.orchestrator.leases?.getMigrationConflicts() ?? []
         lastFullSync = nowMs
@@ -5839,9 +6666,15 @@ async function watchSyncAndControl(ctx: Context, source: SourceContext, signal: 
         ].filter(Boolean).join(', ')
         source.report('ops', {
           state: 'ready',
-          detail: `T Synced: +${stats.dispatched} orders, +${stats.messages} msgs, +${kbCount} summaries${extra ? ` | ${extra}` : ''}`,
+          detail: `T Synced: +${stats.dispatched} orders, +${stats.messages} msgs${extra ? ` | ${extra}` : ''}`,
           at: new Date().toISOString(),
         })
+      }
+      if (nowMs - lastArchiveReconcile >= opsController.archiveReconcileIntervalMs()) {
+        await opsController.reconcileArchivedWorkerSessions(signal).catch(err => {
+          ctx.logger.warn('[ops-archive] Hourly Worker session archive reconciliation failed: %s', String(err))
+        })
+        lastArchiveReconcile = nowMs
       }
     } catch (error) {
       failures++

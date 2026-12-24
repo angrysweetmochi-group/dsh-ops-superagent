@@ -43,6 +43,7 @@ import { ContextArchiver } from '../ops/context-archive.ts'
 import { WorkerLeaseManager } from '../ops/leases.ts'
 import { WorkerTransferManager } from '../ops/transfers.ts'
 import { WorkerMcpSessionManager } from '../ops/worker-mcp.ts'
+import { LocalF2Router, resolveTrustedF2LocalEntry } from '../ops/f2-local.ts'
 import { Sessions } from './sessions.ts'
 import { DesktopEscMonitor } from './desktop-esc-monitor.ts'
 import { DesktopWorkstationLock } from './desktop-slot.ts'
@@ -81,6 +82,7 @@ export class Runtime extends Service implements SourceHost {
   readonly workerMcp: WorkerMcpSessionManager
   readonly transfers: WorkerTransferManager
   readonly archiver: ContextArchiver
+  readonly f2Local: LocalF2Router
   readonly opsController: OpsWorkOrderController
   readonly ready: Promise<void>
   private readonly board = new HealthBoard()
@@ -162,6 +164,11 @@ export class Runtime extends Service implements SourceHost {
       const workerMcp = this.workerMcp = new WorkerMcpSessionManager(store, leases)
       const transfers = this.transfers = new WorkerTransferManager()
       const archiver = this.archiver = new ContextArchiver(ctx, leases)
+      const f2Local = this.f2Local = new LocalF2Router({
+        resolveEntry: () => resolveTrustedF2LocalEntry({ stateDir: machine.stateDir }),
+        health: board.claim('f2-local'),
+        logger: ctx.logger,
+      })
 
       const desktopSlot = this.desktopSlot = new DesktopWorkstationLock()
       const desktopEscMonitor = this.desktopEscMonitor = new DesktopEscMonitor({
@@ -198,8 +205,21 @@ export class Runtime extends Service implements SourceHost {
         skillsDir: machine.skillsDir,
         closing: () => this.closing(),
         environment,
-        tools: (agent, ticket) => ticket ? executorTools(this.toolHost, ticket) : mainTools(this.toolHost, agent),
+        tools: (agent, ticket) => ticket ? executorTools(this.toolHost, ticket, agent) : mainTools(this.toolHost, agent),
         desktopSlot,
+        suppressLegacyLocalPyccdMcp: () => f2Local.isSuppressingLegacyPyccdMcp(),
+        suppressLegacyOnlineKnowledgeMcp: () => f2Local.isSuppressingLegacyOnlineKnowledgeMcp(),
+        canUseLocalF2: (ticketId) => {
+          const lease = leases.getByTicket(ticketId)
+          if (!lease) return undefined
+          if (lease.workerRole === 'kb_summary') {
+            return '当前处于工单结案总结只读模式（kb_summary），禁止调用云端本机 F2 统一技能工具。'
+          }
+          if (lease.status === 'paused' || lease.status === 'stopped' || lease.status === 'revoked') {
+            return `当前工单 Worker 处于 ${lease.status} 状态，禁止继续调用云端本机 F2 统一技能工具。`
+          }
+          return undefined
+        },
         canUseDesktopWorkstation: (ticketId) => {
           const lease = leases.getByTicket(ticketId)
           if (!lease) return undefined
@@ -236,6 +256,9 @@ export class Runtime extends Service implements SourceHost {
         },
         onWorkerSessionDisposed: sessionId => {
           this.opsController?.clearWorkerTokenUsageSession(sessionId)
+        },
+        onWorkerAgentIdle: ticketId => {
+          void this.opsController?.flushPendingPostTurnCleanup(ticketId).catch(() => {})
         },
       })
       const policyChanged: EngineForSettings['policyChanged'] = (from, to, eff) => { this.engine.policyChanged(from, to, eff) }
@@ -323,6 +346,17 @@ export class Runtime extends Service implements SourceHost {
         steerWorkerTurn: async (ticketId, requestId, text) => {
           await this.sessions.prompt(workerSessionId(ticketId), requestId, text, 'steer')
         },
+        archiveWorkerSession: sessionId => this.sessions.archiveWorkerSession(sessionId),
+        listUnarchivedWorkerSessions: () => this.sessions.listUnarchivedWorkerSessionIds(),
+        onWorkerSessionsArchived: info => {
+          this.sessions.notify('worker_session_archived', {
+            source: info.source,
+            request_id: info.requestId,
+            title: info.title,
+            count: info.items.length,
+            items: info.items,
+          }, info.title)
+        },
         clearDesktopEscPause: ticketId => { desktopSlot.clearEscPause(ticketId) },
         isDesktopPausedByEsc: ticketId => Boolean(desktopSlot.isPausedByEsc(ticketId)),
         logger: ctx.logger,
@@ -361,6 +395,7 @@ export class Runtime extends Service implements SourceHost {
         resources,
         skillsDir: machine.skillsDir,
         opsClient: () => this.opsClient(),
+        f2Local,
         dispatchWorkOrder: async (woId, note, initialTask) => {
           const cleanNote = (note ?? '').trim()
           const res = await this.opsController.ensureDispatchedWorkOrder(
@@ -507,6 +542,7 @@ export class Runtime extends Service implements SourceHost {
       await this.opsController.flushAllPendingTokenUsage(AbortSignal.timeout(3_000)).catch(() => {})
       this.desktopEscMonitor.dispose()
       this.desktopSlot.forceReleaseAll()
+      await this.f2Local.dispose()
       this.sessions.dispose()
       for (const dispose of this.disposers.reverse()) dispose()
       await this.ctx.sessionPersistence.flush()

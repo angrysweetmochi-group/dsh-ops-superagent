@@ -2009,7 +2009,7 @@ describe('D -> T Full Work-Order Migration End-to-End against REAL Python Agent 
     // Verify plain-language translator covers PyCCD KB, machine capture, local analysis, and hides bookkeeping tools
     expect(describeWorkerToolActivityPlain('skill_search')).toEqual({ label: '查阅 PyCCD 知识库核对软件功能', stage: 'working' })
     expect(describeWorkerToolActivityPlain('ops_hub_execute', { tool: 'ui.capture' })).toEqual({ label: '采集目标机台现场截图', stage: 'waiting_tool' })
-    expect(describeWorkerToolActivityPlain('pwsh', { command: 'secret_cmd' })).toEqual({ label: '在本机分析现场日志与图像数据', stage: 'working' })
+    expect(describeWorkerToolActivityPlain('pwsh', { command: 'secret_cmd' })).toEqual({ label: '在云端分析现场日志与图像数据', stage: 'working' })
     expect(describeWorkerToolActivityPlain('orchestrator_report')).toBeNull()
 
     let fakeNow = 1_760_000_000_000

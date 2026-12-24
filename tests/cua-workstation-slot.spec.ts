@@ -471,15 +471,15 @@ describe('D-host Windows Computer Use workstation isolation & exclusive lock', (
 
   it('translates CUA tools into operator-friendly plain Chinese activity labels', () => {
     expect(describeWorkerToolActivityPlain('cua_run_code')).toEqual({
-      label: '在宿主机桌面界面查看并操作软件',
+      label: '在云端桌面界面查看并操作软件',
       stage: 'waiting_tool',
     })
     expect(describeWorkerToolActivityPlain('cua')).toEqual({
-      label: '在宿主机桌面界面查看并操作软件',
+      label: '在云端桌面界面查看并操作软件',
       stage: 'waiting_tool',
     })
     expect(describeWorkerToolActivityPlain('cua_reset')).toEqual({
-      label: '重置本机桌面自动化环境',
+      label: '重置云端桌面自动化环境',
       stage: 'working',
     })
     expect(describeWorkerToolActivityPlain('cua_get_api_reference')).toBeNull()

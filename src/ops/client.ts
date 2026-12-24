@@ -51,6 +51,36 @@ export interface OpsSteerAbsorbedInfo {
   absorbed_count?: number
 }
 
+export interface OpsArchiveNotifyItem {
+  work_order_id?: string
+  title?: string
+  session_id: string
+  ticket_id: string
+  reason: string
+  archived_at: string
+}
+
+export interface OpsControllerNotifyDmPayload {
+  event_type: 'worker_session_archived'
+  request_id: string
+  recipient?: string
+  title: string
+  text: string
+  items?: OpsArchiveNotifyItem[]
+}
+
+export interface OpsControllerNotifyDmResponse {
+  ok?: boolean
+  delivered?: boolean
+  idempotent_replay?: boolean
+  channel_id?: string
+  post_id?: string
+  recipient_username?: string
+  recipient_actor_id?: string
+  reason?: string
+  [key: string]: unknown
+}
+
 export interface AgentMcpAbsorbTaskResult {
   ok?: boolean
   absorbed?: boolean
@@ -1399,13 +1429,18 @@ export class OpsApiClient {
       after_seq?: number
       before_seq?: number
       message_limit?: number
+      event_limit?: number
       include_messages?: boolean
       include_files?: boolean
+      include_events?: boolean
       include_checklist?: boolean
       include_plan?: boolean
       include_members?: boolean
       include_merged?: boolean
+      include_runs?: boolean
       include?: string | string[]
+      lite?: boolean
+      since_revision?: number
     } = 0,
     signal?: AbortSignal,
   ) {
@@ -1420,13 +1455,18 @@ export class OpsApiClient {
         after_seq: opts.after_seq ?? 0,
         ...(opts.before_seq !== undefined ? { before_seq: opts.before_seq } : {}),
         ...(opts.message_limit !== undefined ? { message_limit: opts.message_limit } : {}),
+        ...(opts.event_limit !== undefined ? { event_limit: opts.event_limit } : {}),
         ...(opts.include_messages !== undefined ? { include_messages: opts.include_messages ? 'true' : 'false' } : {}),
         ...(opts.include_files !== undefined ? { include_files: opts.include_files ? 'true' : 'false' } : {}),
+        ...(opts.include_events !== undefined ? { include_events: opts.include_events ? 'true' : 'false' } : {}),
         ...(opts.include_checklist !== undefined ? { include_checklist: opts.include_checklist ? 'true' : 'false' } : {}),
         ...(opts.include_plan !== undefined ? { include_plan: opts.include_plan ? 'true' : 'false' } : {}),
         ...(opts.include_members !== undefined ? { include_members: opts.include_members ? 'true' : 'false' } : {}),
         ...(opts.include_merged !== undefined ? { include_merged: opts.include_merged ? 'true' : 'false' } : {}),
+        ...(opts.include_runs !== undefined ? { include_runs: opts.include_runs ? 'true' : 'false' } : {}),
         ...(includeStr ? { include: includeStr } : {}),
+        ...(opts.lite !== undefined ? { lite: opts.lite ? 'true' : 'false' } : {}),
+        ...(opts.since_revision !== undefined ? { since_revision: opts.since_revision } : {}),
       },
       signal,
     })
@@ -1551,6 +1591,18 @@ export class OpsApiClient {
           ? { token_usage_events: payload.token_usage_events.slice(0, 100) }
           : {}),
       },
+      signal,
+    })
+  }
+
+  /**
+   * Sends a controller-originated Mattermost DM notification via Agent Center T (`POST /org/notify/dm`),
+   * which signs and forwards to M's `POST /internal/agent/v1/org.notify_dm` using the platform's
+   * 「机台消息中心」 Mattermost notifier bot (zero Mattermost credentials held on D).
+   */
+  notifyAdminDm(payload: OpsControllerNotifyDmPayload, signal?: AbortSignal) {
+    return this.request<OpsControllerNotifyDmResponse>('POST', '/org/notify/dm', {
+      body: payload,
       signal,
     })
   }

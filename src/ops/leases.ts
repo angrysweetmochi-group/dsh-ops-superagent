@@ -453,6 +453,9 @@ export type LeaseControlPatch = Partial<Pick<
   | 'lastTriggerActorName'
   | 'lastTriggerActorType'
   | 'lastTriggerMessageId'
+  | 'orderClosed'
+  | 'restartCheckSuppressed'
+  | 'lastBusinessRevision'
   | 'adminOverrideStopped'
   | 'removedFromOrder'
   | 'workerToken'
@@ -1251,6 +1254,8 @@ export class WorkerLeaseManager {
     return [...latestByActor.values()].filter(
       row => row.workerRole !== 'kb_summary'
         && !row.removedFromOrder
+        && !row.orderClosed
+        && !row.restartCheckSuppressed
         && (row.status === 'stopped' || row.status === 'completed' || row.status === 'revoked'),
     )
   }
