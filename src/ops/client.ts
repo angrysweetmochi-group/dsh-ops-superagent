@@ -10,6 +10,9 @@ import { basename, dirname, extname } from 'node:path'
 import { Readable, Transform } from 'node:stream'
 import { setTimeout as delay } from 'node:timers/promises'
 import type { PersistedTokenUsageEvent } from '../kv.ts'
+import type { StreamVerifyKeyBundle, StreamVerifyKeyEntry } from './live-stream.ts'
+
+export type { StreamVerifyKeyBundle, StreamVerifyKeyEntry }
 
 export const AGENT_KIT_PROTOCOL_VERSION = '2'
 export const DEFAULT_T_CENTER_URL = 'https://110.42.211.132:8080/personal-assistant/center/v1'
@@ -540,6 +543,7 @@ export interface ControlEventEnvelope {
   machineKey?: string | null
   activationState?: string
   aliasConflict?: boolean
+  streamKeyKid?: string
   data: Record<string, unknown>
 }
 
@@ -967,6 +971,7 @@ export function extractControlEvent(frame: ParsedSseFrame): ControlEventEnvelope
   const rawMachineKey = inner.machine_key !== undefined ? inner.machine_key : payload.machine_key
   const machineKey = rawMachineKey === null ? null : (String(rawMachineKey ?? '').trim() || undefined)
   const activationState = String(inner.activation_state ?? payload.activation_state ?? rawMachineAuth?.activation_state ?? '').trim().toLowerCase() || undefined
+  const streamKeyKid = String(inner.stream_key_kid ?? payload.stream_key_kid ?? '').trim() || undefined
 
   return {
     seqId,
@@ -1008,6 +1013,7 @@ export function extractControlEvent(frame: ParsedSseFrame): ControlEventEnvelope
     ...(machineKey !== undefined ? { machineKey } : {}),
     ...(activationState ? { activationState } : {}),
     ...(prevHoldConflict ? { aliasConflict: true } : {}),
+    ...(streamKeyKid ? { streamKeyKid } : {}),
     data: mergedData,
   }
 }
@@ -1306,7 +1312,18 @@ export class OpsApiClient {
       display_name?: string
       bot_role?: string
       scoped_work_order_id?: string
+      host_machine_uuid?: string
+      stream_key_kid?: string
     }>('GET', '/org/whoami', { signal })
+  }
+
+  /** Fetches host-isolated HS256 stream verify keys from Agent Center T (`GET /org/stream/verify-keys`). */
+  getStreamVerifyKeys(hostMachineUuid?: string, signal?: AbortSignal) {
+    const cleanUuid = (hostMachineUuid ?? '').trim()
+    return this.request<StreamVerifyKeyBundle & Record<string, unknown>>('GET', '/org/stream/verify-keys', {
+      query: cleanUuid ? { host_machine_uuid: cleanUuid } : undefined,
+      signal,
+    })
   }
 
   listActors(signal?: AbortSignal) {
@@ -1553,6 +1570,7 @@ export class OpsApiClient {
       target_name?: string
       activity_state?: WorkerActivityState
       waiting_for?: string
+      host_machine_uuid?: string
       upload_progress?: OpsUploadProgress
       steer_absorbed?: OpsSteerAbsorbedInfo
       token_usage?: PersistedTokenUsageEvent
@@ -1564,6 +1582,7 @@ export class OpsApiClient {
       target_name?: string
       activity_state?: WorkerActivityState
       waiting_for?: string
+      host_machine_uuid?: string
       upload_progress?: OpsUploadProgress
       steer_absorbed?: OpsSteerAbsorbedInfo
       token_usage?: PersistedTokenUsageEvent
@@ -1577,6 +1596,7 @@ export class OpsApiClient {
     const signal = typeof runIdOrPayload === 'string'
       ? maybeSignal
       : (payloadOrSignal && typeof payloadOrSignal === 'object' && 'aborted' in payloadOrSignal ? payloadOrSignal : undefined)
+    const cleanHostUuid = (payload.host_machine_uuid ?? '').trim()
     return this.request<Record<string, unknown>>('POST', '/org/heartbeat', {
       body: {
         action_text: (payload.action_text ?? '').slice(0, 400),
@@ -1584,6 +1604,7 @@ export class OpsApiClient {
         target_name: (payload.target_name ?? '').slice(0, 200),
         activity_state: payload.activity_state ?? 'idle',
         ...(payload.waiting_for !== undefined ? { waiting_for: payload.waiting_for.slice(0, 80) } : {}),
+        ...(cleanHostUuid ? { host_machine_uuid: cleanHostUuid.slice(0, 128) } : {}),
         ...(payload.upload_progress ? { upload_progress: payload.upload_progress } : {}),
         ...(payload.steer_absorbed ? { steer_absorbed: payload.steer_absorbed } : {}),
         ...(payload.token_usage ? { token_usage: payload.token_usage } : {}),

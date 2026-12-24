@@ -1,6 +1,6 @@
 /** Lifecycle, prompt/tool/skill decoration, message delivery, and budget retry tracking for orchestrator and worker DSH sessions. */
 import type { Context } from '@deepseek-ai/cordis'
-import type { Agent } from '@deepseek-ai/dsh-agent'
+import type { Agent, AssistantStreamFrame } from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-cua'
 import type {} from '@deepseek-ai/dsh-user-questions'
 import type { ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
@@ -61,6 +61,34 @@ export interface SessionsHost {
   onWorkerSessionDisposed?: (sessionId: string) => void
   /** Optional observer called whenever a live Worker agent transitions to `idle` (even after `stopTicket`). */
   onWorkerAgentIdle?: (ticketId: string) => void | Promise<void>
+  /** Optional observer for real-time Worker LLM stream frames (`agent/assistant-stream`, never Router). */
+  onWorkerAssistantStream?: (
+    ticketId: string,
+    sessionId: string,
+    frame: AssistantStreamFrame,
+    meta: { subagent: boolean },
+  ) => void
+  /** Optional observer for durable Worker session lifecycle events forwarded to the live stream (`turn/*`, `tool/*`, `assistant/message`, `llm/retry`). */
+  onWorkerLiveStreamEvent?: (
+    ticketId: string,
+    sessionId: string,
+    eventType: string,
+    data: Record<string, unknown> | undefined,
+    meta: { subagent: boolean },
+  ) => void
+  /** Optional observer for Worker subagent lifecycle transitions (`created`, `running`, `idle`, `disposed`). */
+  onWorkerSubagentState?: (
+    ticketId: string,
+    subagentSessionId: string,
+    state: 'created' | 'running' | 'idle' | 'disposed',
+  ) => void
+  /** Optional observer for Worker runtime errors (`agent/error`, never Router). */
+  onWorkerAgentError?: (
+    ticketId: string,
+    sessionId: string,
+    error: unknown,
+    meta: { turn?: number; step?: number; subagent: boolean },
+  ) => void
   /** Optional shared host desktop workstation lock ("唯一工位限制") enforcing single-Worker CUA occupancy. */
   desktopSlot?: DesktopWorkstationLock
   /** Optional extra guard run before acquiring the host desktop lock (e.g. blocks `kb_summary` or paused/revoked leases). */
@@ -180,11 +208,35 @@ export class Sessions {
   install(): void {
     const ctx = this.ctx
     ctx.on('agent/disposed', ({ agent }) => {
+      const binding = this.bindings.get(agent)
+      if (binding?.subagent && binding.parentTicketId) {
+        this.host.onWorkerSubagentState?.(binding.parentTicketId, agent.id, 'disposed')
+      }
       const ticketId = ticketOfSession(agent.id)
       if (ticketId) this.releaseDesktopWorkstation(ticketId, 'environment', agent)
       this.host.onWorkerSessionDisposed?.(agent.id)
       this.release(agent)
       this.retryHealth.clear(agent.id); this.updateModelHealth()
+    })
+    ctx.on('agent/assistant-stream', ({ agent, frame }) => {
+      if (agent.id === this.host.masterId) return
+      const binding = this.bindings.get(agent)
+      if (!binding) return
+      const ownerTicketId = binding.subagent ? binding.parentTicketId : ticketOfSession(agent.id)
+      if (!ownerTicketId) return
+      this.host.onWorkerAssistantStream?.(ownerTicketId, agent.id, frame, { subagent: Boolean(binding.subagent) })
+    })
+    ctx.on('agent/error', ({ agent, turn, step, error }) => {
+      if (agent.id === this.host.masterId) return
+      const binding = this.bindings.get(agent)
+      if (!binding) return
+      const ownerTicketId = binding.subagent ? binding.parentTicketId : ticketOfSession(agent.id)
+      if (!ownerTicketId) return
+      this.host.onWorkerAgentError?.(ownerTicketId, agent.id, error, {
+        turn,
+        step,
+        subagent: Boolean(binding.subagent),
+      })
     })
     ctx.on('session/event', (session, event) => {
       const agent = ctx.agents.get(session.id)
@@ -192,6 +244,16 @@ export class Sessions {
       if (!agent || !binding) return
       const evType: string = event.type
       const ownerTicketId = binding.subagent ? binding.parentTicketId : ticketOfSession(session.id)
+      const data = event.data && typeof event.data === 'object' && !Array.isArray(event.data)
+        ? (event.data as Record<string, unknown>)
+        : undefined
+      if (
+        ownerTicketId
+        && session.id !== this.host.masterId
+        && (evType === 'turn/start' || evType === 'turn/end' || evType === 'tool/call' || evType === 'tool/result' || evType === 'assistant/message' || evType === 'llm/retry')
+      ) {
+        this.host.onWorkerLiveStreamEvent?.(ownerTicketId, session.id, evType, data, { subagent: Boolean(binding.subagent) })
+      }
       if (
         ownerTicketId
         && (evType === 'assistant/message' || evType === 'step/start' || evType === 'request/context' || evType === 'request/header')
@@ -207,9 +269,6 @@ export class Sessions {
       this.retryHealth.observe(agent.id, event)
       this.updateModelHealth()
       if (ownerTicketId && (evType === 'turn/start' || evType === 'step/start' || evType === 'llm/retry' || evType === 'turn/end')) {
-        const data = event.data && typeof event.data === 'object' && !Array.isArray(event.data)
-          ? (event.data as Record<string, unknown>)
-          : undefined
         this.host.onWorkerTurnEvent?.(ownerTicketId, evType, data)
       }
     })
@@ -226,9 +285,12 @@ export class Sessions {
       })
     })
     ctx.on('agent/status', ({ agent, status }) => {
+      const binding = this.bindings.get(agent)
+      if (binding?.subagent && binding.parentTicketId && (status === 'running' || status === 'idle')) {
+        this.host.onWorkerSubagentState?.(binding.parentTicketId, agent.id, status)
+      }
       if (status === 'idle' && !this.host.closing()) {
         this.retryHealth.clear(agent.id); this.updateModelHealth()
-        const binding = this.bindings.get(agent)
         const ticketId = ticketOfSession(agent.id)
         if (ticketId && binding && !binding.subagent) {
           this.releaseDesktopWorkstation(ticketId, 'inputs', agent)
@@ -595,6 +657,7 @@ export class Sessions {
     const ticketId = parent === undefined ? undefined : ticketOfSession(parent)
     if (ticketId === undefined || !this.host.store.tickets.get(ticketId)) return
     this.bindings.set(agent, { disposers: this.workOnly(agent, ticketId, true), subagent: true, parentTicketId: ticketId })
+    this.host.onWorkerSubagentState?.(ticketId, agent.id, 'created')
     const snapshot = typeof agent.session.snapshotEvents === 'function' ? agent.session.snapshotEvents() : []
     this.host.onWorkerSessionBound?.(ticketId, agent.id, snapshot)
   }

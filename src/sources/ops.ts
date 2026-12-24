@@ -49,6 +49,7 @@ import {
 } from '../ops/leases.ts'
 import { isPollableUploadApproval, parseGrantSnapshot, parseHoldObject, WorkerMcpSessionManager } from '../ops/worker-mcp.ts'
 import { WorkerTransferManager } from '../ops/transfers.ts'
+import type { DshLiveStreamService } from '../ops/live-stream.ts'
 import {
   buildOpsTokenUsageEvent,
   extractTriggerAttributionFromMessage,
@@ -573,6 +574,7 @@ export interface OpsControllerHost {
   readonly workerMcp?: WorkerMcpSessionManager
   readonly transfers?: WorkerTransferManager
   readonly archiver: ContextArchiver
+  readonly liveStream?: DshLiveStreamService
   readonly stateDir?: string
   masterClient(): OpsApiClient | undefined
   config(): OpsSourceConfig | undefined
@@ -732,8 +734,36 @@ export class OpsWorkOrderController {
     if (typeof host.leases.onInstanceHalted === 'function') {
       host.leases.onInstanceHalted((instanceKey, reason) => {
         this.transfers.abortInstanceTransfers(instanceKey, reason)
+        const lease = host.leases.getByInstanceKey(instanceKey)
+        if (!lease || lease.workerRole !== 'worker') return
+        if (reason === 'paused') {
+          if (lease.ticketId) {
+            host.liveStream?.recordNotice(lease.ticketId, {
+              level: 'info',
+              code: 'worker_paused',
+              message: '当前 Worker 已暂停，实时输出流保持待命',
+            })
+          }
+        } else {
+          host.liveStream?.closeWorkerStream(lease.woId, lease.workerActorId, reason)
+        }
       })
     }
+  }
+
+  /** Notifies the local `dsh-live-stream/1` server when T advertises a new `stream_key_kid`. */
+  observeLiveStreamKeyKid(kid: string | undefined, signal?: AbortSignal): void {
+    this.host.liveStream?.observeServerStreamKeyKid(kid, signal)
+  }
+
+  /** Returns whether local `dsh-live-stream/1` verify keys are loaded in memory. */
+  hasLiveStreamVerifyKeys(): boolean {
+    return Boolean(this.host.liveStream?.activeKid())
+  }
+
+  /** Explicitly triggers a host-scoped HS256 verify-key sync from Agent Center T. */
+  syncLiveStreamVerifyKeys(signal?: AbortSignal): Promise<boolean> {
+    return this.host.liveStream?.syncVerifyKeys(signal) ?? Promise.resolve(false)
   }
 
   /** Records an Agent Center T outage (fail-closed: zero direct M fallback, surfaces exact affected tasks). */
@@ -3082,12 +3112,14 @@ export class OpsWorkOrderController {
       const piggybackEvents = this.tokenUsageReporter.shouldPiggybackOnHeartbeat()
         ? this.tokenUsageReporter.peekPending(instanceKey)
         : []
+      const hostMachineUuid = this.host.liveStream?.hostMachineUuid() || undefined
       const hbResp = await this.host.leases.clientForInstance(instanceKey).reportHeartbeat(
         lease.runId,
         {
           action_text: actionText,
           tool_name: toolName,
           target_name: targetName || lease.woId,
+          ...(hostMachineUuid ? { host_machine_uuid: hostMachineUuid } : {}),
           ...(activity?.activityState ? { activity_state: activity.activityState } : {}),
           ...(activity?.waitingFor !== undefined ? { waiting_for: activity.waitingFor } : {}),
           ...(activity?.steerAbsorbed ? { steer_absorbed: activity.steerAbsorbed } : {}),
@@ -3095,6 +3127,9 @@ export class OpsWorkOrderController {
         },
         signal,
       )
+      if (typeof hbResp?.stream_key_kid === 'string' && hbResp.stream_key_kid.trim()) {
+        this.host.liveStream?.observeServerStreamKeyKid(hbResp.stream_key_kid, signal)
+      }
       if (piggybackEvents.length > 0) {
         this.tokenUsageReporter.markHeartbeatPiggybackResponse(instanceKey, piggybackEvents, hbResp)
       }
@@ -3337,15 +3372,20 @@ export class OpsWorkOrderController {
     let sent = 0
     const master = this.host.masterClient()
     if (master) {
-      await master.reportHeartbeat(
+      const hostMachineUuid = this.host.liveStream?.hostMachineUuid() || undefined
+      const masterHbResp = await master.reportHeartbeat(
         '',
         {
           activity_state: 'idle',
           action_text: 'DSH 组织主控在线待命',
           tool_name: 'DSH-Controller',
+          ...(hostMachineUuid ? { host_machine_uuid: hostMachineUuid } : {}),
         },
         signal,
-      ).catch(() => {})
+      ).catch(() => undefined)
+      if (typeof masterHbResp?.stream_key_kid === 'string' && masterHbResp.stream_key_kid.trim()) {
+        this.host.liveStream?.observeServerStreamKeyKid(masterHbResp.stream_key_kid, signal)
+      }
     }
     for (const lease of this.host.leases.listActive(this.envScope())) {
       if (lease.workerRole !== 'worker' || lease.status !== 'active' || !lease.runId || !lease.workerToken) continue
@@ -3712,6 +3752,11 @@ export class OpsWorkOrderController {
     signal?: AbortSignal,
   ): Promise<{ intervened: boolean; workOrderId: string; sealedTask?: boolean; notifiedChat?: boolean }> {
     this.turnProgress.delete(ticketId)
+    this.host.liveStream?.recordNotice(ticketId, {
+      level: 'warn',
+      code: 'operator_esc_intervene',
+      message: '管理员在云端按下 ESC 紧急介入暂停，已停止云端桌面操作并释放键鼠与桌面工位',
+    })
     await this.host.haltWorkerTurn(ticketId, 'operator_esc_intervene').catch(() => {})
     const lease = this.host.leases.getByTicket(ticketId)
     const woId = lease?.woId || workOrderId
@@ -6452,6 +6497,7 @@ async function watchControllerEvents(ctx: Context, source: SourceContext, signal
           backoffMs = 2_000
           opsController.clearTOutage()
           opsController.setControllerSseConnected(true)
+          opsController.observeLiveStreamKeyKid(ev.streamKeyKid, signal)
           const prevHubId = source.state.get(KV.ops.lastHubInstanceId)
           if (ev.hubInstanceId && prevHubId && prevHubId !== ev.hubInstanceId) {
             source.state.set(KV.ops.controllerEventCursorByEnv(cfg.envScope), 0)
@@ -6521,6 +6567,7 @@ async function watchWorkerEventStreams(ctx: Context, source: SourceContext, sign
               if (ev.event === 'connected') {
                 backoffMs = 1_500
                 opsController.setWorkerSseConnected(instKey, true)
+                opsController.observeLiveStreamKeyKid(ev.streamKeyKid, workerAbort.signal)
                 const shouldCatchUp = needsReconnectCatchup || !opsController.hasInitialWorkerSynced(instKey)
                 connectedOnce = true
                 needsReconnectCatchup = false
@@ -6651,6 +6698,9 @@ async function watchSyncAndControl(ctx: Context, source: SourceContext, signal: 
       const nowMs = Date.now()
       if (nowMs - lastHeartbeat >= HEARTBEAT_INTERVAL_MS) {
         await opsController.sendActiveHeartbeats(signal)
+        if (!opsController.hasLiveStreamVerifyKeys()) {
+          await opsController.syncLiveStreamVerifyKeys(signal).catch(() => false)
+        }
         lastHeartbeat = nowMs
       }
       if (nowMs - lastFullSync >= cfg.pollSeconds * 1000) {

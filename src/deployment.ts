@@ -84,6 +84,8 @@ export interface OpsDeploymentInfo {
   displayName: string
   botRole: string
   hubInstanceId: string
+  hostMachineUuid?: string
+  streamKeyKid?: string
 }
 
 export interface Deployment extends Machine {
@@ -114,6 +116,8 @@ export interface OpsSetupProbeClient {
     display_name?: string
     bot_role?: string
     scoped_work_order_id?: string
+    host_machine_uuid?: string
+    stream_key_kid?: string
   }>
   listActors(): Promise<{
     actors?: Array<{
@@ -250,6 +254,9 @@ export async function resolveOpsDeployment(
     throw new SetupError('opsEnvMismatch', { actual: actualEnv, expected: cfg.envScope })
   }
 
+  const hostMachineUuid = String(me.host_machine_uuid ?? '').trim() || undefined
+  const streamKeyKid = String(me.stream_key_kid ?? '').trim() || undefined
+
   return {
     ...machine,
     ops: {
@@ -262,6 +269,8 @@ export async function resolveOpsDeployment(
       displayName: String(actor.display_name ?? me.display_name ?? actor.username ?? actorId),
       botRole: botRole || 'controller',
       hubInstanceId: String(control.hub_instance_id ?? `agent-center:${cfg.envScope}`),
+      ...(hostMachineUuid ? { hostMachineUuid } : {}),
+      ...(streamKeyKid ? { streamKeyKid } : {}),
     },
   }
 }

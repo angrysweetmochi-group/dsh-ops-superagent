@@ -44,6 +44,7 @@ import { WorkerLeaseManager } from '../ops/leases.ts'
 import { WorkerTransferManager } from '../ops/transfers.ts'
 import { WorkerMcpSessionManager } from '../ops/worker-mcp.ts'
 import { LocalF2Router, resolveTrustedF2LocalEntry } from '../ops/f2-local.ts'
+import { DshLiveStreamService, makeWorkerStreamKey, type ResolvedWorkerStreamTarget } from '../ops/live-stream.ts'
 import { Sessions } from './sessions.ts'
 import { DesktopEscMonitor } from './desktop-esc-monitor.ts'
 import { DesktopWorkstationLock } from './desktop-slot.ts'
@@ -83,6 +84,7 @@ export class Runtime extends Service implements SourceHost {
   readonly transfers: WorkerTransferManager
   readonly archiver: ContextArchiver
   readonly f2Local: LocalF2Router
+  readonly liveStream: DshLiveStreamService
   readonly opsController: OpsWorkOrderController
   readonly ready: Promise<void>
   private readonly board = new HealthBoard()
@@ -167,6 +169,50 @@ export class Runtime extends Service implements SourceHost {
       const f2Local = this.f2Local = new LocalF2Router({
         resolveEntry: () => resolveTrustedF2LocalEntry({ stateDir: machine.stateDir }),
         health: board.claim('f2-local'),
+        logger: ctx.logger,
+      })
+
+      const resolveEnvScope = () => this.opsConfig()?.envScope ?? (setup.configured() ? setup.deployment.ops.envScope : undefined)
+      const toWorkerStreamTarget = (lease: ReturnType<WorkerLeaseManager['getByTicket']>): ResolvedWorkerStreamTarget | undefined => {
+        if (!lease || lease.workerRole !== 'worker' || !lease.ticketId) return undefined
+        if (lease.status !== 'active' && lease.status !== 'paused') return undefined
+        if (lease.removedFromOrder || lease.adminOverrideStopped) return undefined
+        let streamKey = ''
+        try {
+          streamKey = makeWorkerStreamKey(lease.woId, lease.workerActorId)
+        } catch {
+          return undefined
+        }
+        return {
+          streamKey,
+          workOrderId: lease.woId,
+          actorId: lease.workerActorId,
+          ticketId: lease.ticketId,
+          sessionId: workerSessionId(lease.ticketId),
+          ...(lease.runId ? { runId: lease.runId } : {}),
+          ...(lease.instanceId ? { instanceId: lease.instanceId } : {}),
+          status: lease.status,
+          running: Boolean(runtime.executor?.isTurnRunning(lease.ticketId)),
+        }
+      }
+      const skipGlobalProviderFileInVitest = Boolean(process.env.VITEST) && !String(process.env.OPS_STREAM_PROVIDER_DIR ?? '').trim()
+      const liveStream = this.liveStream = new DshLiveStreamService({
+        resolveWorkerByStreamKey: streamKey => {
+          const scope = resolveEnvScope()
+          for (const lease of leases.listActive(scope)) {
+            const target = toWorkerStreamTarget(lease)
+            if (target && target.streamKey === streamKey) return target
+          }
+          return undefined
+        },
+        resolveWorkerByTicketId: ticketId => toWorkerStreamTarget(leases.getByTicket(ticketId)),
+        fetchVerifyKeys: async (hostUuid, signal) => {
+          const client = this.opsClient()
+          if (!client) return undefined
+          return client.getStreamVerifyKeys(hostUuid || undefined, signal)
+        },
+        envScope: resolveEnvScope,
+        skipProviderFile: skipGlobalProviderFileInVitest,
         logger: ctx.logger,
       })
 
@@ -258,7 +304,29 @@ export class Runtime extends Service implements SourceHost {
           this.opsController?.clearWorkerTokenUsageSession(sessionId)
         },
         onWorkerAgentIdle: ticketId => {
+          liveStream.flushWorker(ticketId)
           void this.opsController?.flushPendingPostTurnCleanup(ticketId).catch(() => {})
+        },
+        onWorkerAssistantStream: (ticketId, _sessionId, frame, meta) => {
+          liveStream.recordAssistantStreamFrame(
+            ticketId,
+            frame as unknown as { type: string; turn?: number; step?: number; chunk?: Record<string, unknown> },
+            meta,
+          )
+        },
+        onWorkerLiveStreamEvent: (ticketId, _sessionId, eventType, data, meta) => {
+          liveStream.recordSessionEvent(ticketId, eventType, data, meta)
+        },
+        onWorkerSubagentState: (ticketId, subagentSessionId, state) => {
+          liveStream.recordSubagentState(ticketId, subagentSessionId, state)
+        },
+        onWorkerAgentError: (ticketId, _sessionId, error, meta) => {
+          if (meta.subagent) return
+          liveStream.recordNotice(ticketId, {
+            level: 'error',
+            code: 'agent_error',
+            message: error instanceof Error ? error.message : String(error ?? 'Worker 执行异常'),
+          })
         },
       })
       const policyChanged: EngineForSettings['policyChanged'] = (from, to, eff) => { this.engine.policyChanged(from, to, eff) }
@@ -335,6 +403,7 @@ export class Runtime extends Service implements SourceHost {
         workerMcp,
         transfers,
         archiver,
+        liveStream,
         masterClient: () => this.opsClient(),
         config: () => this.opsConfig(),
         isTurnRunning: ticketId => executor.isTurnRunning(ticketId),
@@ -487,6 +556,17 @@ export class Runtime extends Service implements SourceHost {
     }
     this.sessions.install()
     this.executor.install()
+    if (this.setup.deployment.ops.hostMachineUuid) {
+      this.liveStream.setHostMachineUuid(this.setup.deployment.ops.hostMachineUuid)
+    }
+    await this.liveStream.start().catch(error => {
+      this.ctx.logger.warn('dsh-ops-superagent: live-stream server failed to start: %s', String(error))
+    })
+    if (this.setup.deployment.ops.streamKeyKid) {
+      this.liveStream.observeServerStreamKeyKid(this.setup.deployment.ops.streamKeyKid, this.lifetime)
+    } else {
+      void this.liveStream.syncVerifyKeys(this.lifetime).catch(() => {})
+    }
     await this.sessions.ensure(this.masterId, this.machine.stateDir, 'dsh-ops-superagent 主控会话', 'orchestrator')
     for (const id of this.settings.syncable()) await this.settings.sync(id).catch(() => {})
     if (this.closing()) return
@@ -542,6 +622,7 @@ export class Runtime extends Service implements SourceHost {
       await this.opsController.flushAllPendingTokenUsage(AbortSignal.timeout(3_000)).catch(() => {})
       this.desktopEscMonitor.dispose()
       this.desktopSlot.forceReleaseAll()
+      await this.liveStream.stop().catch(() => {})
       await this.f2Local.dispose()
       this.sessions.dispose()
       for (const dispose of this.disposers.reverse()) dispose()

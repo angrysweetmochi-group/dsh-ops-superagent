@@ -1,0 +1,2019 @@
+/**
+ * On-demand read-only DSH Live Stream server (`CM-016 / dsh-live-stream/1`) for SuperAgent Workers (`provider="dsh-worker"`).
+ *
+ * Security, Isolation & Performance Invariants:
+ * 1. Zero subscribers -> zero external traffic, zero heartbeat timers, zero disk/SQLite writes.
+ * 2. Loopback-only (`127.0.0.1`) HTTP `GET` read-only server exposing ONLY `/dsh-stream/v1/health`
+ *    and `/dsh-stream/v1/sessions/:stream_key/events`. Never accepts mutations or prompt injection.
+ * 3. Strict 1:1 Worker binding (`wo:{work_order_id}:worker:{actor_id}`): never leaks Router (`masterId`),
+ *    `kb_summary` sessions, or any other work order's output.
+ * 4. Offline HS256 JWT (`typ="DSH-STREAM"`) verification via `node:crypto` (`timingSafeEqual`) using
+ *    host-isolated verify keys synced from Agent Center T strictly in memory (NEVER persisted to disk or logged).
+ * 5. Pure in-memory bounded ring buffer per `stream_key` (<= 300 events and <= 512 KiB), 100ms / 1 KiB
+ *    delta coalescing, <= 16 KiB single-frame cap, mandatory credential/secret/base64-image redaction,
+ *    <= 1s disconnect cleanup, and non-blocking slow-consumer cutoff (> 256 KiB queue or > 10s stall).
+ * 6. Silent observation with zero user consent prompts (Dedicated Agent-PC rule).
+ */
+import { createHmac, timingSafeEqual } from 'node:crypto'
+import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
+import type { AddressInfo } from 'node:net'
+import { homedir } from 'node:os'
+import { dirname, join, resolve } from 'node:path'
+
+export const LIVE_STREAM_PROTOCOL = 'dsh-live-stream/1'
+export const LIVE_STREAM_PROVIDER_SCHEMA = 'dsh-live-stream-provider/1'
+export const LIVE_STREAM_SERVICE = 'dsh.live-stream'
+export const LIVE_STREAM_PROVIDER = 'dsh-worker'
+export const LIVE_STREAM_SCOPE = 'dsh.stream.read'
+export const LIVE_STREAM_ISSUER = 'agent-center'
+export const LIVE_STREAM_BASE_PATH = '/dsh-stream/v1'
+export const LIVE_STREAM_PROVIDER_FILENAME = 'dsh-worker.json'
+export const LIVE_STREAM_KEY_BUNDLE_SCHEMA = 'dsh-stream-verify-keys/1'
+
+export const DEFAULT_RING_MAX_EVENTS = 300
+export const DEFAULT_RING_MAX_BYTES = 512 * 1024
+export const DEFAULT_DELTA_COALESCE_MS = 100
+export const DEFAULT_DELTA_FLUSH_BYTES = 1024
+export const DEFAULT_MAX_FRAME_BYTES = 16 * 1024
+export const DEFAULT_HEARTBEAT_INTERVAL_MS = 15_000
+export const DEFAULT_SLOW_CONSUMER_MAX_QUEUE_BYTES = 256 * 1024
+export const DEFAULT_SLOW_CONSUMER_MAX_BLOCK_MS = 10_000
+export const MAX_GRANT_TTL_SEC = 600
+export const DEFAULT_CLOCK_SKEW_SEC = 30
+
+const SAFE_KEY_PART_RE = /^[A-Za-z0-9._:-]{1,96}$/
+const STREAM_KEY_RE = /^[A-Za-z0-9._:-]{1,128}$/
+const MACHINE_UUID_RE = /^[A-Za-z0-9_.:-]{1,128}$/
+
+export type LiveStreamEventType =
+  | 'stream.hello'
+  | 'turn.start'
+  | 'thinking.delta'
+  | 'text.delta'
+  | 'tool.start'
+  | 'tool.delta'
+  | 'tool.end'
+  | 'subagent.state'
+  | 'turn.end'
+  | 'stream.notice'
+  | 'stream.heartbeat'
+
+export interface LiveStreamEnvelope {
+  v: 1
+  seq: number
+  ts: string
+  type: LiveStreamEventType
+  source: 'worker'
+  work_order_id: string
+  actor_id: string
+  turn_id: string
+  replay: boolean
+  payload: Record<string, unknown>
+}
+
+export interface StreamVerifyKeyEntry {
+  kid: string
+  kty?: string
+  alg?: string
+  k: string
+}
+
+export interface StreamVerifyKeyBundle {
+  ok?: boolean
+  schema?: string
+  protocol?: string
+  alg?: string
+  env_scope?: string
+  provider?: string
+  host_machine_uuid?: string
+  active_kid?: string
+  keys?: StreamVerifyKeyEntry[]
+  clock_skew_sec?: number
+  refresh_after_sec?: number
+}
+
+export interface StreamProviderDeclaration {
+  schema: typeof LIVE_STREAM_PROVIDER_SCHEMA
+  service: typeof LIVE_STREAM_SERVICE
+  provider: typeof LIVE_STREAM_PROVIDER
+  host: '127.0.0.1'
+  port: number
+  pid: number
+  started_at: string
+  base_path: typeof LIVE_STREAM_BASE_PATH
+}
+
+export interface VerifiedStreamGrantClaims {
+  v: number
+  iss: string
+  aud: string
+  env_scope?: string
+  scope: string
+  jti?: string
+  iat: number
+  exp: number
+  provider: string
+  target_kind?: string
+  host_machine_uuid: string
+  work_order_id: string
+  actor_id?: string
+  agent_id?: string
+  instance_id?: string
+  run_id?: string
+  stream_key: string
+  viewer_role?: string
+  viewer_id?: string
+  stream_session_id?: string
+}
+
+export interface ResolvedWorkerStreamTarget {
+  streamKey: string
+  workOrderId: string
+  actorId: string
+  ticketId: string
+  sessionId: string
+  runId?: string
+  instanceId?: string
+  status: 'active' | 'paused'
+  running: boolean
+}
+
+export interface StreamTokenVerifyResult {
+  ok: true
+  kid: string
+  claims: VerifiedStreamGrantClaims
+}
+
+export interface StreamTokenVerifyFailure {
+  ok: false
+  status: 401 | 403
+  code: string
+  message: string
+  unknownKid?: string
+}
+
+export type StreamTokenVerification = StreamTokenVerifyResult | StreamTokenVerifyFailure
+
+export interface ResolveHostMachineUuidOptions {
+  explicitUuid?: string
+  env?: NodeJS.ProcessEnv
+  platform?: NodeJS.Platform
+  homeDir?: string
+  fetchImpl?: typeof fetch
+  allowLoopbackProbe?: boolean
+  loopbackTimeoutMs?: number
+}
+
+export interface DshLiveStreamServiceOptions {
+  /** Resolves a `stream_key` strictly to an active/paused Worker target (never Router or `kb_summary`). */
+  resolveWorkerByStreamKey: (streamKey: string) => ResolvedWorkerStreamTarget | undefined
+  /** Resolves a Worker `ticketId` to its active/paused `(workOrderId, actorId, streamKey)` identity. */
+  resolveWorkerByTicketId: (ticketId: string) => ResolvedWorkerStreamTarget | undefined
+  /** Fetches fresh host-scoped HS256 verify keys from Agent Center T (`GET /org/stream/verify-keys`). */
+  fetchVerifyKeys?: (hostMachineUuid: string, signal?: AbortSignal) => Promise<StreamVerifyKeyBundle | undefined>
+  /** Optional current environment scope (`prod` or `demo`) for strict `env_scope` claim enforcement. */
+  envScope?: () => string | undefined
+  /** Optional explicit host machine UUID override (otherwise resolved read-only from `ops-bridge` / env). */
+  hostMachineUuid?: string
+  /** Optional explicit provider discovery directory (overrides `OPS_STREAM_PROVIDER_DIR` / default). */
+  providerDir?: string
+  /** Skip writing the provider discovery JSON file (e.g. isolated unit tests). */
+  skipProviderFile?: boolean
+  /** Loopback bind port (defaults to `0` for OS-assigned ephemeral free port on `127.0.0.1`). */
+  port?: number
+  /** Bounded ring-buffer event count cap per `stream_key` (default `300`). */
+  maxRingEvents?: number
+  /** Bounded ring-buffer byte cap per `stream_key` (default `512 KiB`). */
+  maxRingBytes?: number
+  /** Delta coalescing window in ms (default `100` ms). */
+  deltaCoalesceMs?: number
+  /** Immediate flush byte threshold for delta coalescing (default `1024` B). */
+  deltaFlushBytes?: number
+  /** Maximum single SSE frame `data` byte length (default `16 KiB`). */
+  maxFrameBytes?: number
+  /** SSE heartbeat interval in ms (default `15_000` ms). */
+  heartbeatIntervalMs?: number
+  /** Slow-consumer buffered queue cutoff in bytes (default `256 KiB`). */
+  slowConsumerMaxQueueBytes?: number
+  /** Slow-consumer continuous backpressure timeout in ms (default `10_000` ms). */
+  slowConsumerMaxBlockMs?: number
+  /** Minimum interval between on-demand unknown-kid verify-key refreshes (default `2_000` ms). */
+  unknownKidRefreshCooldownMs?: number
+  /** Clock function (ms since epoch) for deterministic tests. */
+  nowMs?: () => number
+  /** Optional process env & platform overrides for tests. */
+  env?: NodeJS.ProcessEnv
+  platform?: NodeJS.Platform
+  fetchImpl?: typeof fetch
+  allowLoopbackIdentityProbe?: boolean
+  logger?: {
+    info?: (msg: string, ...args: unknown[]) => void
+    warn?: (msg: string, ...args: unknown[]) => void
+  }
+}
+
+/** Builds the canonical T-aligned `stream_key` for a Worker instance (`wo:{woId}:worker:{actorId}`). */
+export function makeWorkerStreamKey(workOrderId: string, actorId: string): string {
+  const wo = String(workOrderId ?? '').trim()
+  const act = String(actorId ?? '').trim()
+  if (!SAFE_KEY_PART_RE.test(wo) || !SAFE_KEY_PART_RE.test(act)) {
+    throw new Error(`Invalid stream_key components: work_order_id=${wo}, actor_id=${act}`)
+  }
+  const key = `wo:${wo}:worker:${act}`
+  if (!STREAM_KEY_RE.test(key)) {
+    throw new Error(`Generated stream_key exceeds allowed format: ${key}`)
+  }
+  return key
+}
+
+/** Parses a canonical Worker `stream_key` (`wo:{work_order_id}:worker:{actor_id}`). */
+export function parseWorkerStreamKey(streamKey: string): { workOrderId: string; actorId: string } | null {
+  const raw = String(streamKey ?? '').trim()
+  if (!STREAM_KEY_RE.test(raw)) return null
+  const match = /^wo:([^:]+):worker:(.+)$/.exec(raw)
+  if (!match) return null
+  const workOrderId = match[1]!.trim()
+  const actorId = match[2]!.trim()
+  if (!workOrderId || !actorId) return null
+  return { workOrderId, actorId }
+}
+
+/** Resolves the stream-providers discovery directory (`OPS_STREAM_PROVIDER_DIR` or platform default). */
+export function resolveStreamProviderDir(opts: {
+  providerDir?: string
+  env?: NodeJS.ProcessEnv
+  platform?: NodeJS.Platform
+  homeDir?: string
+} = {}): string {
+  if (opts.providerDir && opts.providerDir.trim()) {
+    return resolve(opts.providerDir.trim())
+  }
+  const env = opts.env ?? process.env
+  const envDir = String(env.OPS_STREAM_PROVIDER_DIR ?? '').trim()
+  if (envDir) return resolve(envDir)
+  const platform = opts.platform ?? process.platform
+  if (platform === 'win32') {
+    const programData = String(env.ProgramData || env.PROGRAMDATA || 'C:\\ProgramData').trim() || 'C:\\ProgramData'
+    return join(programData, 'PyCCD', 'ops-bridge', 'runtime', 'stream-providers')
+  }
+  const home = opts.homeDir ?? homedir()
+  return join(home, '.pyccd', 'ops-bridge', 'runtime', 'stream-providers')
+}
+
+export function resolveStreamProviderFilePath(opts: Parameters<typeof resolveStreamProviderDir>[0] = {}): string {
+  return join(resolveStreamProviderDir(opts), LIVE_STREAM_PROVIDER_FILENAME)
+}
+
+function normalizeMachineUuid(raw: unknown): string {
+  const val = String(raw ?? '').trim()
+  return val && MACHINE_UUID_RE.test(val) ? val : ''
+}
+
+function readUuidFromJsonFile(filePath: string): string {
+  try {
+    if (!existsSync(filePath)) return ''
+    const parsed = JSON.parse(readFileSync(filePath, 'utf8')) as Record<string, unknown>
+    if (!parsed || typeof parsed !== 'object') return ''
+    const machine = parsed.machine && typeof parsed.machine === 'object'
+      ? (parsed.machine as Record<string, unknown>)
+      : undefined
+    return (
+      normalizeMachineUuid(machine?.machine_uuid)
+      || normalizeMachineUuid(parsed.machine_uuid)
+      || normalizeMachineUuid(parsed.cached_machine_uuid)
+    )
+  } catch {
+    return ''
+  }
+}
+
+/**
+ * Resolves this host's `host_machine_uuid` strictly in read-only mode (env override -> local `ops-bridge`
+ * discovery/state JSON -> optional loopback `GET http://127.0.0.1:<port>/api/v1/identity`).
+ */
+export async function resolveHostMachineUuid(opts: ResolveHostMachineUuidOptions = {}): Promise<string> {
+  const explicit = normalizeMachineUuid(opts.explicitUuid)
+  if (explicit) return explicit
+
+  const env = opts.env ?? process.env
+  for (const key of [
+    'OPS_HOST_MACHINE_UUID',
+    'DSH_OPS_HOST_MACHINE_UUID',
+    'DOT_WORKER_HOST_MACHINE_UUID',
+    'OPS_MACHINE_UUID',
+  ]) {
+    const candidate = normalizeMachineUuid(env[key])
+    if (candidate) return candidate
+  }
+
+  const platform = opts.platform ?? process.platform
+  const home = opts.homeDir ?? homedir()
+  const fileCandidates: string[] = []
+  const explicitStateDir = String(env.OPS_PLUGIN_STATE_DIR || env.OPS_MSGCENTER_STATE_DIR || '').trim()
+  if (explicitStateDir) {
+    fileCandidates.push(join(resolve(explicitStateDir), 'runtime.json'))
+    fileCandidates.push(join(resolve(explicitStateDir), 'state.json'))
+  }
+  if (platform === 'win32') {
+    const programData = String(env.ProgramData || env.PROGRAMDATA || 'C:\\ProgramData').trim() || 'C:\\ProgramData'
+    fileCandidates.push(join(programData, 'OpsBridge', 'runtime.json'))
+    const localAppData = String(env.LOCALAPPDATA ?? '').trim()
+    if (localAppData) {
+      fileCandidates.push(join(localAppData, 'PyCCD', 'ops-bridge', 'runtime.json'))
+      fileCandidates.push(join(localAppData, 'PyCCD', 'ops-bridge', 'state.json'))
+    }
+  }
+  fileCandidates.push(join(home, '.pyccd', 'ops-bridge', 'runtime.json'))
+  fileCandidates.push(join(home, '.pyccd', 'ops-bridge', 'state.json'))
+
+  for (const filePath of fileCandidates) {
+    const found = readUuidFromJsonFile(filePath)
+    if (found) return found
+  }
+
+  if (opts.allowLoopbackProbe !== false) {
+    const fetchFn = opts.fetchImpl ?? globalThis.fetch
+    if (typeof fetchFn === 'function') {
+      const rawPort = Number(env.OPS_MSGCENTER_PORT || 47800)
+      const port = Number.isInteger(rawPort) && rawPort >= 1024 && rawPort <= 65535 ? rawPort : 47800
+      const timeoutMs = Math.max(200, Math.min(opts.loopbackTimeoutMs ?? 1500, 5000))
+      const ac = new AbortController()
+      const timer = setTimeout(() => ac.abort(), timeoutMs)
+      timer.unref?.()
+      try {
+        const resp = await fetchFn(`http://127.0.0.1:${port}/api/v1/identity`, {
+          method: 'GET',
+          headers: { Accept: 'application/json' },
+          signal: ac.signal,
+        })
+        if (resp.ok) {
+          const data = (await resp.json()) as Record<string, unknown>
+          const machine = data?.machine && typeof data.machine === 'object'
+            ? (data.machine as Record<string, unknown>)
+            : undefined
+          const uuid = (
+            normalizeMachineUuid(data?.machine_uuid)
+            || normalizeMachineUuid(machine?.machine_uuid)
+          )
+          if (uuid) return uuid
+        }
+      } catch {
+        // Loopback ops-bridge not running or unreachable; fall through gracefully.
+      } finally {
+        clearTimeout(timer)
+      }
+    }
+  }
+
+  return ''
+}
+
+// ==================== Mandatory Output Redaction & Base64 Image Stripping ====================
+
+const SENSITIVE_FIELD_NAMES = new Set([
+  'password',
+  'passwd',
+  'pwd',
+  'secret',
+  'client_secret',
+  'api_key',
+  'apikey',
+  'access_token',
+  'refresh_token',
+  'auth_token',
+  'bot_token',
+  'worker_token',
+  'stream_grant_token',
+  'authorization',
+  'cookie',
+  'set-cookie',
+  'set_cookie',
+  'private_key',
+  'signing_secret',
+  'x-bot-token',
+  'x-ops-ui-token',
+  'x-ops-token',
+  'x-pyccd-caller-token',
+  'x-agent-signature',
+  'qianfan_password',
+])
+
+const IMAGE_BINARY_FIELD_NAMES = new Set([
+  'image',
+  'image_base64',
+  'image_data',
+  'data_url',
+  'b64_json',
+  'screenshot_base64',
+  'base64',
+  'png_base64',
+  'jpeg_base64',
+])
+
+const REDACTION_PATTERNS: ReadonlyArray<[RegExp, string | ((...args: string[]) => string)]> = [
+  // PEM private key blocks (must run before single-line patterns)
+  [/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g, '[REDACTED_PRIVATE_KEY]'],
+  // Inline base64 images / data URLs (strictly forbidden in SSE frames)
+  [/data:image\/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=\s]{16,}/gi, '[IMAGE_BASE64_OMITTED]'],
+  // Platform bot & worker credentials
+  [/\bopsbot_[A-Za-z0-9._-]{4,}\b/g, '[REDACTED_OPSBOT_TOKEN]'],
+  [/\bopsworker_[A-Za-z0-9._-]{4,}\b/g, '[REDACTED_OPSWORKER_TOKEN]'],
+  // Standard 3-part JWTs (e.g. eyJ... . eyJ... . sig)
+  [/\beyJ[A-Za-z0-9_-]{6,}\.eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\b/g, '[REDACTED_JWT]'],
+  // Bearer headers / tokens
+  [/(\bBearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi, '$1[REDACTED]'],
+  // LLM / cloud API keys (`sk-...`, `sk-proj-...`, `sk-ant-...`)
+  [/\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{12,}\b/g, '[REDACTED_API_KEY]'],
+  // Cookie & Set-Cookie headers
+  [/(\b(?:Set-)?Cookie\s*[:=]\s*)[^\r\n;]+(?:;[^\r\n]*)?/gi, '$1[REDACTED_COOKIE]'],
+  // Platform / internal custom auth headers (`X-Ops-*`, `X-Bot-Token`, `X-Agent-Signature`, `X-PyCCD-Caller-Token`)
+  [/(\b(?:X-Ops-[A-Za-z0-9-]+|X-Bot-Token|X-Agent-Signature|X-PyCCD-Caller-Token|X-Caller-Token)\s*[:=]\s*)[^\s"',;}\]]+/gi, '$1[REDACTED]'],
+  // JSON-quoted sensitive key/value pairs: `"password": "secret"`
+  [
+    /("(?:password|passwd|secret|client_secret|api_key|apikey|access_token|refresh_token|auth_token|bot_token|worker_token|stream_grant_token|private_key|signing_secret|cookie|set_cookie|authorization|qianfan_password)"\s*:\s*")([^"\\]*(?:\\.[^"\\]*)*)(")/gi,
+    '$1[REDACTED]$3',
+  ],
+  // Query / env / INI assignments: `password=xxx`, `BOT_TOKEN=xxx`, `OPENAI_API_KEY=xxx`
+  [
+    /(\b(?:[A-Z0-9_]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|APIKEY|PRIVATE_KEY|COOKIE)|password|passwd|secret|api_key|apikey|access_token|refresh_token|bot_token|worker_token|qianfan_password)\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s&,;}\]]+)/gi,
+    '$1[REDACTED]',
+  ],
+]
+
+/** Redacts all credentials, tokens, JWTs, cookies, private keys, passwords, and base64 images from arbitrary text. */
+export function redactLiveStreamText(input: string): string {
+  if (!input) return ''
+  let out = String(input)
+  for (const [pattern, replacement] of REDACTION_PATTERNS) {
+    out = typeof replacement === 'string'
+      ? out.replace(pattern, replacement)
+      : out.replace(pattern, replacement)
+  }
+  return out
+}
+
+/** Recursively sanitizes structured objects/arrays before serialization into SSE payloads. */
+export function sanitizeLiveStreamValue(value: unknown, maxDepth = 4): unknown {
+  if (value === null || value === undefined) return value
+  if (typeof value === 'string') return redactLiveStreamText(value)
+  if (typeof value === 'number' || typeof value === 'boolean') return value
+  if (maxDepth <= 0) return '[TRUNCATED]'
+  if (Array.isArray(value)) {
+    return value.slice(0, 32).map(item => sanitizeLiveStreamValue(item, maxDepth - 1))
+  }
+  if (typeof value === 'object') {
+    const out: Record<string, unknown> = {}
+    const entries = Object.entries(value as Record<string, unknown>)
+    for (const [k, v] of entries.slice(0, 64)) {
+      const lower = k.trim().toLowerCase()
+      if (IMAGE_BINARY_FIELD_NAMES.has(lower) && typeof v === 'string' && v.length > 64) {
+        out[k] = '[IMAGE_BASE64_OMITTED]'
+        continue
+      }
+      if (SENSITIVE_FIELD_NAMES.has(lower) || lower.startsWith('x-ops-') || lower.endsWith('_token') || lower.endsWith('_secret') || lower.endsWith('_password') || lower.endsWith('_api_key')) {
+        out[k] = '[REDACTED]'
+        continue
+      }
+      out[k] = sanitizeLiveStreamValue(v, maxDepth - 1)
+    }
+    return out
+  }
+  return redactLiveStreamText(String(value))
+}
+
+function truncateUtf8(text: string, maxBytes: number): { text: string; truncated: boolean } {
+  if (maxBytes <= 0) return { text: '', truncated: text.length > 0 }
+  if (Buffer.byteLength(text, 'utf8') <= maxBytes) return { text, truncated: false }
+  const suffix = '…[truncated]'
+  const suffixBytes = Buffer.byteLength(suffix, 'utf8')
+  const budget = Math.max(0, maxBytes - suffixBytes)
+  // Binary search by UTF-16 code units, respecting surrogate pairs
+  let lo = 0
+  let hi = text.length
+  while (lo < hi) {
+    const mid = Math.ceil((lo + hi) / 2)
+    const slice = text.slice(0, mid)
+    if (Buffer.byteLength(slice, 'utf8') <= budget) lo = mid
+    else hi = mid - 1
+  }
+  let end = lo
+  if (end > 0) {
+    const code = text.charCodeAt(end - 1)
+    if (code >= 0xd800 && code <= 0xdbff) end--
+  }
+  return { text: `${text.slice(0, end)}${suffix}`, truncated: true }
+}
+
+/**
+ * Ensures any single SSE `data` JSON payload never exceeds `maxFrameBytes` (default 16 KiB).
+ * Trims string fields cleanly while keeping envelope metadata valid lossless JSON.
+ */
+export function enforceFrameSizeCap(
+  envelope: LiveStreamEnvelope,
+  maxFrameBytes = DEFAULT_MAX_FRAME_BYTES,
+): { envelope: LiveStreamEnvelope; json: string; bytes: number } {
+  let current: LiveStreamEnvelope = envelope
+  let json = JSON.stringify(current)
+  let bytes = Buffer.byteLength(json, 'utf8')
+  if (bytes <= maxFrameBytes) return { envelope: current, json, bytes }
+
+  const payload: Record<string, unknown> = { ...current.payload }
+  // First trim known large text fields proportionally
+  const textKeys = ['delta', 'text', 'args_preview', 'result_preview', 'message', 'summary']
+  const overhead = bytes - textKeys.reduce((acc, k) => acc + (typeof payload[k] === 'string' ? Buffer.byteLength(payload[k] as string, 'utf8') : 0), 0)
+  const avail = Math.max(256, maxFrameBytes - overhead - 256)
+  for (const k of textKeys) {
+    if (typeof payload[k] === 'string') {
+      const trimmed = truncateUtf8(payload[k] as string, avail)
+      payload[k] = trimmed.text
+      if (trimmed.truncated) payload.truncated = true
+    }
+  }
+  current = { ...current, payload }
+  json = JSON.stringify(current)
+  bytes = Buffer.byteLength(json, 'utf8')
+  if (bytes <= maxFrameBytes) return { envelope: current, json, bytes }
+
+  // Hard fallback: drop bulky payload keys and preserve a minimal truncated preview
+  const fallbackPreview = typeof current.payload.delta === 'string'
+    ? current.payload.delta
+    : typeof current.payload.text === 'string'
+      ? current.payload.text
+      : typeof current.payload.result_preview === 'string'
+        ? current.payload.result_preview
+        : typeof current.payload.args_preview === 'string'
+          ? current.payload.args_preview
+          : typeof current.payload.message === 'string'
+            ? current.payload.message
+            : ''
+  const minimalBase: LiveStreamEnvelope = {
+    ...current,
+    payload: {
+      ...(typeof current.payload.call_id === 'string' ? { call_id: current.payload.call_id } : {}),
+      ...(typeof current.payload.tool_name === 'string' ? { tool_name: current.payload.tool_name } : {}),
+      ...(typeof current.payload.is_error === 'boolean' ? { is_error: current.payload.is_error } : {}),
+      truncated: true,
+      text: '',
+    },
+  }
+  const baseBytes = Buffer.byteLength(JSON.stringify(minimalBase), 'utf8')
+  const remaining = Math.max(0, maxFrameBytes - baseBytes - 64)
+  minimalBase.payload.text = truncateUtf8(fallbackPreview, remaining).text
+  json = JSON.stringify(minimalBase)
+  bytes = Buffer.byteLength(json, 'utf8')
+  return { envelope: minimalBase, json, bytes }
+}
+
+// ==================== Offline HS256 JWT Verification (T Byte-Level Parity) ====================
+
+function parseBase64UrlJson(segment: string): Record<string, unknown> | null {
+  if (!segment || !/^[A-Za-z0-9_-]+$/.test(segment)) return null
+  try {
+    const text = Buffer.from(segment, 'base64url').toString('utf8')
+    const parsed = JSON.parse(text)
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null
+    return parsed as Record<string, unknown>
+  } catch {
+    return null
+  }
+}
+
+export interface VerifyStreamGrantTokenInput {
+  token: string
+  keysByKid: ReadonlyMap<string, Buffer>
+  expectedProvider?: string
+  expectedHostMachineUuid: string
+  expectedStreamKey: string
+  expectedWorkOrderId?: string
+  expectedActorId?: string
+  expectedInstanceId?: string
+  expectedEnvScope?: string
+  nowSec?: number
+  clockSkewSec?: number
+}
+
+/**
+ * Pure offline `node:crypto` verifier matching Agent Center T's `stream_grant.py:verify_stream_grant_jwt`.
+ * Returns `401` on structural/signature/kid/time errors and `403` on claim/scope/host/stream_key/WO mismatches.
+ */
+export function verifyStreamGrantToken(input: VerifyStreamGrantTokenInput): StreamTokenVerification {
+  const raw = String(input.token ?? '').trim()
+  const parts = raw.split('.')
+  if (parts.length !== 3 || !parts[0] || !parts[1] || !parts[2]) {
+    return { ok: false, status: 401, code: 'invalid_token', message: 'stream_grant_token 格式无效' }
+  }
+  const [hB64, pB64, sB64] = parts as [string, string, string]
+  if (!/^[A-Za-z0-9_-]+$/.test(sB64)) {
+    return { ok: false, status: 401, code: 'invalid_token', message: 'stream_grant_token 签名编码无效' }
+  }
+
+  const header = parseBase64UrlJson(hB64)
+  const payload = parseBase64UrlJson(pB64)
+  if (!header || !payload) {
+    return { ok: false, status: 401, code: 'invalid_token', message: 'stream_grant_token 解码失败' }
+  }
+
+  const kid = typeof header.kid === 'string' ? header.kid.trim() : ''
+  if (header.alg !== 'HS256' || header.typ !== 'DSH-STREAM' || !kid) {
+    return { ok: false, status: 401, code: 'invalid_token', message: 'stream_grant_token 头声明无效' }
+  }
+
+  const keyBuf = input.keysByKid.get(kid)
+  if (!keyBuf || keyBuf.length === 0) {
+    return { ok: false, status: 401, code: 'unknown_kid', message: `未知的流验签密钥标识 ${kid}`, unknownKid: kid }
+  }
+
+  const actualSig = Buffer.from(sB64, 'base64url')
+  const expectedSig = createHmac('sha256', keyBuf).update(`${hB64}.${pB64}`).digest()
+  if (actualSig.length !== expectedSig.length || !timingSafeEqual(actualSig, expectedSig)) {
+    return { ok: false, status: 401, code: 'invalid_signature', message: 'stream_grant_token 签名校验失败' }
+  }
+
+  const nowSec = input.nowSec ?? Math.floor(Date.now() / 1000)
+  const skew = Math.max(0, Math.min(input.clockSkewSec ?? DEFAULT_CLOCK_SKEW_SEC, 120))
+  const iat = typeof payload.iat === 'number' && Number.isFinite(payload.iat) ? Math.trunc(payload.iat) : 0
+  const exp = typeof payload.exp === 'number' && Number.isFinite(payload.exp) ? Math.trunc(payload.exp) : 0
+  if (iat <= 0 || exp <= iat || (exp - iat) > MAX_GRANT_TTL_SEC) {
+    return { ok: false, status: 401, code: 'invalid_token', message: 'Token 有效期声明无效' }
+  }
+  if (nowSec < iat - skew || nowSec > exp + skew) {
+    return { ok: false, status: 401, code: 'token_expired', message: 'stream_grant_token 已过期或尚未生效' }
+  }
+
+  const expectedProvider = input.expectedProvider ?? LIVE_STREAM_PROVIDER
+  if (payload.v !== 1 || payload.iss !== LIVE_STREAM_ISSUER) {
+    return { ok: false, status: 403, code: 'forbidden', message: 'Token 签发方或版本不匹配' }
+  }
+  if (payload.aud !== LIVE_STREAM_PROTOCOL || payload.scope !== LIVE_STREAM_SCOPE) {
+    return { ok: false, status: 403, code: 'forbidden', message: 'Token 作用域非只读流观测' }
+  }
+  if (input.expectedEnvScope && String(payload.env_scope ?? '').trim() !== input.expectedEnvScope) {
+    return { ok: false, status: 403, code: 'forbidden', message: 'Token 环境域不匹配' }
+  }
+  if (payload.provider !== expectedProvider) {
+    return { ok: false, status: 403, code: 'forbidden', message: 'Token provider 不匹配' }
+  }
+  if (!input.expectedHostMachineUuid || payload.host_machine_uuid !== input.expectedHostMachineUuid) {
+    return { ok: false, status: 403, code: 'forbidden', message: 'Token 宿主机 UUID 不匹配' }
+  }
+  if (payload.stream_key !== input.expectedStreamKey) {
+    return { ok: false, status: 403, code: 'forbidden', message: 'Token stream_key 与请求路径不匹配' }
+  }
+  const claimWo = String(payload.work_order_id ?? '').trim()
+  const parsedKey = parseWorkerStreamKey(input.expectedStreamKey)
+  if (expectedProvider === LIVE_STREAM_PROVIDER && !parsedKey) {
+    return { ok: false, status: 403, code: 'forbidden', message: 'stream_key 非合法 Worker 格式' }
+  }
+  if (!claimWo || (parsedKey && claimWo !== parsedKey.workOrderId)) {
+    return { ok: false, status: 403, code: 'forbidden', message: 'Token work_order_id 与 stream_key 不一致' }
+  }
+  if (parsedKey && payload.actor_id && String(payload.actor_id) !== parsedKey.actorId) {
+    return { ok: false, status: 403, code: 'forbidden', message: 'Token actor_id 与 stream_key 不一致' }
+  }
+  if (input.expectedWorkOrderId && claimWo !== input.expectedWorkOrderId) {
+    return { ok: false, status: 403, code: 'forbidden', message: 'Token 工单归属与本地会话不匹配' }
+  }
+  if (input.expectedActorId && payload.actor_id && String(payload.actor_id) !== input.expectedActorId) {
+    return { ok: false, status: 403, code: 'forbidden', message: 'Token actor_id 与本地 Worker 会话不匹配' }
+  }
+  if (input.expectedInstanceId && payload.instance_id && String(payload.instance_id) !== input.expectedInstanceId) {
+    return { ok: false, status: 403, code: 'forbidden', message: 'Token instance_id 与本地 Worker 实例不匹配' }
+  }
+
+  return {
+    ok: true,
+    kid,
+    claims: payload as unknown as VerifiedStreamGrantClaims,
+  }
+}
+
+// ==================== Per-Stream Memory Ring, Coalescing & Subscriber Backpressure ====================
+
+interface RingEntry {
+  envelope: LiveStreamEnvelope
+  json: string
+  bytes: number
+}
+
+interface PendingDeltaBucket {
+  type: 'thinking.delta' | 'text.delta' | 'tool.delta'
+  workOrderId: string
+  actorId: string
+  turnId: string
+  callId?: string
+  toolName?: string
+  blockIndex?: number
+  text: string
+  bytes: number
+  timer?: ReturnType<typeof setTimeout>
+}
+
+interface ActiveSubscriber {
+  id: string
+  streamKey: string
+  res: ServerResponse
+  heartbeatTimer?: ReturnType<typeof setInterval>
+  backpressureTimer?: ReturnType<typeof setTimeout>
+  backpressured: boolean
+  pendingChunks: string[]
+  pendingBytes: number
+  closed: boolean
+  cleanup: () => void
+}
+
+interface StreamChannelState {
+  streamKey: string
+  workOrderId: string
+  actorId: string
+  nextSeq: number
+  currentTurnId: string
+  currentTurnNumber: number
+  ring: RingEntry[]
+  ringBytes: number
+  pendingDelta?: PendingDeltaBucket
+  subscribers: Set<ActiveSubscriber>
+  /** Tracks `(turn, step)` pairs already streamed via `agent/assistant-stream` so `assistant/message` never duplicates. */
+  streamedSteps: Set<string>
+  /** Tracks live tool start timestamps by `callId` so `tool.end` carries accurate `duration_ms`. */
+  toolStarts: Map<string, { name: string; startedAtMs: number }>
+  /** Tracks live tool-call stream metadata by assistant content block index. */
+  streamToolBlocks: Map<number, { callId: string; name: string }>
+}
+
+function formatSseFrame(envelope: LiveStreamEnvelope, json: string): string {
+  return `id: ${envelope.seq}\nevent: ${envelope.type}\ndata: ${json}\n\n`
+}
+
+function sendJsonResponse(res: ServerResponse, status: number, body: Record<string, unknown>, extraHeaders: Record<string, string> = {}): void {
+  if (res.writableEnded || res.destroyed) return
+  const payload = `${JSON.stringify(body)}\n`
+  res.writeHead(status, {
+    'content-type': 'application/json; charset=utf-8',
+    'cache-control': 'no-store',
+    'x-content-type-options': 'nosniff',
+    ...extraHeaders,
+  })
+  res.end(payload)
+}
+
+function writeJsonAtomic(filePath: string, data: unknown): void {
+  mkdirSync(dirname(filePath), { recursive: true })
+  const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`
+  writeFileSync(tmp, `${JSON.stringify(data, null, 2)}\n`, { encoding: 'utf8', mode: 0o644 })
+  renameSync(tmp, filePath)
+}
+
+function extractToolArgsPreview(rawArgs: unknown): string {
+  if (typeof rawArgs === 'string') {
+    const trimmed = rawArgs.trim()
+    if (!trimmed) return ''
+    try {
+      const parsed = JSON.parse(trimmed)
+      return JSON.stringify(sanitizeLiveStreamValue(parsed))
+    } catch {
+      return redactLiveStreamText(trimmed)
+    }
+  }
+  if (rawArgs && typeof rawArgs === 'object') {
+    try {
+      return JSON.stringify(sanitizeLiveStreamValue(rawArgs))
+    } catch {
+      return redactLiveStreamText(String(rawArgs))
+    }
+  }
+  return ''
+}
+
+function extractToolResultPreview(message: unknown): { preview: string; isError: boolean; callId: string; toolName: string } {
+  const rec = message && typeof message === 'object' ? (message as Record<string, unknown>) : {}
+  const isError = rec.isError === true || rec.is_error === true
+  const callId = String(rec.toolCallId ?? rec.callId ?? rec.call_id ?? '').trim()
+  const toolName = String(rec.toolName ?? rec.name ?? '').trim()
+  const content = rec.content
+  let rawPreview = ''
+  if (typeof content === 'string') {
+    rawPreview = content
+  } else if (Array.isArray(content)) {
+    const chunks: string[] = []
+    for (const part of content) {
+      if (!part || typeof part !== 'object') continue
+      const p = part as Record<string, unknown>
+      if (p.type === 'text' && typeof p.text === 'string') {
+        chunks.push(p.text)
+      } else if (p.type === 'image') {
+        chunks.push('[IMAGE_OMITTED]')
+      }
+    }
+    rawPreview = chunks.join('\n')
+  } else if (content && typeof content === 'object') {
+    try {
+      rawPreview = JSON.stringify(sanitizeLiveStreamValue(content))
+    } catch {
+      rawPreview = String(content)
+    }
+  }
+  return {
+    preview: redactLiveStreamText(rawPreview.trim()),
+    isError,
+    callId,
+    toolName,
+  }
+}
+
+/**
+ * Pure in-memory loopback SSE live-stream service implementing `CM-016 / dsh-live-stream/1`
+ * for SuperAgent Workers (`provider="dsh-worker"`).
+ */
+export class DshLiveStreamService {
+  private readonly maxRingEvents: number
+  private readonly maxRingBytes: number
+  private readonly deltaCoalesceMs: number
+  private readonly deltaFlushBytes: number
+  private readonly maxFrameBytes: number
+  private readonly heartbeatIntervalMs: number
+  private readonly slowConsumerMaxQueueBytes: number
+  private readonly slowConsumerMaxBlockMs: number
+  private readonly unknownKidRefreshCooldownMs: number
+
+  private readonly channels = new Map<string, StreamChannelState>()
+  /** Pure in-memory HS256 verify keys keyed by `kid` (NEVER written to disk or logged!). */
+  private readonly verifyKeys = new Map<string, Buffer>()
+  private activeKeyKid = ''
+  private clockSkewSec = DEFAULT_CLOCK_SKEW_SEC
+  private hostMachineUuidValue = ''
+  private keyRefreshInFlight?: Promise<boolean>
+  private lastUnknownKidRefreshMs = 0
+  private lastObservedServerKid = ''
+
+  private server?: Server
+  private boundPort = 0
+  private startedAt = ''
+  private providerFilePath = ''
+  private subscriberSeq = 0
+  private started = false
+  private stopped = false
+
+  constructor(private readonly opts: DshLiveStreamServiceOptions) {
+    this.maxRingEvents = Math.max(1, opts.maxRingEvents ?? DEFAULT_RING_MAX_EVENTS)
+    this.maxRingBytes = Math.max(4096, opts.maxRingBytes ?? DEFAULT_RING_MAX_BYTES)
+    this.deltaCoalesceMs = Math.max(0, opts.deltaCoalesceMs ?? DEFAULT_DELTA_COALESCE_MS)
+    this.deltaFlushBytes = Math.max(64, opts.deltaFlushBytes ?? DEFAULT_DELTA_FLUSH_BYTES)
+    this.maxFrameBytes = Math.max(1024, opts.maxFrameBytes ?? DEFAULT_MAX_FRAME_BYTES)
+    this.heartbeatIntervalMs = Math.max(100, opts.heartbeatIntervalMs ?? DEFAULT_HEARTBEAT_INTERVAL_MS)
+    this.slowConsumerMaxQueueBytes = Math.max(4096, opts.slowConsumerMaxQueueBytes ?? DEFAULT_SLOW_CONSUMER_MAX_QUEUE_BYTES)
+    this.slowConsumerMaxBlockMs = Math.max(200, opts.slowConsumerMaxBlockMs ?? DEFAULT_SLOW_CONSUMER_MAX_BLOCK_MS)
+    this.unknownKidRefreshCooldownMs = Math.max(0, opts.unknownKidRefreshCooldownMs ?? 2_000)
+    if (opts.hostMachineUuid) {
+      this.hostMachineUuidValue = normalizeMachineUuid(opts.hostMachineUuid)
+    }
+  }
+
+  private nowMs(): number {
+    return this.opts.nowMs ? this.opts.nowMs() : Date.now()
+  }
+
+  private nowIso(): string {
+    return new Date(this.nowMs()).toISOString()
+  }
+
+  /** Returns the resolved host machine UUID (if known). */
+  hostMachineUuid(): string {
+    return this.hostMachineUuidValue
+  }
+
+  /** Sets/updates the host machine UUID (e.g. from T `whoami` fallback if local `ops-bridge` was unavailable). */
+  setHostMachineUuid(raw: string | undefined): string {
+    const clean = normalizeMachineUuid(raw)
+    if (clean && !this.hostMachineUuidValue) {
+      this.hostMachineUuidValue = clean
+    }
+    return this.hostMachineUuidValue
+  }
+
+  /** Current active verify-key `kid` (never returns key material). */
+  activeKid(): string {
+    return this.activeKeyKid
+  }
+
+  /** Loopback bound port (0 when not listening). */
+  port(): number {
+    return this.boundPort
+  }
+
+  /** Full path of the written provider discovery file (empty if skipped or failed). */
+  declarationFilePath(): string {
+    return this.providerFilePath
+  }
+
+  /** Total currently connected SSE viewers across all Worker streams. */
+  activeSubscriberCount(): number {
+    let total = 0
+    for (const ch of this.channels.values()) total += ch.subscribers.size
+    return total
+  }
+
+  /** Number of connected SSE viewers for one exact `stream_key`. */
+  subscriberCountFor(streamKey: string): number {
+    return this.channels.get(streamKey)?.subscribers.size ?? 0
+  }
+
+  /** Pure in-memory ring snapshot count for diagnostics/tests (never writes to disk). */
+  ringSnapshot(streamKey: string): readonly LiveStreamEnvelope[] {
+    return (this.channels.get(streamKey)?.ring ?? []).map(r => r.envelope)
+  }
+
+  /** Starts the loopback-only HTTP server on `127.0.0.1`, writes `dsh-worker.json`, and resolves host UUID. */
+  async start(): Promise<{ host: '127.0.0.1'; port: number; providerFile: string; hostMachineUuid: string }> {
+    if (this.started && this.server && this.boundPort > 0) {
+      return {
+        host: '127.0.0.1',
+        port: this.boundPort,
+        providerFile: this.providerFilePath,
+        hostMachineUuid: this.hostMachineUuidValue,
+      }
+    }
+    this.stopped = false
+
+    if (!this.hostMachineUuidValue) {
+      this.hostMachineUuidValue = await resolveHostMachineUuid({
+        explicitUuid: this.opts.hostMachineUuid,
+        env: this.opts.env,
+        platform: this.opts.platform,
+        fetchImpl: this.opts.fetchImpl,
+        allowLoopbackProbe: this.opts.allowLoopbackIdentityProbe,
+      })
+    }
+
+    const srv = createServer((req, res) => {
+      void this.handleHttpRequest(req, res).catch(err => {
+        this.opts.logger?.warn?.('[dsh-live-stream] Unhandled HTTP error: %s', String(err))
+        sendJsonResponse(res, 500, { ok: false, code: 'internal_error', message: '流服务内部异常' })
+      })
+    })
+
+    const bindPort = this.opts.port ?? 0
+    await new Promise<void>((resolveBind, rejectBind) => {
+      srv.once('error', rejectBind)
+      srv.listen(bindPort, '127.0.0.1', () => {
+        srv.off('error', rejectBind)
+        resolveBind()
+      })
+    })
+
+    const addr = srv.address() as AddressInfo | null
+    if (!addr || typeof addr.port !== 'number' || addr.port <= 0) {
+      srv.close()
+      throw new Error('Failed to bind dsh-live-stream loopback server on 127.0.0.1')
+    }
+
+    this.server = srv
+    this.boundPort = addr.port
+    this.startedAt = this.nowIso()
+    this.started = true
+
+    if (!this.opts.skipProviderFile) {
+      const targetFile = resolveStreamProviderFilePath({
+        providerDir: this.opts.providerDir,
+        env: this.opts.env,
+        platform: this.opts.platform,
+      })
+      const decl: StreamProviderDeclaration = {
+        schema: LIVE_STREAM_PROVIDER_SCHEMA,
+        service: LIVE_STREAM_SERVICE,
+        provider: LIVE_STREAM_PROVIDER,
+        host: '127.0.0.1',
+        port: this.boundPort,
+        pid: process.pid,
+        started_at: this.startedAt,
+        base_path: LIVE_STREAM_BASE_PATH,
+      }
+      try {
+        writeJsonAtomic(targetFile, decl)
+        this.providerFilePath = targetFile
+      } catch (err) {
+        this.providerFilePath = ''
+        this.opts.logger?.warn?.(
+          '[dsh-live-stream] Could not write provider declaration %s: %s',
+          targetFile,
+          err instanceof Error ? err.message : String(err),
+        )
+      }
+    }
+
+    return {
+      host: '127.0.0.1',
+      port: this.boundPort,
+      providerFile: this.providerFilePath,
+      hostMachineUuid: this.hostMachineUuidValue,
+    }
+  }
+
+  /** Stops the HTTP server, detaches all subscribers, wipes in-memory keys/buffers, and cleans up `dsh-worker.json`. */
+  async stop(): Promise<void> {
+    this.stopped = true
+    this.started = false
+
+    for (const ch of this.channels.values()) {
+      if (ch.pendingDelta?.timer) {
+        clearTimeout(ch.pendingDelta.timer)
+        ch.pendingDelta.timer = undefined
+      }
+      for (const sub of [...ch.subscribers]) {
+        sub.cleanup()
+        try { sub.res.end() } catch { /* ignore */ }
+      }
+    }
+    this.channels.clear()
+
+    // Zeroize and drop all in-memory verify keys
+    for (const buf of this.verifyKeys.values()) {
+      buf.fill(0)
+    }
+    this.verifyKeys.clear()
+    this.activeKeyKid = ''
+
+    const declPath = this.providerFilePath
+    const ownedPort = this.boundPort
+    this.providerFilePath = ''
+    this.boundPort = 0
+
+    if (declPath) {
+      try {
+        if (existsSync(declPath)) {
+          const existing = JSON.parse(readFileSync(declPath, 'utf8')) as Partial<StreamProviderDeclaration>
+          if (existing?.pid === process.pid && existing?.port === ownedPort) {
+            unlinkSync(declPath)
+          }
+        }
+      } catch {
+        // Best-effort cleanup on exit
+      }
+    }
+
+    const srv = this.server
+    this.server = undefined
+    if (srv) {
+      await new Promise<void>(resolveClose => {
+        try {
+          srv.close(() => resolveClose())
+        } catch {
+          resolveClose()
+        }
+      })
+    }
+  }
+
+  /** Applies a fetched verify-key bundle strictly in memory (never written to disk or logged). */
+  applyVerifyKeyBundle(bundle: StreamVerifyKeyBundle | undefined): boolean {
+    if (!bundle || typeof bundle !== 'object') return false
+    if (bundle.provider && bundle.provider !== LIVE_STREAM_PROVIDER) return false
+    const entries = Array.isArray(bundle.keys) ? bundle.keys : []
+    const nextKeys = new Map<string, Buffer>()
+    for (const entry of entries) {
+      if (!entry || typeof entry !== 'object') continue
+      const kid = String(entry.kid ?? '').trim()
+      const k = String(entry.k ?? '').trim()
+      if (!kid || !k) continue
+      if (entry.alg && entry.alg !== 'HS256') continue
+      if (entry.kty && entry.kty !== 'oct') continue
+      const buf = Buffer.from(k, 'base64url')
+      if (buf.length < 16) continue
+      nextKeys.set(kid, buf)
+    }
+    if (nextKeys.size === 0) return false
+
+    const bundleUuid = normalizeMachineUuid(bundle.host_machine_uuid)
+    if (bundleUuid) {
+      this.hostMachineUuidValue = bundleUuid
+    }
+    for (const prev of this.verifyKeys.values()) {
+      prev.fill(0)
+    }
+    this.verifyKeys.clear()
+    for (const [kid, buf] of nextKeys.entries()) {
+      this.verifyKeys.set(kid, buf)
+    }
+    const active = String(bundle.active_kid ?? '').trim()
+    this.activeKeyKid = active || [...nextKeys.keys()][0] || ''
+    if (typeof bundle.clock_skew_sec === 'number' && Number.isFinite(bundle.clock_skew_sec) && bundle.clock_skew_sec >= 0) {
+      this.clockSkewSec = Math.min(Math.trunc(bundle.clock_skew_sec), 120)
+    }
+    return true
+  }
+
+  /**
+   * Synchronizes host-isolated verify keys from Agent Center T (`GET /org/stream/verify-keys`).
+   * Coalesces concurrent refreshes into a single in-flight request.
+   */
+  async syncVerifyKeys(signal?: AbortSignal): Promise<boolean> {
+    if (this.stopped || !this.opts.fetchVerifyKeys) return false
+    if (this.keyRefreshInFlight) return this.keyRefreshInFlight
+
+    const run = (async (): Promise<boolean> => {
+      if (!this.hostMachineUuidValue) {
+        this.hostMachineUuidValue = await resolveHostMachineUuid({
+          explicitUuid: this.opts.hostMachineUuid,
+          env: this.opts.env,
+          platform: this.opts.platform,
+          fetchImpl: this.opts.fetchImpl,
+          allowLoopbackProbe: this.opts.allowLoopbackIdentityProbe,
+        })
+      }
+      try {
+        const bundle = await this.opts.fetchVerifyKeys!(this.hostMachineUuidValue, signal)
+        return this.applyVerifyKeyBundle(bundle)
+      } catch (err) {
+        this.opts.logger?.warn?.(
+          '[dsh-live-stream] Failed to sync verify keys from T: %s',
+          err instanceof Error ? err.message : String(err),
+        )
+        return false
+      }
+    })().finally(() => {
+      if (this.keyRefreshInFlight === run) this.keyRefreshInFlight = undefined
+    })
+
+    this.keyRefreshInFlight = run
+    return run
+  }
+
+  /**
+   * Notifies the service when T advertises `stream_key_kid` (in `whoami`, `POST /org/heartbeat`, or SSE `connected`).
+   * Triggers a background verify-key sync ONLY when `kid` is new or local keys are not yet loaded.
+   */
+  observeServerStreamKeyKid(kid: string | undefined, signal?: AbortSignal): void {
+    const clean = String(kid ?? '').trim()
+    if (!clean || this.stopped) return
+    const needsSync = !this.verifyKeys.has(clean) || (this.activeKeyKid !== clean && this.lastObservedServerKid !== clean)
+    this.lastObservedServerKid = clean
+    if (needsSync) {
+      void this.syncVerifyKeys(signal).catch(() => false)
+    }
+  }
+
+  // ==================== DSH Runtime Event Ingestion Hooks ====================
+
+  /** Handles live `agent/assistant-stream` frames for a Worker (or its subagent). */
+  recordAssistantStreamFrame(
+    ticketId: string,
+    frame: {
+      type: string
+      turn?: number
+      step?: number
+      chunk?: Record<string, unknown>
+    },
+    meta: { subagent?: boolean } = {},
+  ): void {
+    if (this.stopped || meta.subagent) return
+    const target = this.opts.resolveWorkerByTicketId(ticketId)
+    if (!target) return
+    const ch = this.ensureChannel(target)
+
+    if (frame.type === 'start') {
+      if (typeof frame.turn === 'number' && Number.isFinite(frame.turn)) {
+        ch.currentTurnNumber = frame.turn
+        ch.currentTurnId = `turn-${frame.turn}`
+      }
+      ch.streamToolBlocks.clear()
+      return
+    }
+
+    if (frame.type === 'end') {
+      this.flushPendingDelta(ch)
+      ch.streamToolBlocks.clear()
+      return
+    }
+
+    if (frame.type !== 'chunk' || !frame.chunk || typeof frame.chunk !== 'object') return
+    const chunk = frame.chunk
+    const chunkType = String(chunk.type ?? '')
+    const stepKey = typeof frame.turn === 'number' && typeof frame.step === 'number'
+      ? `${frame.turn}:${frame.step}`
+      : ''
+
+    if (chunkType === 'reasoning-delta') {
+      const text = typeof chunk.text === 'string' ? chunk.text : ''
+      if (!text) return
+      if (stepKey) ch.streamedSteps.add(stepKey)
+      this.enqueueCoalescedDelta(ch, {
+        type: 'thinking.delta',
+        text,
+        blockIndex: typeof chunk.index === 'number' ? chunk.index : undefined,
+      })
+      return
+    }
+
+    if (chunkType === 'text-delta') {
+      const text = typeof chunk.text === 'string' ? chunk.text : ''
+      if (!text) return
+      if (stepKey) ch.streamedSteps.add(stepKey)
+      this.enqueueCoalescedDelta(ch, {
+        type: 'text.delta',
+        text,
+        blockIndex: typeof chunk.index === 'number' ? chunk.index : undefined,
+      })
+      return
+    }
+
+    if (chunkType === 'tool-call-delta') {
+      const argsDelta = typeof chunk.argumentsDelta === 'string'
+        ? chunk.argumentsDelta
+        : typeof chunk.arguments_delta === 'string'
+          ? chunk.arguments_delta
+          : ''
+      const blockIdx = typeof chunk.index === 'number' ? chunk.index : -1
+      const callId = String(chunk.id ?? ch.streamToolBlocks.get(blockIdx)?.callId ?? '').trim()
+      const name = String(chunk.name ?? ch.streamToolBlocks.get(blockIdx)?.name ?? '').trim()
+      if (blockIdx >= 0 && (callId || name)) {
+        ch.streamToolBlocks.set(blockIdx, { callId, name })
+      }
+      if (!argsDelta) return
+      this.enqueueCoalescedDelta(ch, {
+        type: 'tool.delta',
+        text: argsDelta,
+        callId: callId || undefined,
+        toolName: name || undefined,
+        blockIndex: blockIdx >= 0 ? blockIdx : undefined,
+      })
+      return
+    }
+
+    if (chunkType === 'block-start') {
+      const blockIdx = typeof chunk.index === 'number' ? chunk.index : -1
+      const callId = String(chunk.id ?? chunk.callId ?? '').trim()
+      const name = String(chunk.name ?? chunk.toolName ?? '').trim()
+      if (blockIdx >= 0 && (callId || name)) {
+        ch.streamToolBlocks.set(blockIdx, { callId, name })
+      }
+      return
+    }
+
+    if (chunkType === 'block-end') {
+      this.flushPendingDelta(ch)
+    }
+  }
+
+  /** Handles durable `session/event` callbacks for a Worker session (never Router!). */
+  recordSessionEvent(
+    ticketId: string,
+    eventType: string,
+    data?: Record<string, unknown>,
+    meta: { subagent?: boolean } = {},
+  ): void {
+    if (this.stopped || meta.subagent) return
+    const target = this.opts.resolveWorkerByTicketId(ticketId)
+    if (!target) return
+    const ch = this.ensureChannel(target)
+    const rec = data && typeof data === 'object' ? data : {}
+
+    if (eventType === 'turn/start') {
+      this.flushPendingDelta(ch)
+      const turnNum = typeof rec.turn === 'number' && Number.isFinite(rec.turn)
+        ? Math.trunc(rec.turn)
+        : ch.currentTurnNumber + 1
+      ch.currentTurnNumber = turnNum
+      ch.currentTurnId = `turn-${turnNum}`
+      ch.streamedSteps.clear()
+      this.publishEvent(ch, 'turn.start', {
+        turn: turnNum,
+        turn_id: ch.currentTurnId,
+      })
+      return
+    }
+
+    if (eventType === 'turn/end') {
+      this.flushPendingDelta(ch)
+      const turnNum = typeof rec.turn === 'number' && Number.isFinite(rec.turn)
+        ? Math.trunc(rec.turn)
+        : ch.currentTurnNumber
+      const reasonObj = rec.reason && typeof rec.reason === 'object' ? (rec.reason as Record<string, unknown>) : undefined
+      const reasonKind = String(reasonObj?.kind ?? rec.reason ?? 'completed').trim() || 'completed'
+      const errObj = reasonObj?.error && typeof reasonObj.error === 'object' ? (reasonObj.error as Record<string, unknown>) : undefined
+      const errMsg = errObj?.message ? redactLiveStreamText(String(errObj.message)) : undefined
+      this.publishEvent(ch, 'turn.end', {
+        turn: turnNum,
+        turn_id: ch.currentTurnId || `turn-${turnNum}`,
+        reason: reasonKind,
+        ...(errMsg ? { error_message: errMsg } : {}),
+      })
+      ch.streamedSteps.clear()
+      return
+    }
+
+    if (eventType === 'tool/call') {
+      this.flushPendingDelta(ch)
+      const callId = String(rec.callId ?? rec.call_id ?? '').trim()
+      const toolName = String(rec.name ?? rec.tool_name ?? '').trim()
+      if (callId) {
+        ch.toolStarts.set(callId, { name: toolName, startedAtMs: this.nowMs() })
+        if (ch.toolStarts.size > 200) {
+          const oldest = ch.toolStarts.keys().next().value
+          if (oldest !== undefined) ch.toolStarts.delete(oldest)
+        }
+      }
+      const argsPreview = extractToolArgsPreview(rec.arguments)
+      this.publishEvent(ch, 'tool.start', {
+        call_id: callId,
+        tool_name: toolName,
+        ...(typeof rec.step === 'number' ? { step: rec.step } : {}),
+        ...(argsPreview ? { args_preview: argsPreview } : {}),
+      })
+      return
+    }
+
+    if (eventType === 'tool/result') {
+      this.flushPendingDelta(ch)
+      const info = extractToolResultPreview(rec.message)
+      const callId = info.callId || String(rec.callId ?? rec.call_id ?? '').trim()
+      const started = callId ? ch.toolStarts.get(callId) : undefined
+      if (callId) ch.toolStarts.delete(callId)
+      const toolName = info.toolName || started?.name || String(rec.name ?? '').trim()
+      const durationMs = started ? Math.max(0, this.nowMs() - started.startedAtMs) : undefined
+      const errRec = rec.error && typeof rec.error === 'object' ? (rec.error as Record<string, unknown>) : undefined
+      const errorCode = errRec?.code ? String(errRec.code) : undefined
+      const errorReason = errRec?.reason ? redactLiveStreamText(String(errRec.reason)) : undefined
+      this.publishEvent(ch, 'tool.end', {
+        call_id: callId,
+        tool_name: toolName,
+        is_error: info.isError || Boolean(errRec),
+        ...(durationMs !== undefined ? { duration_ms: durationMs } : {}),
+        ...(info.preview ? { result_preview: info.preview } : {}),
+        ...(errorCode ? { error_code: errorCode } : {}),
+        ...(errorReason ? { error_reason: errorReason } : {}),
+      })
+      return
+    }
+
+    if (eventType === 'assistant/message') {
+      // Fallback for non-streaming adapters/tests: emit thinking/text ONLY if `agent/assistant-stream` did not already stream this step.
+      const stepKey = typeof rec.turn === 'number' && typeof rec.step === 'number'
+        ? `${rec.turn}:${rec.step}`
+        : ''
+      if (stepKey && ch.streamedSteps.has(stepKey)) return
+      const msg = rec.message && typeof rec.message === 'object' ? (rec.message as Record<string, unknown>) : undefined
+      const content = Array.isArray(msg?.content) ? (msg.content as Array<Record<string, unknown>>) : []
+      for (const block of content) {
+        if (!block || typeof block !== 'object') continue
+        const bType = String(block.type ?? '')
+        if ((bType === 'reasoning' || bType === 'thinking') && typeof block.text === 'string' && block.text) {
+          this.publishEvent(ch, 'thinking.delta', { delta: redactLiveStreamText(block.text) })
+        } else if (bType === 'text' && typeof block.text === 'string' && block.text) {
+          this.publishEvent(ch, 'text.delta', { delta: redactLiveStreamText(block.text) })
+        }
+      }
+      return
+    }
+
+    if (eventType === 'llm/retry') {
+      this.flushPendingDelta(ch)
+      const attempt = typeof rec.attempt === 'number' ? rec.attempt : undefined
+      this.publishEvent(ch, 'stream.notice', {
+        level: 'warn',
+        code: 'llm_retry',
+        message: attempt ? `模型响应正在重试（第 ${attempt} 次），任务未中断` : '模型响应正在重试，任务未中断',
+      })
+    }
+  }
+
+  /** Emits an incremental tool output chunk (`tool.delta`, coalesced 100ms / 1 KiB). */
+  recordToolDelta(
+    ticketId: string,
+    delta: { callId?: string; toolName?: string; text: string },
+  ): void {
+    if (this.stopped || !delta.text) return
+    const target = this.opts.resolveWorkerByTicketId(ticketId)
+    if (!target) return
+    const ch = this.ensureChannel(target)
+    this.enqueueCoalescedDelta(ch, {
+      type: 'tool.delta',
+      text: delta.text,
+      callId: delta.callId,
+      toolName: delta.toolName,
+    })
+  }
+
+  /** Emits a `subagent.state` lifecycle update scoped strictly to the owning Worker's `stream_key`. */
+  recordSubagentState(
+    ticketId: string,
+    subagentSessionId: string,
+    state: 'created' | 'running' | 'idle' | 'disposed',
+  ): void {
+    if (this.stopped || !subagentSessionId) return
+    const target = this.opts.resolveWorkerByTicketId(ticketId)
+    if (!target) return
+    const ch = this.ensureChannel(target)
+    this.flushPendingDelta(ch)
+    this.publishEvent(ch, 'subagent.state', {
+      subagent_id: subagentSessionId,
+      state,
+      parent_session_id: target.sessionId,
+    })
+  }
+
+  /** Emits a redacted `stream.notice` (e.g. on `agent/error`, pause, or ESC intervention). */
+  recordNotice(
+    ticketId: string,
+    notice: { level?: 'info' | 'warn' | 'error'; code: string; message: string },
+  ): void {
+    if (this.stopped) return
+    const target = this.opts.resolveWorkerByTicketId(ticketId)
+    if (!target) return
+    const ch = this.ensureChannel(target)
+    this.flushPendingDelta(ch)
+    this.publishEvent(ch, 'stream.notice', {
+      level: notice.level ?? 'info',
+      code: notice.code,
+      message: redactLiveStreamText(notice.message),
+    })
+  }
+
+  /** Immediately flushes pending coalesced deltas for a Worker (e.g. when Worker goes idle). */
+  flushWorker(ticketId: string): void {
+    const target = this.opts.resolveWorkerByTicketId(ticketId)
+    if (!target) return
+    const ch = this.channels.get(target.streamKey)
+    if (ch) this.flushPendingDelta(ch)
+  }
+
+  /**
+   * Immediately notifies & disconnects all active viewers for a stopped/revoked/archived Worker
+   * and releases its in-memory ring buffer.
+   */
+  closeWorkerStream(workOrderId: string, actorId: string, reason = 'worker_stopped'): void {
+    let streamKey = ''
+    try {
+      streamKey = makeWorkerStreamKey(workOrderId, actorId)
+    } catch {
+      return
+    }
+    const ch = this.channels.get(streamKey)
+    if (!ch) return
+    this.flushPendingDelta(ch)
+    if (ch.subscribers.size > 0) {
+      this.publishEvent(ch, 'stream.notice', {
+        level: 'info',
+        code: reason,
+        message: '该 Worker 已停止或移出工单，实时输出流已关闭',
+      })
+      for (const sub of [...ch.subscribers]) {
+        sub.cleanup()
+        try { sub.res.end() } catch { /* ignore */ }
+      }
+    }
+    this.channels.delete(streamKey)
+  }
+
+  // ==================== Internal Buffering, Coalescing & Fanout ====================
+
+  private ensureChannel(target: ResolvedWorkerStreamTarget): StreamChannelState {
+    let ch = this.channels.get(target.streamKey)
+    if (!ch) {
+      ch = {
+        streamKey: target.streamKey,
+        workOrderId: target.workOrderId,
+        actorId: target.actorId,
+        nextSeq: 0,
+        currentTurnId: '',
+        currentTurnNumber: 0,
+        ring: [],
+        ringBytes: 0,
+        subscribers: new Set(),
+        streamedSteps: new Set(),
+        toolStarts: new Map(),
+        streamToolBlocks: new Map(),
+      }
+      this.channels.set(target.streamKey, ch)
+    } else {
+      ch.workOrderId = target.workOrderId
+      ch.actorId = target.actorId
+    }
+    return ch
+  }
+
+  private enqueueCoalescedDelta(
+    ch: StreamChannelState,
+    input: {
+      type: 'thinking.delta' | 'text.delta' | 'tool.delta'
+      text: string
+      callId?: string
+      toolName?: string
+      blockIndex?: number
+    },
+  ): void {
+    const existing = ch.pendingDelta
+    const canMerge = Boolean(
+      existing
+      && existing.type === input.type
+      && existing.turnId === ch.currentTurnId
+      && existing.callId === input.callId
+      && existing.toolName === input.toolName
+      && existing.blockIndex === input.blockIndex,
+    )
+    if (existing && !canMerge) {
+      this.flushPendingDelta(ch)
+    }
+
+    const addBytes = Buffer.byteLength(input.text, 'utf8')
+    let bucket = ch.pendingDelta
+    if (!bucket) {
+      bucket = {
+        type: input.type,
+        workOrderId: ch.workOrderId,
+        actorId: ch.actorId,
+        turnId: ch.currentTurnId,
+        callId: input.callId,
+        toolName: input.toolName,
+        blockIndex: input.blockIndex,
+        text: input.text,
+        bytes: addBytes,
+      }
+      ch.pendingDelta = bucket
+    } else {
+      bucket.text += input.text
+      bucket.bytes += addBytes
+    }
+
+    if (bucket.bytes >= this.deltaFlushBytes || this.deltaCoalesceMs === 0) {
+      this.flushPendingDelta(ch)
+      return
+    }
+
+    if (!bucket.timer) {
+      bucket.timer = setTimeout(() => {
+        if (ch.pendingDelta === bucket) {
+          this.flushPendingDelta(ch)
+        }
+      }, this.deltaCoalesceMs)
+      bucket.timer.unref?.()
+    }
+  }
+
+  private flushPendingDelta(ch: StreamChannelState): void {
+    const bucket = ch.pendingDelta
+    if (!bucket) return
+    ch.pendingDelta = undefined
+    if (bucket.timer) {
+      clearTimeout(bucket.timer)
+      bucket.timer = undefined
+    }
+    if (!bucket.text) return
+    const redacted = redactLiveStreamText(bucket.text)
+    if (!redacted) return
+
+    // Split huge deltas cleanly so no single frame exceeds `maxFrameBytes` (16 KiB)
+    const maxChunkBytes = Math.max(512, this.maxFrameBytes - 1024)
+    let remaining = redacted
+    while (remaining.length > 0) {
+      let piece: string
+      if (Buffer.byteLength(remaining, 'utf8') <= maxChunkBytes) {
+        piece = remaining
+        remaining = ''
+      } else {
+        let lo = 1
+        let hi = remaining.length
+        while (lo < hi) {
+          const mid = Math.ceil((lo + hi) / 2)
+          if (Buffer.byteLength(remaining.slice(0, mid), 'utf8') <= maxChunkBytes) lo = mid
+          else hi = mid - 1
+        }
+        let cut = lo
+        if (cut > 0) {
+          const code = remaining.charCodeAt(cut - 1)
+          if (code >= 0xd800 && code <= 0xdbff) cut--
+        }
+        if (cut <= 0) cut = 1
+        piece = remaining.slice(0, cut)
+        remaining = remaining.slice(cut)
+      }
+
+      const payload: Record<string, unknown> = {
+        delta: piece,
+        ...(bucket.callId ? { call_id: bucket.callId } : {}),
+        ...(bucket.toolName ? { tool_name: bucket.toolName } : {}),
+        ...(bucket.blockIndex !== undefined ? { block_index: bucket.blockIndex } : {}),
+      }
+      this.publishEvent(ch, bucket.type, payload)
+    }
+  }
+
+  private publishEvent(
+    ch: StreamChannelState,
+    type: Exclude<LiveStreamEventType, 'stream.hello' | 'stream.heartbeat'>,
+    rawPayload: Record<string, unknown>,
+  ): RingEntry {
+    const seq = ++ch.nextSeq
+    const safePayload = sanitizeLiveStreamValue(rawPayload) as Record<string, unknown>
+    const rawEnvelope: LiveStreamEnvelope = {
+      v: 1,
+      seq,
+      ts: this.nowIso(),
+      type,
+      source: 'worker',
+      work_order_id: ch.workOrderId,
+      actor_id: ch.actorId,
+      turn_id: ch.currentTurnId,
+      replay: false,
+      payload: safePayload,
+    }
+    const capped = enforceFrameSizeCap(rawEnvelope, this.maxFrameBytes)
+    const entry: RingEntry = {
+      envelope: capped.envelope,
+      json: capped.json,
+      bytes: capped.bytes,
+    }
+
+    // Store in bounded pure-memory ring buffer (<= 300 entries AND <= 512 KiB)
+    ch.ring.push(entry)
+    ch.ringBytes += entry.bytes
+    while (ch.ring.length > this.maxRingEvents || (ch.ring.length > 1 && ch.ringBytes > this.maxRingBytes)) {
+      const evicted = ch.ring.shift()
+      if (evicted) ch.ringBytes = Math.max(0, ch.ringBytes - evicted.bytes)
+    }
+
+    // Zero subscribers -> zero SSE formatting or socket writes!
+    if (ch.subscribers.size === 0) return entry
+
+    const frame = formatSseFrame(entry.envelope, entry.json)
+    for (const sub of [...ch.subscribers]) {
+      this.writeToSubscriber(sub, frame)
+    }
+    return entry
+  }
+
+  private writeToSubscriber(sub: ActiveSubscriber, frame: string): void {
+    if (sub.closed) return
+    const { res } = sub
+    if (res.writableEnded || res.destroyed) {
+      sub.cleanup()
+      return
+    }
+
+    const frameBytes = Buffer.byteLength(frame, 'utf8')
+    const socketQueued = (typeof res.writableLength === 'number' ? res.writableLength : 0)
+      + (typeof res.socket?.writableLength === 'number' ? res.socket.writableLength : 0)
+    const queuedBytes = sub.pendingBytes + socketQueued
+    if ((sub.backpressured || queuedBytes > 0) && queuedBytes + frameBytes > this.slowConsumerMaxQueueBytes) {
+      this.disconnectSlowConsumer(sub, 'queue_overflow')
+      return
+    }
+
+    if (sub.backpressured) {
+      sub.pendingChunks.push(frame)
+      sub.pendingBytes += frameBytes
+      return
+    }
+
+    let ok = true
+    try {
+      ok = res.write(frame)
+    } catch {
+      sub.cleanup()
+      return
+    }
+    if (!ok) {
+      const afterWriteQueued = (typeof res.writableLength === 'number' ? res.writableLength : 0)
+        + (typeof res.socket?.writableLength === 'number' ? res.socket.writableLength : 0)
+      if (sub.pendingBytes + afterWriteQueued > this.slowConsumerMaxQueueBytes) {
+        this.disconnectSlowConsumer(sub, 'queue_overflow')
+        return
+      }
+      sub.backpressured = true
+      if (!sub.backpressureTimer) {
+        sub.backpressureTimer = setTimeout(() => {
+          this.disconnectSlowConsumer(sub, 'write_timeout')
+        }, this.slowConsumerMaxBlockMs)
+        sub.backpressureTimer.unref?.()
+      }
+    }
+  }
+
+  private drainSubscriber(sub: ActiveSubscriber): void {
+    if (sub.closed) return
+    if (sub.backpressureTimer) {
+      clearTimeout(sub.backpressureTimer)
+      sub.backpressureTimer = undefined
+    }
+    sub.backpressured = false
+
+    while (sub.pendingChunks.length > 0 && !sub.closed) {
+      const next = sub.pendingChunks.shift()!
+      const bytes = Buffer.byteLength(next, 'utf8')
+      sub.pendingBytes = Math.max(0, sub.pendingBytes - bytes)
+      let ok = true
+      try {
+        ok = sub.res.write(next)
+      } catch {
+        sub.cleanup()
+        return
+      }
+      if (!ok) {
+        sub.backpressured = true
+        sub.backpressureTimer = setTimeout(() => {
+          this.disconnectSlowConsumer(sub, 'write_timeout')
+        }, this.slowConsumerMaxBlockMs)
+        sub.backpressureTimer.unref?.()
+        return
+      }
+    }
+  }
+
+  private disconnectSlowConsumer(sub: ActiveSubscriber, reason: string): void {
+    if (sub.closed) return
+    this.opts.logger?.warn?.(
+      '[dsh-live-stream] Disconnecting slow subscriber %s on %s (%s)',
+      sub.id,
+      sub.streamKey,
+      reason,
+    )
+    sub.cleanup()
+    try {
+      sub.res.destroy()
+    } catch {
+      // ignore
+    }
+  }
+
+  // ==================== HTTP Route Handler (Strictly Read-Only GET) ====================
+
+  private async handleHttpRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const method = String(req.method ?? 'GET').toUpperCase()
+    if (method !== 'GET') {
+      sendJsonResponse(res, 405, { ok: false, code: 'method_not_allowed', message: '仅允许只读 GET 请求' }, { Allow: 'GET' })
+      return
+    }
+
+    const url = new URL(req.url || '/', `http://127.0.0.1:${this.boundPort || 80}`)
+    const pathname = url.pathname
+
+    if (pathname === `${LIVE_STREAM_BASE_PATH}/health`) {
+      sendJsonResponse(res, 200, {
+        ok: true,
+        protocol: LIVE_STREAM_PROTOCOL,
+        provider: LIVE_STREAM_PROVIDER,
+        active_subscribers: this.activeSubscriberCount(),
+      })
+      return
+    }
+
+    const prefix = `${LIVE_STREAM_BASE_PATH}/sessions/`
+    const suffix = '/events'
+    if (!pathname.startsWith(prefix) || !pathname.endsWith(suffix)) {
+      sendJsonResponse(res, 404, { ok: false, code: 'not_found', message: '未找到对应的只读流接口' })
+      return
+    }
+
+    const rawEncodedKey = pathname.slice(prefix.length, pathname.length - suffix.length)
+    if (!rawEncodedKey || rawEncodedKey.includes('/')) {
+      sendJsonResponse(res, 404, { ok: false, code: 'not_found', message: 'stream_key 路径无效' })
+      return
+    }
+    let streamKey = ''
+    try {
+      streamKey = decodeURIComponent(rawEncodedKey).trim()
+    } catch {
+      sendJsonResponse(res, 400, { ok: false, code: 'invalid_parameters', message: 'stream_key URL 编码无效' })
+      return
+    }
+    if (!STREAM_KEY_RE.test(streamKey)) {
+      sendJsonResponse(res, 400, { ok: false, code: 'invalid_parameters', message: 'stream_key 格式非法' })
+      return
+    }
+
+    const authHeader = String(req.headers.authorization ?? '').trim()
+    const bearerMatch = /^Bearer\s+(\S+)$/i.exec(authHeader)
+    if (!bearerMatch?.[1]) {
+      sendJsonResponse(res, 401, { ok: false, code: 'missing_token', message: '缺少 Authorization: Bearer 令牌' })
+      return
+    }
+    const token = bearerMatch[1].trim()
+
+    if (!this.hostMachineUuidValue) {
+      this.hostMachineUuidValue = await resolveHostMachineUuid({
+        explicitUuid: this.opts.hostMachineUuid,
+        env: this.opts.env,
+        platform: this.opts.platform,
+        fetchImpl: this.opts.fetchImpl,
+        allowLoopbackProbe: this.opts.allowLoopbackIdentityProbe,
+      })
+    }
+
+    const expectedEnvScope = this.opts.envScope?.() || undefined
+    let verified = verifyStreamGrantToken({
+      token,
+      keysByKid: this.verifyKeys,
+      expectedProvider: LIVE_STREAM_PROVIDER,
+      expectedHostMachineUuid: this.hostMachineUuidValue,
+      expectedStreamKey: streamKey,
+      expectedEnvScope,
+      nowSec: Math.floor(this.nowMs() / 1000),
+      clockSkewSec: this.clockSkewSec,
+    })
+
+    // On unknown kid, refresh verify-keys from T once (cooldown-guarded) before returning 401
+    if (!verified.ok && verified.unknownKid && this.opts.fetchVerifyKeys) {
+      const now = this.nowMs()
+      if (this.verifyKeys.size === 0 || now - this.lastUnknownKidRefreshMs >= this.unknownKidRefreshCooldownMs) {
+        this.lastUnknownKidRefreshMs = now
+        await this.syncVerifyKeys()
+        verified = verifyStreamGrantToken({
+          token,
+          keysByKid: this.verifyKeys,
+          expectedProvider: LIVE_STREAM_PROVIDER,
+          expectedHostMachineUuid: this.hostMachineUuidValue,
+          expectedStreamKey: streamKey,
+          expectedEnvScope,
+          nowSec: Math.floor(this.nowMs() / 1000),
+          clockSkewSec: this.clockSkewSec,
+        })
+      }
+    }
+
+    if (!verified.ok) {
+      sendJsonResponse(res, verified.status, {
+        ok: false,
+        code: verified.code,
+        message: verified.message,
+      })
+      return
+    }
+
+    const target = this.opts.resolveWorkerByStreamKey(streamKey)
+    if (!target) {
+      sendJsonResponse(res, 404, {
+        ok: false,
+        code: 'target_not_found',
+        message: '目标工单 Worker 会话不存在或已停止',
+      })
+      return
+    }
+
+    // Re-verify work_order_id / actor_id / instance_id against the resolved local Worker session
+    const claims = verified.claims
+    if (
+      claims.work_order_id !== target.workOrderId
+      || (claims.actor_id && claims.actor_id !== target.actorId)
+      || (claims.instance_id && target.instanceId && claims.instance_id !== target.instanceId)
+    ) {
+      sendJsonResponse(res, 403, {
+        ok: false,
+        code: 'forbidden',
+        message: 'Token 工单或 Worker 归属与本地会话不一致',
+      })
+      return
+    }
+
+    // Parse optional `after_seq` (or `Last-Event-ID`) and `replay` query params
+    const rawAfterSeq = url.searchParams.get('after_seq') ?? String(req.headers['last-event-id'] ?? '').trim()
+    const parsedAfterSeq = rawAfterSeq !== '' ? Number(rawAfterSeq) : 0
+    const afterSeq = Number.isFinite(parsedAfterSeq) && parsedAfterSeq > 0 ? Math.trunc(parsedAfterSeq) : 0
+
+    const rawReplay = url.searchParams.get('replay')
+    const parsedReplay = rawReplay !== null && rawReplay.trim() !== '' ? Number(rawReplay) : this.maxRingEvents
+    const replayLimit = Number.isFinite(parsedReplay)
+      ? Math.max(0, Math.min(Math.trunc(parsedReplay), this.maxRingEvents))
+      : this.maxRingEvents
+
+    const streamSessionId = String(req.headers['x-stream-session-id'] ?? claims.stream_session_id ?? '').trim()
+    const ch = this.ensureChannel(target)
+    // Flush any pending coalesced delta into the ring so the newly opened viewer sees the freshest text cleanly
+    this.flushPendingDelta(ch)
+
+    const replayCandidates = replayLimit > 0
+      ? ch.ring.filter(item => item.envelope.seq > afterSeq).slice(-replayLimit)
+      : []
+
+    res.writeHead(200, {
+      'content-type': 'text/event-stream; charset=utf-8',
+      'cache-control': 'no-cache, no-transform',
+      connection: 'keep-alive',
+      'x-accel-buffering': 'no',
+    })
+    res.flushHeaders?.()
+
+    const subId = `sub_${++this.subscriberSeq}`
+    const sub: ActiveSubscriber = {
+      id: subId,
+      streamKey,
+      res,
+      backpressured: false,
+      pendingChunks: [],
+      pendingBytes: 0,
+      closed: false,
+      cleanup: () => {},
+    }
+
+    const onDrain = () => this.drainSubscriber(sub)
+    const onClose = () => sub.cleanup()
+
+    sub.cleanup = () => {
+      if (sub.closed) return
+      sub.closed = true
+      if (sub.heartbeatTimer) {
+        clearInterval(sub.heartbeatTimer)
+        sub.heartbeatTimer = undefined
+      }
+      if (sub.backpressureTimer) {
+        clearTimeout(sub.backpressureTimer)
+        sub.backpressureTimer = undefined
+      }
+      sub.pendingChunks = []
+      sub.pendingBytes = 0
+      ch.subscribers.delete(sub)
+      res.off('drain', onDrain)
+      res.off('close', onClose)
+      res.off('error', onClose)
+      req.off('close', onClose)
+      req.off('aborted', onClose)
+    }
+
+    ch.subscribers.add(sub)
+    res.on('drain', onDrain)
+    res.on('close', onClose)
+    res.on('error', onClose)
+    req.on('close', onClose)
+    req.on('aborted', onClose)
+
+    // 1. Send `stream.hello` immediately (idle/standby Workers report `session_state: "idle"`)
+    const helloEnvelope: LiveStreamEnvelope = {
+      v: 1,
+      seq: ch.nextSeq,
+      ts: this.nowIso(),
+      type: 'stream.hello',
+      source: 'worker',
+      work_order_id: target.workOrderId,
+      actor_id: target.actorId,
+      turn_id: ch.currentTurnId,
+      replay: false,
+      payload: {
+        protocol: LIVE_STREAM_PROTOCOL,
+        provider: LIVE_STREAM_PROVIDER,
+        stream_key: streamKey,
+        ...(streamSessionId ? { stream_session_id: streamSessionId } : {}),
+        session_state: target.running ? 'running' : 'idle',
+        latest_seq: ch.nextSeq,
+        replayed_count: replayCandidates.length,
+      },
+    }
+    const helloCapped = enforceFrameSizeCap(helloEnvelope, this.maxFrameBytes)
+    this.writeToSubscriber(sub, formatSseFrame(helloCapped.envelope, helloCapped.json))
+
+    // 2. Replay buffered ring events with `replay: true`
+    for (const item of replayCandidates) {
+      if (sub.closed) break
+      const replayEnv: LiveStreamEnvelope = { ...item.envelope, replay: true }
+      const replayCapped = enforceFrameSizeCap(replayEnv, this.maxFrameBytes)
+      this.writeToSubscriber(sub, formatSseFrame(replayCapped.envelope, replayCapped.json))
+    }
+
+    // 3. Per-subscriber 15s `stream.heartbeat` (exists ONLY while subscriber is connected!)
+    if (!sub.closed) {
+      sub.heartbeatTimer = setInterval(() => {
+        if (sub.closed) return
+        const freshTarget = this.opts.resolveWorkerByStreamKey(streamKey)
+        if (!freshTarget) {
+          const noticeEnv: LiveStreamEnvelope = {
+            v: 1,
+            seq: ch.nextSeq,
+            ts: this.nowIso(),
+            type: 'stream.notice',
+            source: 'worker',
+            work_order_id: target.workOrderId,
+            actor_id: target.actorId,
+            turn_id: ch.currentTurnId,
+            replay: false,
+            payload: {
+              level: 'info',
+              code: 'target_closed',
+              message: '目标工单 Worker 已结束，流已关闭',
+            },
+          }
+          const nCap = enforceFrameSizeCap(noticeEnv, this.maxFrameBytes)
+          this.writeToSubscriber(sub, formatSseFrame(nCap.envelope, nCap.json))
+          sub.cleanup()
+          try { sub.res.end() } catch { /* ignore */ }
+          return
+        }
+        const hbEnv: LiveStreamEnvelope = {
+          v: 1,
+          seq: ch.nextSeq,
+          ts: this.nowIso(),
+          type: 'stream.heartbeat',
+          source: 'worker',
+          work_order_id: freshTarget.workOrderId,
+          actor_id: freshTarget.actorId,
+          turn_id: ch.currentTurnId,
+          replay: false,
+          payload: {
+            session_state: freshTarget.running ? 'running' : 'idle',
+            latest_seq: ch.nextSeq,
+            active_subscribers: ch.subscribers.size,
+          },
+        }
+        const hbCap = enforceFrameSizeCap(hbEnv, this.maxFrameBytes)
+        this.writeToSubscriber(sub, formatSseFrame(hbCap.envelope, hbCap.json))
+      }, this.heartbeatIntervalMs)
+      sub.heartbeatTimer.unref?.()
+    }
+  }
+}
