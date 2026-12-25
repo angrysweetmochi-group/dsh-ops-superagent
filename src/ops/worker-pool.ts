@@ -1,0 +1,859 @@
+/**
+ * Persistent Reusable Worker Pool Manager & Sanitized Long-Term Personal Memory (`CM-016 / ai-collective-memory/1.0`).
+ *
+ * Core Invariants:
+ * 1. Persistent Worker identity (`pool_worker_id`, e.g. `wpool_01`, `wpool_02`) survives work-order archival/closure.
+ * 2. On new work-order dispatch, ALWAYS prioritizes acquiring an existing `idle` Worker from the pool; spawns a new
+ *    `pool_worker_id` ONLY when every existing pool Worker is currently `busy` or `roaming`.
+ * 3. Cross-order isolation: personal memory lives in `<stateDir>/worker-pool/<pool_worker_id>/memory.md` (strictly
+ *    outside `<stateDir>/work/`), and EVERY write is aggressively redacted (zero tokens, keys, cookies, passwords,
+ *    base64 images, or private customer file payloads). Each new work order STILL receives a brand-new isolated
+ *    workspace directory, fresh single-order DSH session, and fresh scoped `opsworker_` lease with zero hold carryover.
+ * 4. Synchronizes pool state & authoritative `custom_name` with M through Agent Center T (`/org/worker-pool/{sync,acquire,release}`),
+ *    falling back gracefully to local atomic pool management if T/M returns 404/501 before full rollout.
+ */
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { dirname, join, resolve } from 'node:path'
+import type { Store } from '../app/store.ts'
+import { KV, type PersistedPoolWorkerProfile } from '../kv.ts'
+import { OpsApiError, type OpsApiClient, type WorkerPoolSyncItem } from './client.ts'
+import { redactSecrets } from './context-archive.ts'
+import { redactLiveStreamText } from './live-stream.ts'
+
+export const POOL_WORKER_ID_RE = /^[A-Za-z0-9._-]{1,64}$/
+export const WORKER_POOL_ROAM_PROTOCOL = 'ai-collective-memory/1.0'
+const MAX_MEMORY_FILE_BYTES = 64 * 1024
+const MAX_MEMORY_ENTRY_CHARS = 1800
+const DEFAULT_PROMPT_MEMORY_CHARS = 3500
+const DEFAULT_SYNC_SUMMARY_CHARS = 1500
+
+export interface AcquirePoolWorkerOptions {
+  workOrderId: string
+  runId?: string
+  preferredPoolWorkerId?: string
+  allowSpawnNew?: boolean
+  signal?: AbortSignal
+}
+
+export interface AcquirePoolWorkerResult {
+  reused: boolean
+  source: 'remote' | 'local'
+  profile: PersistedPoolWorkerProfile
+}
+
+export interface ReleasePoolWorkerOptions {
+  poolWorkerId: string
+  workOrderId: string
+  releaseReason: 'archived' | 'closed' | 'revoked' | 'idle'
+  reflection?: string
+  signal?: AbortSignal
+}
+
+export interface WorkerPoolManagerOptions {
+  readonly store: Pick<Store, 'get' | 'set' | 'delete' | 'keys'>
+  readonly stateDir: string
+  readonly hostId: () => string
+  readonly masterClient: () => OpsApiClient | undefined
+  /** Optional probe returning active work-order leases so `sync()` accurately reflects busy/idle and live connection states. */
+  readonly listActiveWorkLeases?: () => ReadonlyArray<{
+    woId: string
+    instanceKey?: string
+    runId?: string
+    workerActorId?: string
+    poolWorkerId?: string
+    status: string
+    workerRole: string
+    workOrderConnected?: boolean
+    updatedAt?: string
+  }>
+  readonly nowMs?: () => number
+  readonly logger?: {
+    info?: (msg: string, ...args: unknown[]) => void
+    warn?: (msg: string, ...args: unknown[]) => void
+  }
+}
+
+/** Strips all credentials, bearer/JWT/roam/ops tokens, PEM keys, cookies, passwords, and inline base64 images. */
+export function sanitizePoolMemoryText(raw: string): string {
+  if (!raw) return ''
+  let text = redactLiveStreamText(redactSecrets(String(raw)))
+  // Also redact CM-016 roam tokens (`rhtk_...`) and model-lease tokens (`ml_roam_...` / `mltk_...`)
+  text = text.replace(/\b(?:rhtk|mltk)_[A-Za-z0-9._-]{4,}\b/g, '[REDACTED_ROAM_TOKEN]')
+  return text.trim()
+}
+
+function normalizePoolWorkerId(raw: unknown): string {
+  const clean = String(raw ?? '').trim()
+  return clean && POOL_WORKER_ID_RE.test(clean) ? clean : ''
+}
+
+function defaultCodeForId(poolWorkerId: string): string {
+  const m = /^wpool_(\d+)$/i.exec(poolWorkerId)
+  if (m) return `Worker #${m[1]}`
+  return `Worker (${poolWorkerId})`
+}
+
+function writeTextAtomic(filePath: string, content: string): void {
+  mkdirSync(dirname(filePath), { recursive: true })
+  const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`
+  writeFileSync(tmp, content, { encoding: 'utf8', mode: 0o600 })
+  renameSync(tmp, filePath)
+}
+
+function isEndpointUnavailable(err: unknown): boolean {
+  return err instanceof OpsApiError && (err.status === 404 || err.status === 405 || err.status === 501)
+}
+
+function parseRemoteProfileRecord(raw: unknown): Partial<PersistedPoolWorkerProfile> & { poolWorkerId?: string } | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const rec = raw as Record<string, unknown>
+  const id = normalizePoolWorkerId(rec.profile_id ?? rec.pool_worker_id ?? rec.id)
+  if (!id) return null
+  const customName = String(rec.custom_name ?? '').trim() || undefined
+  const defaultCode = String(rec.default_code ?? '').trim() || defaultCodeForId(id)
+  const displayName = String(rec.display_name ?? '').trim() || customName || defaultCode
+  const rawState = String(rec.pool_state ?? rec.status ?? '').trim().toLowerCase()
+  const poolState: 'idle' | 'busy' | 'roaming' = rawState === 'busy'
+    ? 'busy'
+    : rawState === 'roaming'
+      ? 'roaming'
+      : 'idle'
+  const totalOrders = Number(rec.total_orders_served)
+  const totalRoams = Number(rec.total_roams_completed)
+  const currentWo = String(rec.current_work_order_id ?? '').trim() || undefined
+  const lastReleasedAt = String(rec.last_released_at ?? '').trim() || undefined
+  return {
+    poolWorkerId: id,
+    defaultCode,
+    ...(customName ? { customName } : {}),
+    displayName,
+    poolState,
+    ...(currentWo ? { currentWorkOrderId: currentWo } : {}),
+    ...(Number.isFinite(totalOrders) && totalOrders >= 0 ? { totalOrdersServed: Math.trunc(totalOrders) } : {}),
+    ...(Number.isFinite(totalRoams) && totalRoams >= 0 ? { totalRoamsCompleted: Math.trunc(totalRoams) } : {}),
+    ...(lastReleasedAt ? { lastReleasedAt } : {}),
+  }
+}
+
+/**
+ * Manages the host's persistent reusable Worker pool (`wpool_01`, `wpool_02`, ...) and each Worker's
+ * isolated sanitized personal long-term memory file (`<stateDir>/worker-pool/<pool_worker_id>/memory.md`).
+ */
+export class WorkerPoolManager {
+  private syncInFlight?: Promise<{ synced: boolean; profiles: PersistedPoolWorkerProfile[] }>
+
+  constructor(private readonly opts: WorkerPoolManagerOptions) {}
+
+  private nowIso(): string {
+    return new Date(this.opts.nowMs ? this.opts.nowMs() : Date.now()).toISOString()
+  }
+
+  /** Returns `<stateDir>/worker-pool`. */
+  poolRootDir(): string {
+    return resolve(join(this.opts.stateDir, 'worker-pool'))
+  }
+
+  /** Returns the validated personal long-term memory file path `<stateDir>/worker-pool/<pool_worker_id>/memory.md`. */
+  memoryFilePath(poolWorkerId: string): string {
+    const clean = normalizePoolWorkerId(poolWorkerId)
+    if (!clean) {
+      throw new Error(`Invalid pool_worker_id: ${poolWorkerId}`)
+    }
+    const root = this.poolRootDir()
+    const target = resolve(join(root, clean, 'memory.md'))
+    if (!target.startsWith(root)) {
+      throw new Error(`Resolved memory path escaped worker-pool root: ${target}`)
+    }
+    return target
+  }
+
+  /** Lists all persisted persistent-pool Worker profiles sorted deterministically by ID. */
+  listProfiles(): PersistedPoolWorkerProfile[] {
+    const out: PersistedPoolWorkerProfile[] = []
+    for (const k of this.opts.store.keys(KV.ops.workerPoolProfileById)) {
+      const p = this.opts.store.get(k)
+      if (p && normalizePoolWorkerId(p.poolWorkerId)) out.push(p)
+    }
+    return out.sort((a, b) => a.poolWorkerId.localeCompare(b.poolWorkerId))
+  }
+
+  /** Fetches one persistent-pool Worker profile by `pool_worker_id`. */
+  getProfile(poolWorkerId: string): PersistedPoolWorkerProfile | undefined {
+    const clean = normalizePoolWorkerId(poolWorkerId)
+    if (!clean) return undefined
+    return this.opts.store.get(KV.ops.workerPoolProfileById(clean))
+  }
+
+  /** Finds the persistent Worker profile currently bound to a specific work order (if any). */
+  findByWorkOrder(workOrderId: string): PersistedPoolWorkerProfile | undefined {
+    const wo = String(workOrderId ?? '').trim()
+    if (!wo) return undefined
+    return this.listProfiles().find(p => p.currentWorkOrderId === wo)
+  }
+
+  /** Finds the persistent Worker profile currently bound to a specific active roam session (if any). */
+  findByRoamId(roamId: string): PersistedPoolWorkerProfile | undefined {
+    const rid = String(roamId ?? '').trim()
+    if (!rid) return undefined
+    return this.listProfiles().find(p => p.currentRoamId === rid)
+  }
+
+  /** Persists a profile update in SQLite KV and refreshes the memory file header if needed. */
+  saveProfile(profile: PersistedPoolWorkerProfile): PersistedPoolWorkerProfile {
+    const cleanId = normalizePoolWorkerId(profile.poolWorkerId)
+    if (!cleanId) throw new Error(`Invalid pool_worker_id: ${profile.poolWorkerId}`)
+    const normalized: PersistedPoolWorkerProfile = {
+      ...profile,
+      poolWorkerId: cleanId,
+      defaultCode: profile.defaultCode?.trim() || defaultCodeForId(cleanId),
+      displayName: (profile.customName?.trim() || profile.displayName?.trim() || profile.defaultCode?.trim() || defaultCodeForId(cleanId)),
+      updatedAt: this.nowIso(),
+    }
+    this.opts.store.set(KV.ops.workerPoolProfileById(cleanId), normalized)
+    this.ensureMemoryFile(normalized)
+    return normalized
+  }
+
+  /** Ensures `<stateDir>/worker-pool/<pool_worker_id>/memory.md` exists and reflects the latest `displayName`. */
+  ensureMemoryFile(profile: Pick<PersistedPoolWorkerProfile, 'poolWorkerId' | 'displayName' | 'customName'>, seedSummary?: string): string {
+    const filePath = this.memoryFilePath(profile.poolWorkerId)
+    const header = this.buildMemoryHeader(profile)
+    if (!existsSync(filePath)) {
+      const cleanSeed = seedSummary ? sanitizePoolMemoryText(seedSummary).slice(0, MAX_MEMORY_ENTRY_CHARS) : ''
+      const body = cleanSeed
+        ? `${header}\n## 历史同步摘要\n\n${cleanSeed}\n`
+        : `${header}\n`
+      writeTextAtomic(filePath, body)
+      return filePath
+    }
+    try {
+      const existing = readFileSync(filePath, 'utf8')
+      const lines = existing.split(/\r?\n/)
+      if (lines[0]?.startsWith('# ') && lines[0] !== header.split('\n')[0]) {
+        const rest = existing.replace(/^# [^\r\n]*(?:\r?\n- [^\r\n]*)*(?:\r?\n)?/, '')
+        writeTextAtomic(filePath, `${header}\n${rest.replace(/^\r?\n+/, '')}`)
+      }
+    } catch {
+      // Non-fatal if header update fails
+    }
+    return filePath
+  }
+
+  private buildMemoryHeader(profile: Pick<PersistedPoolWorkerProfile, 'poolWorkerId' | 'displayName' | 'customName'>): string {
+    const titleName = sanitizePoolMemoryText(profile.customName || profile.displayName || profile.poolWorkerId)
+    return [
+      `# ${titleName}（${profile.poolWorkerId}）· 持久 Worker 个人长期记忆档案`,
+      `- 身份编号：\`${profile.poolWorkerId}\``,
+      `- 当前名称：${titleName}`,
+      `- 安全约定：仅记录脱敏排查经验与漫游感悟，严禁保存任何密钥、令牌、机台授权、客户私密文件或敏感原文。`,
+      '',
+    ].join('\n')
+  }
+
+  /** Reads a bounded, redacted excerpt of `<pool_worker_id>/memory.md` suitable for system prompt injection or T sync. */
+  readMemorySummary(poolWorkerId: string, maxChars = DEFAULT_PROMPT_MEMORY_CHARS): string {
+    const clean = normalizePoolWorkerId(poolWorkerId)
+    if (!clean) return ''
+    const filePath = this.memoryFilePath(clean)
+    if (!existsSync(filePath)) return ''
+    try {
+      const raw = readFileSync(filePath, 'utf8')
+      const sanitized = sanitizePoolMemoryText(raw)
+      if (sanitized.length <= maxChars) return sanitized
+      return `${sanitized.slice(0, Math.max(200, Math.floor(maxChars * 0.25)))}\n\n…（更早记录已折叠）…\n\n${sanitized.slice(-Math.max(400, Math.floor(maxChars * 0.7)))}`
+    } catch {
+      return ''
+    }
+  }
+
+  /** Appends a sanitized markdown reflection entry to `<pool_worker_id>/memory.md`, enforcing a rolling 64 KiB cap. */
+  appendMemoryEntry(poolWorkerId: string, heading: string, body: string): boolean {
+    const cleanId = normalizePoolWorkerId(poolWorkerId)
+    if (!cleanId) return false
+    const cleanBody = sanitizePoolMemoryText(body).slice(0, MAX_MEMORY_ENTRY_CHARS)
+    if (!cleanBody) return false
+    const profile = this.getProfile(cleanId) ?? this.createLocalProfile(cleanId)
+    const filePath = this.ensureMemoryFile(profile)
+    const safeHeading = sanitizePoolMemoryText(heading).slice(0, 160) || '经验记录'
+    const entry = `\n## [${this.nowIso()}] ${safeHeading}\n\n${cleanBody}\n`
+    let next = ''
+    try {
+      next = `${readFileSync(filePath, 'utf8').trimEnd()}\n${entry}`
+    } catch {
+      next = `${this.buildMemoryHeader(profile)}\n${entry}`
+    }
+    // Enforce bounded rolling memory file size (`<= 64 KiB`), keeping header + newest entries
+    if (Buffer.byteLength(next, 'utf8') > MAX_MEMORY_FILE_BYTES) {
+      const header = this.buildMemoryHeader(profile)
+      const sections = next.split(/\n(?=## \[)/).slice(1)
+      const kept: string[] = []
+      let budget = MAX_MEMORY_FILE_BYTES - Buffer.byteLength(header, 'utf8') - 256
+      for (let i = sections.length - 1; i >= 0; i--) {
+        const sec = `\n${sections[i]}`
+        const secBytes = Buffer.byteLength(sec, 'utf8')
+        if (secBytes > budget && kept.length > 0) break
+        kept.unshift(sec)
+        budget -= secBytes
+      }
+      next = `${header}\n${kept.join('').trimStart()}`
+    }
+    writeTextAtomic(filePath, next)
+    return true
+  }
+
+  /** Records a sanitized single-order lesson learned into `<pool_worker_id>/memory.md`. */
+  appendOrderReflection(poolWorkerId: string, opts: {
+    workOrderId: string
+    releaseReason: string
+    reflection: string
+  }): boolean {
+    return this.appendMemoryEntry(
+      poolWorkerId,
+      `工单总结 · ${opts.workOrderId} (${opts.releaseReason})`,
+      opts.reflection,
+    )
+  }
+
+  /** Records a sanitized roaming reflection into `<pool_worker_id>/memory.md`. */
+  appendRoamReflection(poolWorkerId: string, opts: {
+    roamId: string
+    topicTitle?: string
+    summary: string
+  }): boolean {
+    const topicPart = opts.topicTitle ? ` · ${opts.topicTitle}` : ''
+    return this.appendMemoryEntry(
+      poolWorkerId,
+      `漫游感悟 · ${opts.roamId}${topicPart}`,
+      opts.summary,
+    )
+  }
+
+  /** Updates a persistent Worker's self-chosen `custom_name` immediately across KV and `memory.md`. */
+  applyCustomName(poolWorkerId: string, customName: string, displayName?: string): PersistedPoolWorkerProfile | undefined {
+    const cleanId = normalizePoolWorkerId(poolWorkerId)
+    const cleanName = sanitizePoolMemoryText(customName).slice(0, 40)
+    if (!cleanId || !cleanName) return undefined
+    const existing = this.getProfile(cleanId) ?? this.createLocalProfile(cleanId)
+    const updated = this.saveProfile({
+      ...existing,
+      customName: cleanName,
+      displayName: sanitizePoolMemoryText(displayName || cleanName) || cleanName,
+    })
+    return updated
+  }
+
+  private createLocalProfile(poolWorkerId: string, init: Partial<PersistedPoolWorkerProfile> = {}): PersistedPoolWorkerProfile {
+    const now = this.nowIso()
+    const defaultCode = init.defaultCode?.trim() || defaultCodeForId(poolWorkerId)
+    const customName = init.customName?.trim() || undefined
+    return this.saveProfile({
+      poolWorkerId,
+      defaultCode,
+      ...(customName ? { customName } : {}),
+      displayName: init.displayName?.trim() || customName || defaultCode,
+      poolState: init.poolState ?? 'idle',
+      ...(init.currentWorkOrderId ? { currentWorkOrderId: init.currentWorkOrderId } : {}),
+      ...(init.currentInstanceKey ? { currentInstanceKey: init.currentInstanceKey } : {}),
+      ...(init.currentRoamId ? { currentRoamId: init.currentRoamId } : {}),
+      totalOrdersServed: init.totalOrdersServed ?? 0,
+      totalRoamsCompleted: init.totalRoamsCompleted ?? 0,
+      ...(init.lastReleasedAt ? { lastReleasedAt: init.lastReleasedAt } : {}),
+      createdAt: init.createdAt ?? now,
+      updatedAt: now,
+    })
+  }
+
+  private nextLocalPoolWorkerId(): string {
+    const existingIds = new Set(this.listProfiles().map(p => p.poolWorkerId))
+    for (let i = 1; i <= 9999; i++) {
+      const candidate = `wpool_${String(i).padStart(2, '0')}`
+      if (!existingIds.has(candidate)) return candidate
+    }
+    return `wpool_${Date.now()}`
+  }
+
+  /**
+   * Synchronizes the full persistent Worker pool snapshot (`full_snapshot: true`) with M via Agent Center T
+   * (`POST /org/worker-pool/sync`), reporting live work-order connection states, roam support, and pulling back
+   * authoritative `custom_name` / `display_name` / counters to drive the Agent management page Worker cards.
+   */
+  async syncWithServer(
+    signal?: AbortSignal,
+    opts: { markOffline?: boolean } = {},
+  ): Promise<{ synced: boolean; profiles: PersistedPoolWorkerProfile[] }> {
+    if (this.syncInFlight && !opts.markOffline) return this.syncInFlight
+    const run = this.syncWithServerInner(signal, opts).finally(() => {
+      if (this.syncInFlight === run) this.syncInFlight = undefined
+    })
+    if (!opts.markOffline) this.syncInFlight = run
+    return run
+  }
+
+  private async syncWithServerInner(
+    signal?: AbortSignal,
+    opts: { markOffline?: boolean } = {},
+  ): Promise<{ synced: boolean; profiles: PersistedPoolWorkerProfile[] }> {
+    const activeLeases = this.opts.listActiveWorkLeases?.() ?? []
+    const busyByPoolId = new Map<string, {
+      woId: string
+      instanceKey?: string
+      runId?: string
+      workerActorId?: string
+      workOrderConnected?: boolean
+      updatedAt?: string
+    }>()
+    for (const lease of activeLeases) {
+      if (lease.workerRole !== 'worker') continue
+      if (lease.status !== 'active' && lease.status !== 'paused') continue
+      const pid = normalizePoolWorkerId(lease.poolWorkerId)
+      if (pid) {
+        busyByPoolId.set(pid, {
+          woId: lease.woId,
+          instanceKey: lease.instanceKey,
+          runId: lease.runId,
+          workerActorId: lease.workerActorId,
+          workOrderConnected: lease.workOrderConnected,
+          updatedAt: lease.updatedAt,
+        })
+      }
+    }
+
+    // Reconcile local profiles against live leases first
+    const localProfiles = this.listProfiles()
+    for (const p of localProfiles) {
+      const liveLease = busyByPoolId.get(p.poolWorkerId)
+      if (liveLease) {
+        if (p.poolState !== 'busy' || p.currentWorkOrderId !== liveLease.woId) {
+          this.saveProfile({
+            ...p,
+            poolState: 'busy',
+            currentWorkOrderId: liveLease.woId,
+            currentInstanceKey: liveLease.instanceKey,
+            currentRoamId: undefined,
+          })
+        }
+      } else if (p.poolState === 'busy') {
+        // Stale busy state with no active local work-order lease -> restore to idle
+        this.saveProfile({
+          ...p,
+          poolState: 'idle',
+          currentWorkOrderId: undefined,
+          currentInstanceKey: undefined,
+        })
+      }
+    }
+
+    const client = this.opts.masterClient()
+    if (!client) return { synced: false, profiles: this.listProfiles() }
+
+    const now = this.nowIso()
+    const payloadWorkers: WorkerPoolSyncItem[] = this.listProfiles().map(p => {
+      const liveLease = busyByPoolId.get(p.poolWorkerId)
+      const isOffline = opts.markOffline === true
+      const status: WorkerPoolSyncItem['status'] = isOffline
+        ? 'offline'
+        : p.poolState === 'roaming'
+          ? 'roaming'
+          : (p.poolState === 'busy' || Boolean(liveLease))
+            ? 'busy'
+            : 'idle'
+      return {
+        pool_worker_id: p.poolWorkerId,
+        default_code: p.defaultCode,
+        status,
+        connected: !isOffline,
+        roam_supported: true,
+        roam_protocol: WORKER_POOL_ROAM_PROTOCOL,
+        current_work_order_id: status === 'busy' ? (liveLease?.woId ?? p.currentWorkOrderId ?? '') : '',
+        current_run_id: status === 'busy' ? (liveLease?.runId ?? '') : '',
+        current_worker_actor_id: status === 'busy' ? (liveLease?.workerActorId ?? '') : '',
+        work_order_connected: status === 'busy' ? Boolean(liveLease?.workOrderConnected) : false,
+        last_active_at: liveLease?.updatedAt ?? p.updatedAt ?? now,
+        memory_summary: this.readMemorySummary(p.poolWorkerId, DEFAULT_SYNC_SUMMARY_CHARS),
+      }
+    })
+
+    try {
+      const resp = await client.syncWorkerPool(
+        {
+          host_id: this.opts.hostId(),
+          full_snapshot: true,
+          workers: payloadWorkers,
+        },
+        signal,
+      )
+      const remoteProfiles = Array.isArray(resp.profiles) ? resp.profiles : []
+      for (const raw of remoteProfiles) {
+        const parsed = parseRemoteProfileRecord(raw)
+        if (!parsed?.poolWorkerId) continue
+        const pid = parsed.poolWorkerId
+        const existing = this.getProfile(pid)
+        const liveLease = busyByPoolId.get(pid)
+        const remoteSummary = typeof (raw as Record<string, unknown>).memory_summary_md === 'string'
+          ? String((raw as Record<string, unknown>).memory_summary_md)
+          : undefined
+        // Preserve local active roaming/busy truth so a sync never unmarks a running local Worker or roam session
+        const resolvedState: 'idle' | 'busy' | 'roaming' = existing?.poolState === 'roaming' && existing.currentRoamId
+          ? 'roaming'
+          : liveLease
+            ? 'busy'
+            : parsed.poolState === 'busy' && parsed.currentWorkOrderId && !existing
+              ? 'busy'
+              : 'idle'
+        const saved = this.saveProfile({
+          poolWorkerId: pid,
+          defaultCode: parsed.defaultCode ?? existing?.defaultCode ?? defaultCodeForId(pid),
+          customName: parsed.customName ?? existing?.customName,
+          displayName: parsed.customName ?? existing?.customName ?? parsed.displayName ?? existing?.displayName ?? defaultCodeForId(pid),
+          poolState: resolvedState,
+          currentWorkOrderId: resolvedState === 'busy' ? (liveLease?.woId ?? parsed.currentWorkOrderId ?? existing?.currentWorkOrderId) : undefined,
+          currentInstanceKey: resolvedState === 'busy' ? (liveLease?.instanceKey ?? existing?.currentInstanceKey) : undefined,
+          currentRoamId: resolvedState === 'roaming' ? existing?.currentRoamId : undefined,
+          totalOrdersServed: Math.max(parsed.totalOrdersServed ?? 0, existing?.totalOrdersServed ?? 0),
+          totalRoamsCompleted: Math.max(parsed.totalRoamsCompleted ?? 0, existing?.totalRoamsCompleted ?? 0),
+          lastReleasedAt: parsed.lastReleasedAt ?? existing?.lastReleasedAt,
+          lastSyncedAt: now,
+          createdAt: existing?.createdAt ?? now,
+          updatedAt: now,
+        })
+        if (remoteSummary && remoteSummary.trim()) {
+          this.ensureMemoryFile(saved, remoteSummary)
+        }
+      }
+      return { synced: true, profiles: this.listProfiles() }
+    } catch (err) {
+      if (!isEndpointUnavailable(err)) {
+        this.opts.logger?.warn?.('[worker-pool] syncWithServer failed: %s', err instanceof Error ? err.message : String(err))
+      }
+      return { synced: false, profiles: this.listProfiles() }
+    }
+  }
+
+  /**
+   * Acquires a persistent Worker for a new work order:
+   * - Strictly prioritizes reusing an existing `idle` Worker from the pool (`reused: true`)
+   * - Spawns a brand-new `pool_worker_id` ONLY when every existing Worker is busy/roaming (`reused: false`).
+   */
+  async acquireForWorkOrder(opts: AcquirePoolWorkerOptions): Promise<AcquirePoolWorkerResult> {
+    const woId = String(opts.workOrderId ?? '').trim()
+    const allowSpawnNew = opts.allowSpawnNew !== false
+    const preferred = normalizePoolWorkerId(opts.preferredPoolWorkerId)
+
+    // 1. If a preferred idle Worker is locally known or remote T/M supports worker_pool.acquire, ask T/M first.
+    const client = this.opts.masterClient()
+    if (client) {
+      try {
+        const resp = await client.acquireWorkerPool(
+          {
+            work_order_id: woId,
+            ...(opts.runId ? { run_id: opts.runId } : {}),
+            ...(preferred ? { preferred_pool_worker_id: preferred } : {}),
+            allow_spawn_new: allowSpawnNew,
+            host_id: this.opts.hostId(),
+          },
+          opts.signal,
+        )
+        const remoteObj = (resp.profile && typeof resp.profile === 'object' ? resp.profile : resp) as Record<string, unknown>
+        const parsed = parseRemoteProfileRecord(remoteObj)
+        if (parsed?.poolWorkerId) {
+          const existing = this.getProfile(parsed.poolWorkerId)
+          const remoteSummary = typeof remoteObj.memory_summary_md === 'string' ? remoteObj.memory_summary_md : undefined
+          const now = this.nowIso()
+          const saved = this.saveProfile({
+            poolWorkerId: parsed.poolWorkerId,
+            defaultCode: parsed.defaultCode ?? existing?.defaultCode ?? defaultCodeForId(parsed.poolWorkerId),
+            customName: parsed.customName ?? existing?.customName,
+            displayName: parsed.customName ?? existing?.customName ?? parsed.displayName ?? defaultCodeForId(parsed.poolWorkerId),
+            poolState: 'busy',
+            currentWorkOrderId: woId,
+            currentRoamId: undefined,
+            totalOrdersServed: Math.max(parsed.totalOrdersServed ?? 0, existing?.totalOrdersServed ?? 0),
+            totalRoamsCompleted: Math.max(parsed.totalRoamsCompleted ?? 0, existing?.totalRoamsCompleted ?? 0),
+            lastReleasedAt: parsed.lastReleasedAt ?? existing?.lastReleasedAt,
+            lastSyncedAt: now,
+            createdAt: existing?.createdAt ?? now,
+            updatedAt: now,
+          })
+          if (remoteSummary) this.ensureMemoryFile(saved, remoteSummary)
+          const reused = typeof resp.reused === 'boolean' ? resp.reused : Boolean(existing)
+          return { reused, source: 'remote', profile: saved }
+        }
+      } catch (err) {
+        if (!isEndpointUnavailable(err)) {
+          this.opts.logger?.warn?.(
+            '[worker-pool] remote acquire for %s failed, falling back to local pool: %s',
+            woId,
+            err instanceof Error ? err.message : String(err),
+          )
+        }
+      }
+    }
+
+    // 2. Local atomic acquire fallback: prefer `preferred` if idle -> oldest-released idle -> spawn new if all busy
+    const profiles = this.listProfiles()
+    const isLocallyIdle = (p: PersistedPoolWorkerProfile): boolean => {
+      if (p.poolState !== 'idle') return false
+      const liveLeases = this.opts.listActiveWorkLeases?.() ?? []
+      return !liveLeases.some(
+        l => l.workerRole === 'worker' && (l.status === 'active' || l.status === 'paused') && l.poolWorkerId === p.poolWorkerId,
+      )
+    }
+
+    if (preferred) {
+      const pref = profiles.find(p => p.poolWorkerId === preferred)
+      if (pref && isLocallyIdle(pref)) {
+        const updated = this.saveProfile({
+          ...pref,
+          poolState: 'busy',
+          currentWorkOrderId: woId,
+          currentRoamId: undefined,
+        })
+        return { reused: true, source: 'local', profile: updated }
+      }
+    }
+
+    const idleCandidates = profiles
+      .filter(isLocallyIdle)
+      .sort((a, b) => {
+        const aKey = a.lastReleasedAt || a.createdAt
+        const bKey = b.lastReleasedAt || b.createdAt
+        return aKey.localeCompare(bKey) || a.poolWorkerId.localeCompare(b.poolWorkerId)
+      })
+
+    if (idleCandidates.length > 0) {
+      const chosen = idleCandidates[0]!
+      const updated = this.saveProfile({
+        ...chosen,
+        poolState: 'busy',
+        currentWorkOrderId: woId,
+        currentRoamId: undefined,
+      })
+      return { reused: true, source: 'local', profile: updated }
+    }
+
+    if (!allowSpawnNew) {
+      throw new OpsApiError(409, 'worker_pool_exhausted', '当前持久 Worker 池全部忙碌且未允许扩容新建')
+    }
+
+    const spawnedId = preferred && !this.getProfile(preferred) ? preferred : this.nextLocalPoolWorkerId()
+    const created = this.createLocalProfile(spawnedId, {
+      poolState: 'busy',
+      currentWorkOrderId: woId,
+    })
+    return { reused: false, source: 'local', profile: created }
+  }
+
+  /** Associates a server-assigned `pool_worker_id` (and optional `custom_name`) with a work order and instanceKey. */
+  bindWorkOrder(opts: {
+    poolWorkerId: string
+    workOrderId: string
+    instanceKey?: string
+    customName?: string
+    displayName?: string
+  }): PersistedPoolWorkerProfile | undefined {
+    const cleanId = normalizePoolWorkerId(opts.poolWorkerId)
+    if (!cleanId) return undefined
+    const existing = this.getProfile(cleanId) ?? this.createLocalProfile(cleanId)
+    const customName = opts.customName?.trim() || existing.customName
+    return this.saveProfile({
+      ...existing,
+      ...(customName ? { customName } : {}),
+      displayName: customName || opts.displayName?.trim() || existing.displayName,
+      poolState: 'busy',
+      currentWorkOrderId: opts.workOrderId,
+      currentInstanceKey: opts.instanceKey ?? existing.currentInstanceKey,
+      currentRoamId: undefined,
+    })
+  }
+
+  /**
+   * Releases a persistent Worker back to the idle pool after work-order archival/closure/revocation.
+   * NEVER deletes the persistent identity or its `memory.md`; appends sanitized reflection if provided.
+   */
+  async releaseFromWorkOrder(opts: ReleasePoolWorkerOptions): Promise<PersistedPoolWorkerProfile | undefined> {
+    const cleanId = normalizePoolWorkerId(opts.poolWorkerId)
+    if (!cleanId) return undefined
+    const existing = this.getProfile(cleanId) ?? this.createLocalProfile(cleanId)
+    // Idempotent guard: if already released from this work order and no new reflection is supplied, avoid duplicate release calls.
+    if (
+      existing.poolState === 'idle'
+      && !existing.currentWorkOrderId
+      && !(opts.reflection && opts.reflection.trim())
+    ) {
+      return existing
+    }
+
+    let reflectionSummary = ''
+    if (opts.reflection && opts.reflection.trim()) {
+      reflectionSummary = sanitizePoolMemoryText(opts.reflection).slice(0, MAX_MEMORY_ENTRY_CHARS)
+      if (reflectionSummary) {
+        this.appendOrderReflection(cleanId, {
+          workOrderId: opts.workOrderId,
+          releaseReason: opts.releaseReason,
+          reflection: reflectionSummary,
+        })
+      }
+    }
+
+    const wasBusyForOrder = existing.poolState === 'busy' && (!existing.currentWorkOrderId || existing.currentWorkOrderId === opts.workOrderId)
+    const now = this.nowIso()
+    let updated = this.saveProfile({
+      ...existing,
+      poolState: existing.poolState === 'roaming' ? 'roaming' : 'idle',
+      currentWorkOrderId: undefined,
+      currentInstanceKey: undefined,
+      totalOrdersServed: wasBusyForOrder ? existing.totalOrdersServed + 1 : existing.totalOrdersServed,
+      lastReleasedAt: now,
+    })
+
+    const client = this.opts.masterClient()
+    if (client) {
+      try {
+        const resp = await client.releaseWorkerPool(
+          {
+            pool_worker_id: cleanId,
+            work_order_id: opts.workOrderId,
+            release_reason: opts.releaseReason,
+            ...(reflectionSummary ? { memory_summary_md: reflectionSummary } : {}),
+          },
+          opts.signal,
+        )
+        const remoteCount = Number(resp.total_orders_served)
+        if (Number.isFinite(remoteCount) && remoteCount > updated.totalOrdersServed) {
+          updated = this.saveProfile({
+            ...updated,
+            totalOrdersServed: Math.trunc(remoteCount),
+            lastSyncedAt: this.nowIso(),
+          })
+        }
+      } catch (err) {
+        if (!isEndpointUnavailable(err)) {
+          this.opts.logger?.warn?.(
+            '[worker-pool] remote release for %s (%s) failed: %s',
+            cleanId,
+            opts.workOrderId,
+            err instanceof Error ? err.message : String(err),
+          )
+        }
+      }
+    }
+    return updated
+  }
+
+  /**
+   * Attempts to claim an `idle` persistent Worker for a read-only roaming turn (`roam.wake`).
+   * Strictly rejects with `busy` if the Worker is serving a work order or already roaming.
+   */
+  tryStartRoaming(
+    poolWorkerId: string,
+    roamId: string,
+    defaults: { displayName?: string; customName?: string } = {},
+  ): { ok: true; profile: PersistedPoolWorkerProfile } | { ok: false; reason: string; profile?: PersistedPoolWorkerProfile } {
+    const cleanId = normalizePoolWorkerId(poolWorkerId)
+    const cleanRoamId = String(roamId ?? '').trim()
+    if (!cleanId || !cleanRoamId) {
+      return { ok: false, reason: 'invalid_pool_worker_or_roam_id' }
+    }
+
+    // Check active work-order leases first (authoritative runtime busy check)
+    const liveLeases = this.opts.listActiveWorkLeases?.() ?? []
+    const busyLease = liveLeases.find(
+      l => l.workerRole === 'worker' && (l.status === 'active' || l.status === 'paused') && l.poolWorkerId === cleanId,
+    )
+    if (busyLease) {
+      return {
+        ok: false,
+        reason: `worker_busy_on_order:${busyLease.woId}`,
+        profile: this.getProfile(cleanId),
+      }
+    }
+
+    const existing = this.getProfile(cleanId)
+    if (existing) {
+      if (existing.poolState === 'busy') {
+        return {
+          ok: false,
+          reason: `worker_busy_on_order:${existing.currentWorkOrderId ?? 'unknown'}`,
+          profile: existing,
+        }
+      }
+      if (existing.poolState === 'roaming' && existing.currentRoamId && existing.currentRoamId !== cleanRoamId) {
+        return {
+          ok: false,
+          reason: `worker_already_roaming:${existing.currentRoamId}`,
+          profile: existing,
+        }
+      }
+    }
+
+    const base = existing ?? this.createLocalProfile(cleanId, {
+      customName: defaults.customName,
+      displayName: defaults.displayName,
+    })
+    const updated = this.saveProfile({
+      ...base,
+      ...(defaults.customName && !base.customName ? { customName: defaults.customName } : {}),
+      ...(defaults.displayName && !base.customName ? { displayName: defaults.displayName } : {}),
+      poolState: 'roaming',
+      currentRoamId: cleanRoamId,
+      currentWorkOrderId: undefined,
+      currentInstanceKey: undefined,
+    })
+    return { ok: true, profile: updated }
+  }
+
+  /** Finishes a roaming turn, appends redacted roaming notes to `memory.md`, and returns the Worker to `idle`. */
+  finishRoaming(opts: {
+    poolWorkerId: string
+    roamId: string
+    completed: boolean
+    topicTitle?: string
+    reflection?: string
+  }): PersistedPoolWorkerProfile | undefined {
+    const cleanId = normalizePoolWorkerId(opts.poolWorkerId)
+    if (!cleanId) return undefined
+    const existing = this.getProfile(cleanId)
+    if (!existing) return undefined
+
+    if (opts.reflection && opts.reflection.trim()) {
+      this.appendRoamReflection(cleanId, {
+        roamId: opts.roamId,
+        topicTitle: opts.topicTitle,
+        summary: opts.reflection,
+      })
+    }
+
+    if (existing.currentRoamId && existing.currentRoamId !== opts.roamId) {
+      return existing
+    }
+
+    return this.saveProfile({
+      ...existing,
+      poolState: existing.currentWorkOrderId ? 'busy' : 'idle',
+      currentRoamId: undefined,
+      totalRoamsCompleted: opts.completed ? existing.totalRoamsCompleted + 1 : existing.totalRoamsCompleted,
+      lastReleasedAt: this.nowIso(),
+    })
+  }
+
+  /** Formats the Worker's persistent identity & sanitized personal memory block for work-order system prompt injection. */
+  buildWorkOrderIdentitySection(poolWorkerId: string | undefined): string {
+    const cleanId = normalizePoolWorkerId(poolWorkerId)
+    if (!cleanId) return ''
+    const profile = this.getProfile(cleanId)
+    if (!profile) return ''
+    const memory = this.readMemorySummary(cleanId, DEFAULT_PROMPT_MEMORY_CHARS)
+    const nameLine = profile.customName
+      ? `你的专属自取名是「${profile.customName}」（持久身份编号 \`${profile.poolWorkerId}\`，已累计服务 ${profile.totalOrdersServed} 单）`
+      : `你的持久身份编号是 \`${profile.poolWorkerId}\`（当前默认代号「${profile.displayName}」，已累计服务 ${profile.totalOrdersServed} 单；你将在后续漫游轮次中获得自主取名机会，普通工单轮次不可自行改名）`
+    const lines = [
+      '## 持久 Worker 身份与个人长期记忆（严禁跨单串流隔离守则）',
+      `- ${nameLine}。`,
+      '- **跨单安全铁律**：当前工单使用完全独立的新工作区、新会话与新单工单授权；个人长期记忆仅作为通用排查经验参考，**绝不可**引用、泄露或沿用上一单的客户文件、私密数据或机台授权。',
+    ]
+    if (memory) {
+      lines.push('', '### 个人脱敏长期记忆摘录（只读参考）', memory)
+    }
+    return lines.join('\n')
+  }
+}

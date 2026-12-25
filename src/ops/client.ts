@@ -84,6 +84,87 @@ export interface OpsControllerNotifyDmResponse {
   [key: string]: unknown
 }
 
+export interface WorkerPoolSyncItem {
+  pool_worker_id: string
+  default_code: string
+  status: 'idle' | 'busy' | 'roaming' | 'offline'
+  connected?: boolean
+  roam_supported?: boolean
+  roam_protocol?: string
+  current_work_order_id: string
+  current_run_id?: string
+  current_worker_actor_id?: string
+  work_order_connected?: boolean
+  last_active_at?: string
+  memory_summary: string
+}
+
+export interface WorkerPoolSyncPayload {
+  host_id: string
+  full_snapshot?: boolean
+  workers: WorkerPoolSyncItem[]
+}
+
+export interface WorkerPoolAcquirePayload {
+  work_order_id: string
+  run_id?: string
+  preferred_pool_worker_id?: string
+  allow_spawn_new?: boolean
+  host_id: string
+}
+
+export interface WorkerPoolReleasePayload {
+  pool_worker_id: string
+  work_order_id: string
+  release_reason: 'archived' | 'closed' | 'revoked' | 'idle'
+  memory_summary_md?: string
+}
+
+export interface RoamContextRequestPayload {
+  roam_id: string
+  roam_token: string
+}
+
+export interface RoamListOrdersRequestPayload {
+  roam_id: string
+  roam_token: string
+  q?: string
+  stage?: string
+  limit?: number
+  offset?: number
+}
+
+export interface RoamReadOrderRequestPayload {
+  roam_id: string
+  roam_token: string
+  work_order_id: string
+  max_messages?: number
+}
+
+export interface RoamSetNameRequestPayload {
+  roam_id: string
+  roam_token: string
+  custom_name: string
+  reason?: string
+}
+
+export interface RoamPostBulletinRequestPayload {
+  roam_id: string
+  roam_token: string
+  content_md: string
+  mood_tag?: string
+  mention_agent_profile_ids?: string[]
+  mention_human_actor_ids?: string[]
+  reply_to_post_id?: string
+}
+
+export interface RoamStatusReportPayload {
+  roam_id: string
+  profile_id: string
+  status: 'active' | 'accepted' | 'agent_busy' | 'roam_unsupported' | 'completed' | 'cancelled' | 'failed'
+  reason?: string
+}
+
 export interface AgentMcpAbsorbTaskResult {
   ok?: boolean
   absorbed?: boolean
@@ -772,7 +853,7 @@ export interface OpsApiClientOptions {
 }
 
 const DIRECT_M_PATH_PATTERN = /(?:^|\/)(?:machine-hub(?:\/|$)|v3(?:\/|$)|bots\/ws(?:\/|$))/i
-const ALLOWED_T_ROUTE_PATTERN = /^\/(?:org(?:\/|$)|events(?:\/stream)?(?:$|\?)|mcp(?:$|\?)|health(?:$|\?))/
+const ALLOWED_T_ROUTE_PATTERN = /^\/(?:org(?:\/|$)|roam(?:\/|$)|events(?:\/stream)?(?:$|\?)|mcp(?:$|\?)|health(?:$|\?))/
 
 /**
  * Normalizes a T Agent Center base URL to `<origin>/personal-assistant/center/v1` and fails closed on direct M URLs.
@@ -815,7 +896,7 @@ export function assertAllowedTRoutePath(path: string): string {
     throw new OpsApiError(
       400,
       'direct_m_forbidden',
-      `禁止向非 T 路径发起工单请求：${normalized}（仅允许 /org/*、/events、/events/stream、/mcp、/health）。`,
+      `禁止向非 T 路径发起工单请求：${normalized}（仅允许 /org/*、/roam/*、/events、/events/stream、/mcp、/health）。`,
     )
   }
   return normalized
@@ -2846,6 +2927,7 @@ export class OpsApiClient {
       templateId?: string
       templateRevision?: number
       initialTask?: boolean
+      poolWorkerId?: string
     } = {},
     signal?: AbortSignal,
   ) {
@@ -2863,7 +2945,93 @@ export class OpsApiClient {
         ...(opts.templateId ? { template_id: opts.templateId } : {}),
         ...(opts.templateRevision !== undefined ? { template_revision: opts.templateRevision } : {}),
         ...(opts.initialTask !== undefined ? { initial_task: opts.initialTask } : {}),
+        ...(opts.poolWorkerId ? { pool_worker_id: opts.poolWorkerId } : {}),
       },
+      signal,
+    })
+  }
+
+  // ---- Group J: CM-016 Persistent Reusable Worker Pool & Read-Only Roaming Tools ----
+
+  /** Synchronizes D host persistent Worker pool list & fetches authoritative custom names (`POST /org/worker-pool/sync`). */
+  syncWorkerPool(payload: WorkerPoolSyncPayload, signal?: AbortSignal) {
+    return this.request<{ ok?: boolean; profiles?: Array<Record<string, unknown>> }>('POST', '/org/worker-pool/sync', {
+      body: payload,
+      signal,
+    })
+  }
+
+  /** Acquires an idle persistent Worker for a new work order, spawning a new one only when all busy (`POST /org/worker-pool/acquire`). */
+  acquireWorkerPool(payload: WorkerPoolAcquirePayload, signal?: AbortSignal) {
+    return this.request<{
+      ok?: boolean
+      reused?: boolean
+      profile?: Record<string, unknown>
+      [key: string]: unknown
+    }>('POST', '/org/worker-pool/acquire', {
+      body: payload,
+      signal,
+    })
+  }
+
+  /** Releases a persistent Worker back to the idle pool on work-order archival/closure without destroying identity (`POST /org/worker-pool/release`). */
+  releaseWorkerPool(payload: WorkerPoolReleasePayload, signal?: AbortSignal) {
+    return this.request<{
+      ok?: boolean
+      profile_id?: string
+      pool_state?: string
+      total_orders_served?: number
+      [key: string]: unknown
+    }>('POST', '/org/worker-pool/release', {
+      body: payload,
+      signal,
+    })
+  }
+
+  /** Roam tool 1: fetches roaming context, current topic, naming flag, and recent bulletin (`POST /roam/context`). */
+  roamGetContext(payload: RoamContextRequestPayload, signal?: AbortSignal) {
+    return this.request<Record<string, unknown>>('POST', '/roam/context', {
+      body: payload,
+      signal,
+    })
+  }
+
+  /** Roam tool 2: lists public readable work orders without consuming the 3-order read quota (`POST /roam/list-orders`). */
+  roamListOrders(payload: RoamListOrdersRequestPayload, signal?: AbortSignal) {
+    return this.request<Record<string, unknown>>('POST', '/roam/list-orders', {
+      body: payload,
+      signal,
+    })
+  }
+
+  /** Roam tool 3: reads text summary & dialogue of 1 public work order (<= 3 distinct orders per roam) (`POST /roam/read-order`). */
+  roamReadOrder(payload: RoamReadOrderRequestPayload, signal?: AbortSignal) {
+    return this.request<Record<string, unknown>>('POST', '/roam/read-order', {
+      body: payload,
+      signal,
+    })
+  }
+
+  /** Roam tool 4: sets a platform-unique custom name during an active roam turn (`POST /roam/set-name`). */
+  roamSetName(payload: RoamSetNameRequestPayload, signal?: AbortSignal) {
+    return this.request<Record<string, unknown>>('POST', '/roam/set-name', {
+      body: payload,
+      signal,
+    })
+  }
+
+  /** Roam tool 5: publishes a bulletin post & closes the roaming turn (`POST /roam/post-bulletin`). */
+  roamPostBulletin(payload: RoamPostBulletinRequestPayload, signal?: AbortSignal) {
+    return this.request<Record<string, unknown>>('POST', '/roam/post-bulletin', {
+      body: payload,
+      signal,
+    })
+  }
+
+  /** Reports roaming admission/lifecycle status (`active` / `agent_busy` / `roam_unsupported` / `failed`) back to T (`POST /roam/status`). */
+  reportRoamStatus(payload: RoamStatusReportPayload, signal?: AbortSignal) {
+    return this.request<Record<string, unknown>>('POST', '/roam/status', {
+      body: payload,
       signal,
     })
   }

@@ -259,6 +259,24 @@ export interface LegacyMigrationConflict {
   }
 }
 
+/** Durable persistent reusable Worker pool profile (`wpool_01`, `wpool_02`, ...) surviving work-order archival (CM-016). */
+export interface PersistedPoolWorkerProfile {
+  poolWorkerId: string
+  defaultCode: string
+  customName?: string
+  displayName: string
+  poolState: 'idle' | 'busy' | 'roaming'
+  currentWorkOrderId?: string
+  currentInstanceKey?: string
+  currentRoamId?: string
+  totalOrdersServed: number
+  totalRoamsCompleted: number
+  lastReleasedAt?: string
+  lastSyncedAt?: string
+  createdAt: string
+  updatedAt: string
+}
+
 /** Persisted single-instance Worker lease record managed by WorkerLeaseManager. */
 export interface PersistedWorkerLease {
   /** Composite durable key: `<envScope>|<woId>|<actorId>|<instanceId|pending:...|legacy:...>` */
@@ -271,6 +289,10 @@ export interface PersistedWorkerLease {
   workerActorId: string
   workerSuffix: string
   workerDisplayName: string
+  /** Persistent reusable Worker pool identity (`wpool_01`, ...) bound to this single-order lease (CM-016). */
+  poolWorkerId?: string
+  /** Latest self-chosen unique custom name for the bound persistent Worker (CM-016). */
+  workerCustomName?: string
   runId: string
   runRevision?: number
   roundNo?: number
@@ -359,6 +381,8 @@ export const KV = {
   ops: {
     /** Composite per-instance keys (envScope + woId + actorId + instanceId). */
     leaseByKey: family<PersistedWorkerLease, [instanceKey: string]>('ops-inst-lease:'),
+    /** Persistent reusable Worker pool profiles (`wpool_01`, ...) surviving work-order archival (CM-016). */
+    workerPoolProfileById: family<PersistedPoolWorkerProfile, [poolWorkerId: string]>('ops-pool-worker:'),
     instanceKeyByTicket: family<string, [ticketId: string]>('ops-ticket-inst:'),
     lastSeqByInstance: family<number, [instanceKey: string]>('ops-inst-seq:'),
     holdCheckpointedByInstance: family<string, [instanceKey: string]>('ops-inst-hold-cp:'),

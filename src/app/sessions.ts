@@ -30,6 +30,7 @@ import { SKILL_PREFIX, type PromptVersion, type Prompts } from './prompts.ts'
 import type { Store } from './store.ts'
 import { KV } from '../kv.ts'
 import { F2_RENDER_IMAGES_KEY } from './tools/f2-local.ts'
+import { ROAM_ALLOWED_TOOL_SET, roamIdOfSession } from '../ops/roam.ts'
 import type { RegisterTool, Tool } from './tools/tool.ts'
 
 /** Host dependencies used by `Sessions`. */
@@ -101,6 +102,16 @@ export interface SessionsHost {
   suppressLegacyLocalPyccdMcp?: () => boolean
   /** Returns true when direct online knowledge MCP tools must be suppressed because online knowledge is explicitly routed via F2. */
   suppressLegacyOnlineKnowledgeMcp?: () => boolean
+  /** Optional persistent Worker identity & sanitized `memory.md` prompt section injected into work-order Worker sessions (CM-016). */
+  workerIdentityPrompt?: (ticketId: string) => string | undefined
+  /** Returns true when `roamId` corresponds to an active read-only roaming session (`roam-<roamId>`, CM-016). */
+  hasActiveRoam?: (roamId: string) => boolean
+  /** Returns the dedicated sandboxed system prompt for an active `roam-<roamId>` session (CM-016). */
+  roamPrompt?: (roamId: string) => string | undefined
+  /** Returns the strictly allowlisted roaming toolset (<= 5 roam tools) for `roam-<roamId>` (CM-016). */
+  roamTools?: (roamId: string) => Tool[]
+  /** Returns the allowlisted tool-name set enforced by the hard tool guard on `roam-<roamId>` (CM-016). */
+  roamAllowedTools?: (roamId: string) => ReadonlySet<string>
 }
 
 /**
@@ -328,8 +339,8 @@ export class Sessions {
       })
     }
   }
-  /** Resolves or creates session `id` in workspace `cwd`, initializes its role model, decorates it with prompts/skills/tools, sets `danger-full-access` permissions, and renames it to `title`. */
-  async ensure(id: string, cwd: string, title: string, role: 'orchestrator' | 'worker'): Promise<Agent> {
+  /** Resolves or creates session `id` in workspace `cwd`, initializes its role model, decorates it with prompts/skills/tools, sets permissions, and renames it to `title`. */
+  async ensure(id: string, cwd: string, title: string, role: 'orchestrator' | 'worker' | 'roam'): Promise<Agent> {
     const ctx = this.ctx
     const registry = ctx.workspaceRegistry
     if (registry?.archivedSessionIds?.includes(id as SessionId) && typeof registry.unarchiveSession === 'function') {
@@ -340,16 +351,40 @@ export class Sessions {
       const workspace = await ctx.workspaceRegistry.create(cwd)
       // A Session keeps the preset it was created with, one of the bundle's own (cordis.patch.yml).
       await ctx.sessionController.create({ sessionId: id as SessionId, workspaceId: workspace.id,
-        agentPreset: role === 'worker' ? WORKER_PRESET : ROUTER_PRESET })
+        agentPreset: role === 'orchestrator' ? ROUTER_PRESET : WORKER_PRESET })
       result = await ctx.sessionController.resolveAgent(id as SessionId)
     }
     if ('error' in result) throw result.error
     const settings = this.host.store.settings()
     await initializeRoleModel(ctx, result.agent, role === 'orchestrator' ? settings.eval.model : settings.executor.model)
     await this.decorate(result.agent)
-    ctx.permissionPresets.set(result.agent.session, 'danger-full-access')
+    if (role !== 'roam') {
+      ctx.permissionPresets.set(result.agent.session, 'danger-full-access')
+    }
     await ctx.sessionController.rename({ sessionId: id as SessionId, title })
     return result.agent
+  }
+  /** Immediately cancels a running `roam-<roamId>` DSH session without affecting any work-order Worker session. */
+  async cancelRoamSession(sessionId: string): Promise<void> {
+    if (!roamIdOfSession(sessionId)) return
+    const agent = this.ctx.agents.get(sessionId as SessionId)
+    if (agent) {
+      agent.cancel({ kind: 'user' }, { keepInbox: false })
+      await agent.whenIdle().catch(() => {})
+    }
+  }
+  /** Archives a finished `roam-<roamId>` session cleanly once idle (never touches Router or active work-order Workers). */
+  async archiveRoamSession(sessionId: string): Promise<void> {
+    if (!roamIdOfSession(sessionId) || sessionId === this.host.masterId) return
+    const registry = this.ctx.workspaceRegistry
+    if (!registry || typeof registry.archiveSession !== 'function') return
+    const sid = sessionId as SessionId
+    if (Array.isArray(registry.archivedSessionIds) && registry.archivedSessionIds.includes(sid)) return
+    const agent = this.ctx.agents.get(sid)
+    if (agent && agent.status !== 'idle') {
+      await agent.whenIdle().catch(() => {})
+    }
+    await registry.archiveSession(sid, { stopActivity: false }).catch(() => {})
   }
   /**
    * Archives a finished Worker session via DSH's durable `workspaceRegistry.archiveSession` WITHOUT deleting
@@ -506,6 +541,11 @@ export class Sessions {
   private async decorate(agent: Agent): Promise<void> {
     if (this.bindings.has(agent)) return
     const host = this.host
+    const roamId = roamIdOfSession(agent.id)
+    if (roamId && host.hasActiveRoam?.(roamId)) {
+      this.decorateRoamSession(agent, roamId)
+      return
+    }
     const master = agent.id === host.masterId
     const ticket = master ? undefined : this.ticketOf(agent)
     if (!master && !ticket) { this.limitSubagent(agent); return }
@@ -521,7 +561,13 @@ export class Sessions {
       const version = this.promptFor(agent, context.signal !== undefined)
       const current = ticket && host.store.tickets.get(ticket.id)
       const composed = host.prompts.compose(version.config, master ? 'orchestrator' : 'worker', current ? host.environment(current) : undefined)
-      return `[dsh-superagent prompt revision ${version.revision}]\n${composed}\n${current ? mandateInstructions(current.mandate) : ''}`
+      const identityBlock = !master && current ? host.workerIdentityPrompt?.(current.id) : undefined
+      return [
+        `[dsh-superagent prompt revision ${version.revision}]`,
+        composed,
+        ...(identityBlock ? [identityBlock] : []),
+        ...(current ? [mandateInstructions(current.mandate)] : []),
+      ].filter(Boolean).join('\n\n')
     }, ...(master ? { complete: true } : {}) }))
     // A recreated skill scope (e.g. after the skills service restarts) starts empty, so reset `binding.skills` before rebinding.
     const skillScope = agent.ctx.inject(['skills'], scope => {
@@ -554,6 +600,71 @@ export class Sessions {
       // Executor Session uses denylist filtering so external MCP tools & Windows CUA pass through under exclusive workstation guard.
       binding.disposers.push(...this.workOnly(agent, ticket!.id, false))
     }
+  }
+  /**
+   * Decorates a `roam-<roamId>` session in absolute read-only sandbox mode (CM-016):
+   * - Registers ONLY the allowlisted roam tools (subset of the 5 canonical `roam_*` tools)
+   * - Hard-denies EVERY inherited DSH tool (Shell, FS read/write/edit, CUA, Browser, F2, MCP, Subagent, etc.)
+   * - Never acquires `DesktopWorkstationLock` and never loads work-order prompts or skills.
+   */
+  private decorateRoamSession(agent: Agent, roamId: string): void {
+    const host = this.host
+    const binding: SessionBinding = { disposers: [] }
+    this.bindings.set(agent, binding)
+    binding.disposers.push(agent.ctx.systemPrompt.section({
+      name: 'dsh-superagent-roam-policy',
+      order: 9999,
+      interpolate: false,
+      complete: true,
+      text: () => host.roamPrompt?.(roamId) ?? '当前漫游轮次已结束，请停止操作。',
+    }))
+
+    // Hard-deny EVERY inherited parent tool (Shell, FS, CUA, Browser, MCP, Subagent, host tools)
+    const parent = scopeParentOf(agent)
+    const denySet = new Set<string>()
+    const getAll = agent.ctx.tools.getAll
+    if (typeof getAll === 'function') {
+      for (const def of getAll.call(agent.ctx.tools, parent)) {
+        if (def?.name && !ROAM_ALLOWED_TOOL_SET.has(def.name)) {
+          denySet.add(def.name)
+        }
+      }
+    }
+    const fallbackDangerousNames = [
+      ...DENIED_WORKER_TOOLS,
+      ...COMPUTER_USE_TOOL_NAMES,
+      'bash', 'pwsh', 'powershell', 'shell', 'run_command', 'job_output', 'job_kill',
+      'read', 'read_file', 'write', 'write_file', 'edit', 'edit_file', 'glob', 'grep', 'list_dir',
+      'subagent', 'delegation', 'f2_discover', 'f2_call',
+    ]
+    for (const name of fallbackDangerousNames) {
+      if (!ROAM_ALLOWED_TOOL_SET.has(name) && agent.ctx.tools.get(name, parent)) {
+        denySet.add(name)
+      }
+    }
+    if (denySet.size > 0) {
+      binding.disposers.push(agent.ctx.tools.restrict({ deny: [...denySet] }))
+    }
+
+    // Register ONLY the strictly allowlisted roam tools
+    const register = this.registerTool(agent, binding)
+    for (const t of host.roamTools?.(roamId) ?? []) {
+      if (ROAM_ALLOWED_TOOL_SET.has(t.name)) {
+        register(t.name, t.description, t.schema, t.execute)
+      }
+    }
+
+    // Second defense-in-depth guard rejecting ANY non-roam tool or post-close tool invocation
+    binding.disposers.push(agent.ctx.tools.guard(execution => {
+      const allowed = host.roamAllowedTools?.(roamId) ?? ROAM_ALLOWED_TOOL_SET
+      if (!ROAM_ALLOWED_TOOL_SET.has(execution.name) || !allowed.has(execution.name)) {
+        return '漫游轮次处于绝对只读安全沙箱，严禁调用除 5 个漫游工具外的任何本机、Shell、文件、CUA、F2 或工单工具。'
+      }
+      if (!host.hasActiveRoam?.(roamId)) {
+        return '当前漫游轮次已结束或已取消，禁止继续调用工具。'
+      }
+      return undefined
+    }))
   }
   /**
    * Whether a Session runs the router preset: as DSH's preset registry last selected it, read through the session projection

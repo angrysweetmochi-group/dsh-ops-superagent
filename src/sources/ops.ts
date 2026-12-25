@@ -50,6 +50,8 @@ import {
 import { isPollableUploadApproval, parseGrantSnapshot, parseHoldObject, WorkerMcpSessionManager } from '../ops/worker-mcp.ts'
 import { WorkerTransferManager } from '../ops/transfers.ts'
 import type { DshLiveStreamService } from '../ops/live-stream.ts'
+import type { RoamCancelPayload, RoamRemindPayload, RoamRunner, RoamWakePayload } from '../ops/roam.ts'
+import type { WorkerPoolManager } from '../ops/worker-pool.ts'
 import {
   buildOpsTokenUsageEvent,
   extractTriggerAttributionFromMessage,
@@ -575,6 +577,8 @@ export interface OpsControllerHost {
   readonly transfers?: WorkerTransferManager
   readonly archiver: ContextArchiver
   readonly liveStream?: DshLiveStreamService
+  readonly workerPool?: WorkerPoolManager
+  readonly roamRunner?: RoamRunner
   readonly stateDir?: string
   masterClient(): OpsApiClient | undefined
   config(): OpsSourceConfig | undefined
@@ -746,9 +750,27 @@ export class OpsWorkOrderController {
           }
         } else {
           host.liveStream?.closeWorkerStream(lease.woId, lease.workerActorId, reason)
+          if (lease.poolWorkerId) {
+            const relReason = reason === 'completed' || reason === 'work_order_archived'
+              ? 'archived'
+              : reason === 'closed' || reason === 'order_closed'
+                ? 'closed'
+                : 'revoked'
+            void host.workerPool?.releaseFromWorkOrder({
+              poolWorkerId: lease.poolWorkerId,
+              workOrderId: lease.woId,
+              releaseReason: relReason,
+            }).then(() => host.workerPool?.syncWithServer()).catch(() => {})
+          }
         }
       })
     }
+  }
+
+  /** Synchronizes the persistent Worker pool with M via Agent Center T (pulling authoritative custom names). */
+  syncWorkerPool(signal?: AbortSignal): Promise<{ synced: boolean; count: number }> {
+    if (!this.host.workerPool) return Promise.resolve({ synced: false, count: 0 })
+    return this.host.workerPool.syncWithServer(signal).then(res => ({ synced: res.synced, count: res.profiles.length }))
   }
 
   /** Notifies the local `dsh-live-stream/1` server when T advertises a new `stream_key_kid`. */
@@ -1921,6 +1943,8 @@ export class OpsWorkOrderController {
       taskScope?: string
       /** Explicit initial-task intent sent to M `dispatch-worker` (R2-12: never infer from work-order title!). */
       initialTask?: boolean
+      /** Optional persistent reusable Worker pool identity (`wpool_01`, ...) assigned by T/M or caller (CM-016). */
+      poolWorkerId?: string
       /** Optional pre-dispatched M metadata payload (e.g. when M already minted lease + instance_id). */
       preDispatchedLease?: Record<string, unknown>
       signal?: AbortSignal
@@ -1934,6 +1958,8 @@ export class OpsWorkOrderController {
     instanceId: string
     actorId: string
     bindingStatus: InternalBindingStatus
+    poolWorkerId?: string
+    workerCustomName?: string
     created: boolean
   }> {
     const envScope = this.envScope()
@@ -2081,31 +2107,100 @@ export class OpsWorkOrderController {
       const explicitInitialTask = opts.initialTask !== undefined
         ? opts.initialTask
         : (!opts.reinvite && explicitTaskScope.length > 0)
-      const lease = opts.preDispatchedLease
-        ? this.host.leases.registerDispatchedLease(woId, tempTicketId, 'worker', opts.preDispatchedLease, {
-          fallbackRoundNo: opts.roundNo,
-          envScope,
-        })
-        : await this.host.leases.ensureWorkLease(
-          woId,
-          tempTicketId,
-          {
-            taskScope: explicitTaskScope,
-            initialTask: explicitInitialTask,
-            ...(opts.workerSuffix ? { workerSuffix: opts.workerSuffix } : {}),
-            ...(opts.workerActorId ? { actorId: opts.workerActorId } : {}),
-            ...(opts.instanceId ? { instanceId: opts.instanceId } : {}),
-            ...(opts.templateId ? { templateId: opts.templateId } : {}),
-            ...(opts.templateRevision !== undefined ? { templateRevision: opts.templateRevision } : {}),
-            ...(opts.targetRunId ? { targetRunId: opts.targetRunId } : {}),
-            ...(opts.reuseExisting !== undefined ? { reuseExisting: opts.reuseExisting } : {}),
-            ...(opts.allowMultipleInstances ? { allowMultipleInstances: true } : {}),
-            ...(opts.roundNo !== undefined ? { roundNo: opts.roundNo } : {}),
-          },
-          opts.signal,
-        )
+      const prePoolId = String(
+        opts.poolWorkerId
+        ?? (opts.preDispatchedLease?.pool_worker_id ?? ''),
+      ).trim() || undefined
+      let acquiredPoolWorkerId = prePoolId
+      let acquiredPoolCustomName: string | undefined
+      let locallyAcquiredPool = false
+      if (this.host.workerPool) {
+        if (acquiredPoolWorkerId) {
+          const bound = this.host.workerPool.bindWorkOrder({
+            poolWorkerId: acquiredPoolWorkerId,
+            workOrderId: woId,
+          })
+          acquiredPoolCustomName = bound?.customName
+        } else {
+          const acq = await this.host.workerPool.acquireForWorkOrder({
+            workOrderId: woId,
+            runId: opts.targetRunId,
+            allowSpawnNew: true,
+            signal: opts.signal,
+          })
+          acquiredPoolWorkerId = acq.profile.poolWorkerId
+          acquiredPoolCustomName = acq.profile.customName
+          locallyAcquiredPool = true
+          this.host.logger?.info(
+            '[worker-pool] Acquired %s (%s, reused=%s, source=%s) for %s',
+            acq.profile.poolWorkerId,
+            acq.profile.displayName,
+            String(acq.reused),
+            acq.source,
+            woId,
+          )
+        }
+      }
+      let lease: PersistedWorkerLease
+      try {
+        lease = opts.preDispatchedLease
+          ? this.host.leases.registerDispatchedLease(woId, tempTicketId, 'worker', opts.preDispatchedLease, {
+            fallbackRoundNo: opts.roundNo,
+            envScope,
+          })
+          : await this.host.leases.ensureWorkLease(
+            woId,
+            tempTicketId,
+            {
+              taskScope: explicitTaskScope,
+              initialTask: explicitInitialTask,
+              ...(opts.workerSuffix ? { workerSuffix: opts.workerSuffix } : {}),
+              ...(opts.workerActorId ? { actorId: opts.workerActorId } : {}),
+              ...(opts.instanceId ? { instanceId: opts.instanceId } : {}),
+              ...(opts.templateId ? { templateId: opts.templateId } : {}),
+              ...(opts.templateRevision !== undefined ? { templateRevision: opts.templateRevision } : {}),
+              ...(opts.targetRunId ? { targetRunId: opts.targetRunId } : {}),
+              ...(opts.reuseExisting !== undefined ? { reuseExisting: opts.reuseExisting } : {}),
+              ...(opts.allowMultipleInstances ? { allowMultipleInstances: true } : {}),
+              ...(opts.roundNo !== undefined ? { roundNo: opts.roundNo } : {}),
+              ...(acquiredPoolWorkerId ? { poolWorkerId: acquiredPoolWorkerId } : {}),
+              ...(acquiredPoolCustomName ? { workerCustomName: acquiredPoolCustomName } : {}),
+            },
+            opts.signal,
+          )
+      } catch (dispatchErr) {
+        if (locallyAcquiredPool && acquiredPoolWorkerId && this.host.workerPool) {
+          await this.host.workerPool.releaseFromWorkOrder({
+            poolWorkerId: acquiredPoolWorkerId,
+            workOrderId: woId,
+            releaseReason: 'idle',
+          }).catch(() => {})
+        }
+        throw dispatchErr
+      }
 
       const instKey = leaseKeyOf(lease)
+      const finalPoolWorkerId = lease.poolWorkerId || acquiredPoolWorkerId
+      const finalCustomName = lease.workerCustomName || acquiredPoolCustomName
+      if (finalPoolWorkerId && this.host.workerPool) {
+        const boundProfile = this.host.workerPool.bindWorkOrder({
+          poolWorkerId: finalPoolWorkerId,
+          workOrderId: woId,
+          instanceKey: instKey,
+          customName: finalCustomName,
+          displayName: lease.workerDisplayName || undefined,
+        })
+        const resolvedName = boundProfile?.customName || finalCustomName
+        if (lease.poolWorkerId !== finalPoolWorkerId || (resolvedName && lease.workerCustomName !== resolvedName)) {
+          lease = this.host.leases.save({
+            ...lease,
+            poolWorkerId: finalPoolWorkerId,
+            ...(resolvedName ? { workerCustomName: resolvedName, workerDisplayName: resolvedName } : {}),
+            updatedAt: new Date().toISOString(),
+          })
+        }
+        void this.host.workerPool.syncWithServer(opts.signal).catch(() => {})
+      }
       let resolvedFolderKey = String(opts.folderKey ?? '').trim()
       if (lease.workerToken) {
         try {
@@ -2220,8 +2315,9 @@ export class OpsWorkOrderController {
       const suffixTag = lease.workerSuffix || lease.instanceId || 'W1'
       const useScopedFolder = existingCountOnWo > 0 || deadHistoricTicket || ownedByOtherInstance || suffixTag.toUpperCase() !== 'W1'
       const effectiveFolderName = useScopedFolder ? `${baseFolder}__${suffixTag}` : folderName
+      const namePrefix = lease.workerCustomName ? `[${lease.workerCustomName}] ` : ''
       const ticket = this.host.engine.dispatchDirect(dispatchTrigger, {
-        title: (useScopedFolder ? `${woId} #${suffixTag} ${title}` : `${woId} ${title}`).trim().slice(0, 200),
+        title: `${namePrefix}${useScopedFolder ? `${woId} #${suffixTag} ${title}` : `${woId} ${title}`}`.trim().slice(0, 200),
         scope: useScopedFolder ? `${woId}:${suffixTag}` : woId,
         worktreeName: effectiveFolderName,
         exactDirectory: true,
@@ -2260,6 +2356,8 @@ export class OpsWorkOrderController {
         instanceId: lease.instanceId ?? '',
         actorId: lease.workerActorId,
         bindingStatus: lease.bindingStatus ?? 'legacy',
+        ...(lease.poolWorkerId ? { poolWorkerId: lease.poolWorkerId } : {}),
+        ...(lease.workerCustomName ? { workerCustomName: lease.workerCustomName } : {}),
         created: true,
       }
     } finally {
@@ -3408,6 +3506,9 @@ export class OpsWorkOrderController {
       }
     }
     await this.flushAllPendingTokenUsage(signal).catch(() => {})
+    if (this.host.workerPool) {
+      await this.host.workerPool.syncWithServer(signal).catch(() => {})
+    }
     return sent
   }
 
@@ -4919,9 +5020,27 @@ export class OpsWorkOrderController {
       await this.reconcileMasterPendingTasks(signal, { fromZero: true }).catch(() => {})
       return
     }
+    if (ev.envScope && ev.envScope !== this.envScope()) return
+
+    // CM-016: Read-only roaming lifecycle events (`roam.wake` / `roam.remind` / `roam.cancel`) have NO work_order_id!
+    if (ev.event === 'roam.wake') {
+      await this.host.roamRunner?.handleWake(ev.data as unknown as RoamWakePayload, signal)
+      return
+    }
+    if (ev.event === 'roam.remind') {
+      await this.host.roamRunner?.handleRemind(
+        ev.data as unknown as RoamRemindPayload,
+        ev.eventId || (ev.seqId > 0 ? String(ev.seqId) : undefined),
+      )
+      return
+    }
+    if (ev.event === 'roam.cancel') {
+      await this.host.roamRunner?.handleCancel(ev.data as unknown as RoamCancelPayload)
+      return
+    }
+
     const woId = ev.workOrderId || String(ev.data.work_order_id ?? '').trim()
     if (!woId && ev.event !== 'connected') return
-    if (ev.envScope && ev.envScope !== this.envScope()) return
 
     // Step 4 (v1.2 §4.1): Map legacy compatibility event names at the single entry point!
     let eventName = ev.event
@@ -6305,6 +6424,15 @@ export class OpsWorkOrderController {
             orderClosed: true,
             restartCheckSuppressed: true,
           })
+          if (lease.workerRole === 'worker' && lease.poolWorkerId && this.host.workerPool) {
+            await this.host.workerPool.releaseFromWorkOrder({
+              poolWorkerId: lease.poolWorkerId,
+              workOrderId: woId,
+              releaseReason: verdict === 'missing' ? 'closed' : 'archived',
+              reflection: `工单 ${woId} 已结案归档，释放回空闲池等待下一单。`,
+              signal,
+            }).catch(() => {})
+          }
         } else {
           this.markOrderClosed(woId, cfg.envScope)
         }
@@ -6341,16 +6469,54 @@ export class OpsWorkOrderController {
     return out
   }
 
-  async markArchiveJobCompleted(woId: string, cleanupDir?: string, ticketIdArg?: string): Promise<void> {
+  async markArchiveJobCompleted(woId: string, cleanupDir?: string, ticketIdArg?: string, reflectionSummary?: string): Promise<void> {
     const jobId = this.host.store.get(KV.ops.activeArchiveJobByWo(woId)) ?? woId
     this.host.store.set(KV.ops.kbCompletedByJob(jobId), new Date().toISOString())
     this.host.store.delete(KV.ops.activeArchiveJobByWo(woId))
     this.markOrderClosed(woId, this.envScope())
     const ticketId = ticketIdArg || this.host.leases.ticketIdFor(woId)
     const ticketIdsToArchive = new Set<string>()
+    const poolIdsToRelease = new Set<string>()
     if (ticketId) ticketIdsToArchive.add(ticketId)
-    for (const woLease of this.host.leases.listByWo(woId, this.envScope())) {
+    const woLeases = this.host.leases.listByWo(woId, this.envScope())
+    for (const woLease of woLeases) {
       if (woLease.ticketId) ticketIdsToArchive.add(woLease.ticketId)
+      if (woLease.workerRole === 'worker' && woLease.poolWorkerId) {
+        poolIdsToRelease.add(woLease.poolWorkerId)
+      }
+    }
+    // CM-016: First release persistent Worker identity back to idle pool with redacted reflection
+    // (NEVER destroy pool identity!), then cleanly terminate every single-order lease/hold on `woId`
+    // BEFORE syncing the full pool snapshot so M immediately sees `pool_state='idle'`.
+    if (this.host.workerPool) {
+      const boundByWo = this.host.workerPool.findByWorkOrder(woId)
+      if (boundByWo) poolIdsToRelease.add(boundByWo.poolWorkerId)
+      for (const pid of poolIdsToRelease) {
+        await this.host.workerPool.releaseFromWorkOrder({
+          poolWorkerId: pid,
+          workOrderId: woId,
+          releaseReason: 'archived',
+          reflection: reflectionSummary || `工单 ${woId} 结案归档完成，已释放单工单临时目录与租约。`,
+        }).catch(() => {})
+      }
+    }
+    for (const woLease of woLeases) {
+      const instKey = leaseKeyOf(woLease)
+      this.workerMcp.terminateInstance(instKey)
+      this.transfers.abortInstanceTransfers(instKey, 'work_order_archived')
+      if (woLease.status !== 'completed') {
+        this.host.leases.updateControlStateByKey(instKey, {
+          status: 'completed',
+          workerToken: '',
+          activeHold: null,
+          grantSnapshot: null,
+          orderClosed: true,
+          restartCheckSuppressed: true,
+        })
+      }
+    }
+    if (this.host.workerPool && poolIdsToRelease.size > 0) {
+      await this.host.workerPool.syncWithServer().catch(() => {})
     }
     if (ticketId) {
       const kbLease = this.host.leases.getByTicket(ticketId)
@@ -6498,6 +6664,7 @@ async function watchControllerEvents(ctx: Context, source: SourceContext, signal
           opsController.clearTOutage()
           opsController.setControllerSseConnected(true)
           opsController.observeLiveStreamKeyKid(ev.streamKeyKid, signal)
+          void opsController.syncWorkerPool(signal).catch(() => {})
           const prevHubId = source.state.get(KV.ops.lastHubInstanceId)
           if (ev.hubInstanceId && prevHubId && prevHubId !== ev.hubInstanceId) {
             source.state.set(KV.ops.controllerEventCursorByEnv(cfg.envScope), 0)

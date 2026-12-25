@@ -87,7 +87,7 @@ export interface OpsWorkerToolsHost {
   readonly stateDir: string
   cleanupWorkspaceOnClose(): boolean
   largeFileThresholdBytes?: () => number
-  onKnowledgeSummarySubmitted?: (woId: string, ticketId: string, cleanupDir?: string) => void | Promise<void>
+  onKnowledgeSummarySubmitted?: (woId: string, ticketId: string, cleanupDir?: string, reflectionSummary?: string) => void | Promise<void>
   onWorkerChatSpoken?: (ticketId: string, kind: 'reply_progress' | 'post_message') => void
 }
 
@@ -1061,7 +1061,12 @@ export function opsWorkerTools(host: OpsWorkerToolsHost, ticket: Ticket): Tool[]
         transfersForHost(host).abortInstanceTransfers(leaseKeyOf(lease), 'kb_summary_completed')
         // Defer workspace deletion until after the Worker turn finishes (never delete active cwd mid-turn).
         const cleanupDir = host.cleanupWorkspaceOnClose() ? ticket.execution?.directory : undefined
-        await host.onKnowledgeSummarySubmitted?.(woId, ticketId, cleanupDir)
+        const reflectionSummary = [
+          args.title ? `主题：${args.title}` : '',
+          args.context_summary ? `概要：${args.context_summary}` : '',
+          args.markdown_content ? `要点：${args.markdown_content.slice(0, 800)}` : '',
+        ].filter(Boolean).join('\n')
+        await host.onKnowledgeSummarySubmitted?.(woId, ticketId, cleanupDir, reflectionSummary)
         return { ...res, archived_entries: snapshot.eventCount, archived_tool_calls: snapshot.toolCallsCount }
       },
     }),

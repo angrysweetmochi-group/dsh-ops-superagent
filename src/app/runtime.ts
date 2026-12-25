@@ -45,7 +45,10 @@ import { WorkerTransferManager } from '../ops/transfers.ts'
 import { WorkerMcpSessionManager } from '../ops/worker-mcp.ts'
 import { LocalF2Router, resolveTrustedF2LocalEntry } from '../ops/f2-local.ts'
 import { DshLiveStreamService, makeWorkerStreamKey, type ResolvedWorkerStreamTarget } from '../ops/live-stream.ts'
+import { RoamRunner } from '../ops/roam.ts'
+import { WorkerPoolManager } from '../ops/worker-pool.ts'
 import { Sessions } from './sessions.ts'
+import { roamSessionTools } from './tools/roam.ts'
 import { DesktopEscMonitor } from './desktop-esc-monitor.ts'
 import { DesktopWorkstationLock } from './desktop-slot.ts'
 import { loadModelCatalog } from './model-catalog.ts'
@@ -85,6 +88,8 @@ export class Runtime extends Service implements SourceHost {
   readonly archiver: ContextArchiver
   readonly f2Local: LocalF2Router
   readonly liveStream: DshLiveStreamService
+  readonly workerPool: WorkerPoolManager
+  readonly roamRunner: RoamRunner
   readonly opsController: OpsWorkOrderController
   readonly ready: Promise<void>
   private readonly board = new HealthBoard()
@@ -216,6 +221,46 @@ export class Runtime extends Service implements SourceHost {
         logger: ctx.logger,
       })
 
+      const workerPool = this.workerPool = new WorkerPoolManager({
+        store,
+        stateDir: machine.stateDir,
+        hostId: () => this.opsConfig()?.analysisHost || (setup.configured() ? setup.deployment.ops.analysisHost : '') || 'DSH-OPS',
+        masterClient: () => this.opsClient(),
+        listActiveWorkLeases: () => leases.listActive(resolveEnvScope()).map(l => ({
+          woId: l.woId,
+          instanceKey: l.instanceKey,
+          runId: l.runId,
+          workerActorId: l.workerActorId,
+          poolWorkerId: l.poolWorkerId,
+          status: l.status,
+          workerRole: l.workerRole,
+          workOrderConnected: Boolean(l.instanceKey && this.opsController?.isWorkerSseConnected(l.instanceKey)),
+          updatedAt: l.updatedAt,
+        })),
+        logger: ctx.logger,
+      })
+
+      const roamRunner = this.roamRunner = new RoamRunner({
+        stateDir: machine.stateDir,
+        workerPool,
+        masterClient: () => this.opsClient(),
+        closing: () => this.closing(),
+        paused: () => this.paused(),
+        ensureRoamSession: async (sessionId, cwd, title) => {
+          await this.sessions.ensure(sessionId, cwd, title, 'roam')
+        },
+        promptRoamSession: async (sessionId, requestId, text, mode) => {
+          await this.sessions.prompt(sessionId, requestId, text, mode)
+        },
+        cancelRoamSession: async sessionId => {
+          await this.sessions.cancelRoamSession(sessionId)
+        },
+        archiveRoamSession: async sessionId => {
+          await this.sessions.archiveRoamSession(sessionId)
+        },
+        logger: ctx.logger,
+      })
+
       const desktopSlot = this.desktopSlot = new DesktopWorkstationLock()
       const desktopEscMonitor = this.desktopEscMonitor = new DesktopEscMonitor({
         stateDir: machine.stateDir,
@@ -328,6 +373,15 @@ export class Runtime extends Service implements SourceHost {
             message: error instanceof Error ? error.message : String(error ?? 'Worker 执行异常'),
           })
         },
+        workerIdentityPrompt: ticketId => {
+          const lease = leases.getByTicket(ticketId)
+          if (!lease || lease.workerRole !== 'worker' || !lease.poolWorkerId) return undefined
+          return workerPool.buildWorkOrderIdentitySection(lease.poolWorkerId) || undefined
+        },
+        hasActiveRoam: roamId => Boolean(roamRunner.getActiveSession(roamId)),
+        roamPrompt: roamId => roamRunner.buildRoamSystemPrompt(roamId),
+        roamTools: roamId => roamSessionTools(roamRunner, roamId),
+        roamAllowedTools: roamId => roamRunner.allowedToolsFor(roamId),
       })
       const policyChanged: EngineForSettings['policyChanged'] = (from, to, eff) => { this.engine.policyChanged(from, to, eff) }
       this.settings = new Settings({
@@ -404,6 +458,8 @@ export class Runtime extends Service implements SourceHost {
         transfers,
         archiver,
         liveStream,
+        workerPool,
+        roamRunner,
         masterClient: () => this.opsClient(),
         config: () => this.opsConfig(),
         isTurnRunning: ticketId => executor.isTurnRunning(ticketId),
@@ -490,8 +546,8 @@ export class Runtime extends Service implements SourceHost {
             const srcCfg = this.opsConfig()
             return srcCfg ? srcCfg.cleanupWorkspaceOnClose : readCleanupFlag(machine.cleanupWorkspaceOnClose)
           },
-          onKnowledgeSummarySubmitted: (woId, ticketId, cleanupDir) => {
-            return this.opsController.markArchiveJobCompleted(woId, cleanupDir, ticketId)
+          onKnowledgeSummarySubmitted: (woId, ticketId, cleanupDir, reflectionSummary) => {
+            return this.opsController.markArchiveJobCompleted(woId, cleanupDir, ticketId, reflectionSummary)
           },
           onWorkerChatSpoken: (ticketId, kind) => {
             this.opsController.recordWorkerChatSpoken(ticketId, kind)
@@ -567,6 +623,7 @@ export class Runtime extends Service implements SourceHost {
     } else {
       void this.liveStream.syncVerifyKeys(this.lifetime).catch(() => {})
     }
+    void this.workerPool.syncWithServer(this.lifetime).catch(() => {})
     await this.sessions.ensure(this.masterId, this.machine.stateDir, 'dsh-ops-superagent 主控会话', 'orchestrator')
     for (const id of this.settings.syncable()) await this.settings.sync(id).catch(() => {})
     if (this.closing()) return
@@ -622,6 +679,8 @@ export class Runtime extends Service implements SourceHost {
       await this.opsController.flushAllPendingTokenUsage(AbortSignal.timeout(3_000)).catch(() => {})
       this.desktopEscMonitor.dispose()
       this.desktopSlot.forceReleaseAll()
+      await this.roamRunner.stopAll('runtime_shutdown').catch(() => {})
+      await this.workerPool.syncWithServer(AbortSignal.timeout(2_000), { markOffline: true }).catch(() => {})
       await this.liveStream.stop().catch(() => {})
       await this.f2Local.dispose()
       this.sessions.dispose()

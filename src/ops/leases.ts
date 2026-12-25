@@ -246,7 +246,7 @@ export function parseDispatchLease(
   ticketId: string,
   role: 'worker' | 'kb_summary',
   resp: Record<string, unknown>,
-  opts: { fallbackRoundNo?: number; envScope?: EnvScope; allowMissingToken?: boolean } = {},
+  opts: { fallbackRoundNo?: number; envScope?: EnvScope; allowMissingToken?: boolean; poolWorkerId?: string; workerCustomName?: string } = {},
 ): PersistedWorkerLease {
   const rawData = (resp.data && typeof resp.data === 'object' && !Array.isArray(resp.data) ? resp.data : null) as Record<string, unknown> | null
   const dataObj = rawData
@@ -382,6 +382,25 @@ export function parseDispatchLease(
     || dataObj?.mcp_url
     || (instanceId && agentId && workerToken && !workerToken.startsWith('opsworker_')),
   )
+  const poolWorkerId = firstNonEmpty(
+    resp.pool_worker_id,
+    dataObj?.pool_worker_id,
+    worker?.pool_worker_id,
+    lease.pool_worker_id,
+    binding.pool_worker_id,
+    opts.poolWorkerId,
+  ) || undefined
+  const workerCustomName = firstNonEmpty(
+    resp.worker_custom_name,
+    resp.custom_name,
+    dataObj?.worker_custom_name,
+    dataObj?.custom_name,
+    worker?.worker_custom_name,
+    worker?.custom_name,
+    lease.worker_custom_name,
+    lease.custom_name,
+    opts.workerCustomName,
+  ) || undefined
 
   return {
     instanceKey,
@@ -393,7 +412,9 @@ export function parseDispatchLease(
     ...(controllerId ? { controllerId } : {}),
     workerActorId,
     workerSuffix,
-    workerDisplayName: firstNonEmpty(lease.worker_display_name, resp.worker_display_name, resp.display_name, dataObj?.worker_display_name, dataObj?.display_name),
+    workerDisplayName: firstNonEmpty(workerCustomName, lease.worker_display_name, resp.worker_display_name, resp.display_name, dataObj?.worker_display_name, dataObj?.display_name),
+    ...(poolWorkerId ? { poolWorkerId } : {}),
+    ...(workerCustomName ? { workerCustomName } : {}),
     runId,
     ...(runRevision !== undefined ? { runRevision } : {}),
     ...(roundNo !== undefined ? { roundNo } : {}),
@@ -456,6 +477,9 @@ export type LeaseControlPatch = Partial<Pick<
   | 'orderClosed'
   | 'restartCheckSuppressed'
   | 'lastBusinessRevision'
+  | 'poolWorkerId'
+  | 'workerCustomName'
+  | 'workerDisplayName'
   | 'adminOverrideStopped'
   | 'removedFromOrder'
   | 'workerToken'
@@ -1475,6 +1499,8 @@ export class WorkerLeaseManager {
       allowMultipleInstances?: boolean
       roundNo?: number
       initialTask?: boolean
+      poolWorkerId?: string
+      workerCustomName?: string
     } = {},
     signal?: AbortSignal,
   ): Promise<PersistedWorkerLease> {
@@ -1535,10 +1561,16 @@ export class WorkerLeaseManager {
         ...(opts.instanceId ? { targetInstanceId: opts.instanceId } : {}),
         ...(opts.templateId ? { templateId: opts.templateId } : {}),
         ...(opts.templateRevision !== undefined ? { templateRevision: opts.templateRevision } : {}),
+        ...(opts.poolWorkerId ? { poolWorkerId: opts.poolWorkerId } : {}),
       },
       signal,
     )
-    return this.save(parseDispatchLease(woId, ticketId, 'worker', resp, { fallbackRoundNo: opts.roundNo, envScope }))
+    return this.save(parseDispatchLease(woId, ticketId, 'worker', resp, {
+      fallbackRoundNo: opts.roundNo,
+      envScope,
+      poolWorkerId: opts.poolWorkerId,
+      workerCustomName: opts.workerCustomName,
+    }))
   }
 
   /**
@@ -1677,6 +1709,8 @@ export class WorkerLeaseManager {
       workerActorId: effectiveActorId,
       workerSuffix: existing.workerSuffix || parsed.workerSuffix,
       workerDisplayName: parsed.workerDisplayName || existing.workerDisplayName,
+      ...(parsed.poolWorkerId || existing.poolWorkerId ? { poolWorkerId: parsed.poolWorkerId || existing.poolWorkerId } : {}),
+      ...(parsed.workerCustomName || existing.workerCustomName ? { workerCustomName: parsed.workerCustomName || existing.workerCustomName } : {}),
       workerToken: parsed.workerToken || existing.workerToken,
       protocolMode: effectiveProtocolMode,
       ...(effectiveCenterBindStatus ? { centerBindStatus: effectiveCenterBindStatus } : { centerBindStatus: undefined }),
