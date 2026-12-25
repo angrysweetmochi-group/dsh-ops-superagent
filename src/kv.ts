@@ -383,6 +383,8 @@ export const KV = {
     leaseByKey: family<PersistedWorkerLease, [instanceKey: string]>('ops-inst-lease:'),
     /** Persistent reusable Worker pool profiles (`wpool_01`, ...) surviving work-order archival (CM-016). */
     workerPoolProfileById: family<PersistedPoolWorkerProfile, [poolWorkerId: string]>('ops-pool-worker:'),
+    /** One-time migration marker recording when historical terminal legacy Workers were adopted into the idle pool (CM-016). */
+    workerPoolLegacyIdleAdoptedAt: record<string>('ops-pool-legacy-idle-adopted'),
     instanceKeyByTicket: family<string, [ticketId: string]>('ops-ticket-inst:'),
     lastSeqByInstance: family<number, [instanceKey: string]>('ops-inst-seq:'),
     holdCheckpointedByInstance: family<string, [instanceKey: string]>('ops-inst-hold-cp:'),

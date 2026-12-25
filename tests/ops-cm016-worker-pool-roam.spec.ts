@@ -26,6 +26,7 @@ import { Sessions } from '../src/app/sessions.ts'
 import { Store } from '../src/app/store.ts'
 import { roamSessionTools } from '../src/app/tools/roam.ts'
 import { Engine, type Policy, type SourceScope } from '../src/core/index.ts'
+import { KV, type PersistedWorkerLease } from '../src/kv.ts'
 import { OpsApiClient } from '../src/ops/client.ts'
 import { ContextArchiver } from '../src/ops/context-archive.ts'
 import { WorkerLeaseManager, leaseKeyOf } from '../src/ops/leases.ts'
@@ -62,6 +63,7 @@ describe('CM-016 AI Collective Memory: Persistent Reusable Worker Pool & Read-On
 
   async function createTestHarness(opts: {
     handler?: (call: RecordedHttpCall, res: ServerResponse) => boolean | void
+    env?: NodeJS.ProcessEnv
   } = {}) {
     const dir = mkdtempSync(join(tmpdir(), 'dsh-cm016-'))
     cleanups.push(() => rmSync(dir, { recursive: true, force: true }))
@@ -247,22 +249,31 @@ describe('CM-016 AI Collective Memory: Persistent Reusable Worker Pool & Read-On
     })
 
     let controllerRef: OpsWorkOrderController | undefined
+    const toPoolLeaseSummary = (l: PersistedWorkerLease) => ({
+      woId: l.woId,
+      instanceKey: l.instanceKey,
+      runId: l.runId,
+      workerActorId: l.workerActorId,
+      poolWorkerId: l.poolWorkerId,
+      status: l.status,
+      workerRole: l.workerRole,
+      removedFromOrder: Boolean(l.removedFromOrder),
+      adminOverrideStopped: Boolean(l.adminOverrideStopped),
+      workOrderConnected: Boolean(l.instanceKey && controllerRef?.isWorkerSseConnected(l.instanceKey)),
+      updatedAt: l.updatedAt,
+    })
     const workerPool = new WorkerPoolManager({
       store,
       stateDir: dir,
       hostId: () => 'D-HOST-CM016',
       masterClient: () => masterClient,
-      listActiveWorkLeases: () => leases.listActive('demo').map(l => ({
-        woId: l.woId,
-        instanceKey: l.instanceKey,
-        runId: l.runId,
-        workerActorId: l.workerActorId,
-        poolWorkerId: l.poolWorkerId,
-        status: l.status,
-        workerRole: l.workerRole,
-        workOrderConnected: Boolean(l.instanceKey && controllerRef?.isWorkerSseConnected(l.instanceKey)),
-        updatedAt: l.updatedAt,
-      })),
+      listActiveWorkLeases: () => leases
+        .listActive('demo')
+        .filter(l => !l.removedFromOrder && !l.adminOverrideStopped)
+        .map(toPoolLeaseSummary),
+      listAllWorkLeases: () => leases.listAll('demo').map(toPoolLeaseSummary),
+      bindLeasePoolWorkerId: (instanceKey, poolWorkerId) => leases.bindPoolWorkerId(instanceKey, poolWorkerId),
+      env: opts.env,
     })
 
     const ensuredRoamSessions: Array<{ sessionId: string; cwd: string; title: string }> = []
@@ -932,5 +943,276 @@ describe('CM-016 AI Collective Memory: Persistent Reusable Worker Pool & Read-On
     // Direct redaction sanity check
     expect(sanitizePoolMemoryText('token=rhtk_abc123456 opsworker_xyz987654')).not.toContain('rhtk_abc123456')
     expect(sanitizePoolMemoryText('token=rhtk_abc123456 opsworker_xyz987654')).not.toContain('opsworker_xyz987654')
+  })
+
+  function seedLegacyLease(
+    leases: WorkerLeaseManager,
+    overrides: Partial<PersistedWorkerLease> & { woId: string; status: PersistedWorkerLease['status'] },
+  ): PersistedWorkerLease {
+    const suffix = overrides.workerSuffix ?? (overrides.workerRole === 'kb_summary' ? 'KB1' : 'W1')
+    const actor = overrides.workerActorId ?? `${overrides.workerRole === 'kb_summary' ? 'kb' : 'worker'}:${overrides.woId}:${suffix}`
+    const instId = overrides.instanceId ?? `inst_legacy_${overrides.woId}_${suffix}_${Math.random().toString(36).slice(2, 8)}`
+    const key = overrides.instanceKey ?? `demo|${overrides.woId}|${actor}|${instId}`
+    const ticketId = overrides.ticketId ?? `tkt_${overrides.woId}_${suffix}_${Math.random().toString(36).slice(2, 6)}`
+    return leases.save({
+      instanceKey: key,
+      envScope: 'demo',
+      woId: overrides.woId,
+      ticketId,
+      leaseId: overrides.leaseId ?? `lease_${overrides.woId}_${suffix}`,
+      workerActorId: actor,
+      workerSuffix: suffix,
+      workerDisplayName: overrides.workerDisplayName ?? 'DSH Worker',
+      runId: overrides.runId ?? `run_${overrides.woId}_${suffix}`,
+      workerToken: overrides.workerToken ?? 'owk_legacy_tok',
+      workerRole: overrides.workerRole ?? 'worker',
+      divisionVersion: 1,
+      protocolMode: 'v1.1',
+      centerBindStatus: 'bound',
+      bindingStatus: 'bound',
+      instanceId: instId,
+      activeHold: null,
+      activeTaskState: 'idle',
+      status: overrides.status,
+      adminOverrideStopped: overrides.adminOverrideStopped ?? false,
+      removedFromOrder: overrides.removedFromOrder ?? false,
+      expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+      updatedAt: overrides.updatedAt ?? new Date().toISOString(),
+      ...(overrides.poolWorkerId ? { poolWorkerId: overrides.poolWorkerId } : {}),
+    })
+  }
+
+  it('idempotently adopts legacy active/paused worker leases into busy pool while excluding kb_summary, removed, and admin-stopped leases', async () => {
+    const h = await createTestHarness()
+
+    const l1 = seedLegacyLease(h.leases, { woId: 'WO-LEG-001', status: 'active', updatedAt: '2026-12-20T01:00:00.000Z' })
+    const l2 = seedLegacyLease(h.leases, { woId: 'WO-LEG-002', status: 'paused', updatedAt: '2026-12-20T02:00:00.000Z' })
+    const l3 = seedLegacyLease(h.leases, { woId: 'WO-LEG-003', status: 'active', updatedAt: '2026-12-20T03:00:00.000Z' })
+    // Must be excluded from Rule A:
+    const kb = seedLegacyLease(h.leases, { woId: 'WO-LEG-004', status: 'active', workerRole: 'kb_summary' })
+    const removed = seedLegacyLease(h.leases, { woId: 'WO-LEG-005', status: 'active', removedFromOrder: true })
+    const adminStopped = seedLegacyLease(h.leases, { woId: 'WO-LEG-006', status: 'active', adminOverrideStopped: true })
+
+    // Run 1 (disable Rule B via OPS_LEGACY_IDLE_ADOPT_MAX=0 to isolate Rule A assertions)
+    const poolA = new WorkerPoolManager({
+      store: h.store,
+      stateDir: h.dir,
+      hostId: () => 'D-HOST-CM016',
+      masterClient: () => h.masterClient,
+      listActiveWorkLeases: () => h.leases.listActive('demo').filter(l => !l.removedFromOrder && !l.adminOverrideStopped),
+      listAllWorkLeases: () => h.leases.listAll('demo'),
+      bindLeasePoolWorkerId: (k, pid) => h.leases.bindPoolWorkerId(k, pid),
+      env: { OPS_LEGACY_IDLE_ADOPT_MAX: '0' },
+    })
+
+    const r1 = poolA.adoptLegacyWorkers()
+    expect(r1.adoptedBusy).toEqual(['wpool_01', 'wpool_02', 'wpool_03'])
+    expect(r1.adoptedIdle).toEqual([])
+    expect(poolA.listProfiles().map(p => p.poolWorkerId)).toEqual(['wpool_01', 'wpool_02', 'wpool_03'])
+
+    // Verify leases durably updated and memory.md created
+    const b1 = h.leases.getByInstanceKey(l1.instanceKey!)!
+    const b2 = h.leases.getByInstanceKey(l2.instanceKey!)!
+    const b3 = h.leases.getByInstanceKey(l3.instanceKey!)!
+    expect([b1.poolWorkerId, b2.poolWorkerId, b3.poolWorkerId]).toEqual(['wpool_01', 'wpool_02', 'wpool_03'])
+    expect(h.leases.getByInstanceKey(kb.instanceKey!)?.poolWorkerId).toBeUndefined()
+    expect(h.leases.getByInstanceKey(removed.instanceKey!)?.poolWorkerId).toBeUndefined()
+    expect(h.leases.getByInstanceKey(adminStopped.instanceKey!)?.poolWorkerId).toBeUndefined()
+
+    for (const [pid, wo] of [['wpool_01', 'WO-LEG-001'], ['wpool_02', 'WO-LEG-002'], ['wpool_03', 'WO-LEG-003']] as const) {
+      const prof = poolA.getProfile(pid)!
+      expect(prof.poolState).toBe('busy')
+      expect(prof.currentWorkOrderId).toBe(wo)
+      expect(prof.totalOrdersServed).toBeGreaterThanOrEqual(1)
+      expect(existsSync(poolA.memoryFilePath(pid))).toBe(true)
+      expect(poolA.buildWorkOrderIdentitySection(pid)).toContain(pid)
+    }
+
+    // Run 2 (same instance) + Run 3 (simulated restart with fresh manager on same Store) -> 100% idempotent
+    const r2 = poolA.adoptLegacyWorkers()
+    expect(r2.adoptedBusy).toEqual([])
+    expect(poolA.listProfiles().map(p => p.poolWorkerId)).toEqual(['wpool_01', 'wpool_02', 'wpool_03'])
+
+    const restartedPool = new WorkerPoolManager({
+      store: h.store,
+      stateDir: h.dir,
+      hostId: () => 'D-HOST-CM016',
+      masterClient: () => h.masterClient,
+      listActiveWorkLeases: () => h.leases.listActive('demo').filter(l => !l.removedFromOrder && !l.adminOverrideStopped),
+      listAllWorkLeases: () => h.leases.listAll('demo'),
+      bindLeasePoolWorkerId: (k, pid) => h.leases.bindPoolWorkerId(k, pid),
+      env: { OPS_LEGACY_IDLE_ADOPT_MAX: '0' },
+    })
+    const r3 = restartedPool.adoptLegacyWorkers()
+    expect(r3.adoptedBusy).toEqual([])
+    expect(restartedPool.listProfiles().map(p => p.poolWorkerId)).toEqual(['wpool_01', 'wpool_02', 'wpool_03'])
+  })
+
+  it('adopts deduplicated historical terminal worker leases into idle pool once, honoring OPS_LEGACY_IDLE_ADOPT_MAX and migration marker', async () => {
+    const h = await createTestHarness({ env: { OPS_LEGACY_IDLE_ADOPT_MAX: '2' } })
+
+    // 1 active work order (with a historical revoked retry on the same woId -> retry MUST NOT be adopted as idle)
+    seedLegacyLease(h.leases, { woId: 'WO-LIVE-01', status: 'active', updatedAt: '2026-12-24T10:00:00.000Z' })
+    seedLegacyLease(h.leases, { woId: 'WO-LIVE-01', status: 'revoked', workerSuffix: 'W0', updatedAt: '2026-12-24T09:00:00.000Z' })
+
+    // 3 distinct historical terminal work orders (WO-HIST-DUP has two terminal retries -> must deduplicate to 1)
+    seedLegacyLease(h.leases, { woId: 'WO-HIST-OLD', status: 'stopped', updatedAt: '2026-12-21T08:00:00.000Z' })
+    seedLegacyLease(h.leases, { woId: 'WO-HIST-DUP', status: 'revoked', workerSuffix: 'W1', updatedAt: '2026-12-22T08:00:00.000Z' })
+    seedLegacyLease(h.leases, { woId: 'WO-HIST-DUP', status: 'completed', workerSuffix: 'W2', updatedAt: '2026-12-23T08:00:00.000Z' })
+    seedLegacyLease(h.leases, { woId: 'WO-HIST-NEW', status: 'completed', updatedAt: '2026-12-24T08:00:00.000Z' })
+    // kb_summary terminal lease -> must be excluded
+    seedLegacyLease(h.leases, { woId: 'WO-HIST-KB', status: 'completed', workerRole: 'kb_summary', updatedAt: '2026-12-24T12:00:00.000Z' })
+
+    // With cap = 2, only WO-LIVE-01 (busy -> wpool_01) and top-2 newest deduplicated historical orders (WO-HIST-NEW, WO-HIST-DUP -> idle wpool_02, wpool_03)
+    const first = h.workerPool.adoptLegacyWorkers()
+    expect(first.adoptedBusy).toEqual(['wpool_01'])
+    expect(first.adoptedIdle).toEqual(['wpool_02', 'wpool_03'])
+    expect(first.skippedIdleAlreadyMigrated).toBe(false)
+    expect(h.store.get(KV.ops.workerPoolLegacyIdleAdoptedAt)).toBeTruthy()
+
+    expect(h.workerPool.getProfile('wpool_01')?.poolState).toBe('busy')
+    expect(h.workerPool.getProfile('wpool_02')).toMatchObject({
+      poolState: 'idle',
+      totalOrdersServed: 1,
+      lastReleasedAt: '2026-12-24T08:00:00.000Z',
+    })
+    expect(h.workerPool.getProfile('wpool_03')).toMatchObject({
+      poolState: 'idle',
+      totalOrdersServed: 1,
+      lastReleasedAt: '2026-12-23T08:00:00.000Z',
+    })
+    expect(existsSync(h.workerPool.memoryFilePath('wpool_02'))).toBe(true)
+    expect(existsSync(h.workerPool.memoryFilePath('wpool_03'))).toBe(true)
+
+    // Subsequent call / restart even with higher cap MUST skip Rule B because one-time marker is set
+    const afterRestart = new WorkerPoolManager({
+      store: h.store,
+      stateDir: h.dir,
+      hostId: () => 'D-HOST-CM016',
+      masterClient: () => h.masterClient,
+      listActiveWorkLeases: () => h.leases.listActive('demo').filter(l => !l.removedFromOrder && !l.adminOverrideStopped),
+      listAllWorkLeases: () => h.leases.listAll('demo'),
+      bindLeasePoolWorkerId: (k, pid) => h.leases.bindPoolWorkerId(k, pid),
+      env: { OPS_LEGACY_IDLE_ADOPT_MAX: '10' },
+    })
+    const second = afterRestart.adoptLegacyWorkers()
+    expect(second.adoptedBusy).toEqual([])
+    expect(second.adoptedIdle).toEqual([])
+    expect(second.skippedIdleAlreadyMigrated).toBe(true)
+    expect(afterRestart.listProfiles().map(p => p.poolWorkerId)).toEqual(['wpool_01', 'wpool_02', 'wpool_03'])
+
+    // Adopted idle Worker is immediately eligible for bulletin-board roaming!
+    const roamRes = await h.roamRunner.handleWake({
+      roam_id: 'roam_adopted_idle_01',
+      roam_token: 'rhtk_adopted_idle_01',
+      profile_id: 'wpool_02',
+      agent_kind: 'worker',
+      needs_naming: true,
+    })
+    expect(roamRes.accepted).toBe(true)
+    expect(h.workerPool.getProfile('wpool_02')?.poolState).toBe('roaming')
+  })
+
+  it('keeps adopted active Workers busy across multiple syncWithServer rounds without flipping to idle, and binds remote backfill busy profiles', async () => {
+    const h = await createTestHarness({ env: { OPS_LEGACY_IDLE_ADOPT_MAX: '0' } })
+    const l1 = seedLegacyLease(h.leases, { woId: 'WO-SYNC-L1', status: 'active', runId: 'run_sync_l1' })
+    const l2 = seedLegacyLease(h.leases, { woId: 'WO-SYNC-L2', status: 'paused', runId: 'run_sync_l2' })
+    h.controller.setWorkerSseConnected(l1.instanceKey!, true)
+
+    h.workerPool.adoptLegacyWorkers()
+
+    // Round 1 sync
+    const sync1 = await h.workerPool.syncWithServer()
+    expect(sync1.synced).toBe(true)
+    // Round 2 sync (simulates 45s periodic sync that previously flipped busy -> idle)
+    const sync2 = await h.workerPool.syncWithServer()
+    expect(sync2.synced).toBe(true)
+
+    const syncCalls = h.calls.filter(c => c.path.endsWith('/org/worker-pool/sync'))
+    expect(syncCalls).toHaveLength(2)
+    for (const call of syncCalls) {
+      expect(call.body.full_snapshot).toBe(true)
+      const workers = call.body.workers as Array<Record<string, unknown>>
+      expect(workers).toHaveLength(2)
+      const w1 = workers.find(w => w.current_work_order_id === 'WO-SYNC-L1')!
+      const w2 = workers.find(w => w.current_work_order_id === 'WO-SYNC-L2')!
+      expect(w1).toMatchObject({
+        pool_worker_id: 'wpool_01',
+        status: 'busy',
+        connected: true,
+        current_run_id: 'run_sync_l1',
+        current_worker_actor_id: l1.workerActorId,
+        work_order_connected: true,
+      })
+      expect(w2).toMatchObject({
+        pool_worker_id: 'wpool_02',
+        status: 'busy',
+        connected: true,
+        current_run_id: 'run_sync_l2',
+        current_worker_actor_id: l2.workerActorId,
+        work_order_connected: false,
+      })
+    }
+
+    // Remote backfill protection: if M returns a busy profile whose work_order_id has an unbound local active lease
+    // arriving concurrently during sync, D binds that local lease immediately so the next round keeps it busy.
+    let backfilledLease: PersistedWorkerLease | undefined
+    const hBackfill = await createTestHarness({
+      env: { OPS_LEGACY_IDLE_ADOPT_MAX: '0' },
+      handler: (call, res) => {
+        if (call.path.endsWith('/org/worker-pool/sync') && !backfilledLease) {
+          backfilledLease = seedLegacyLease(hBackfill.leases, { woId: 'WO-REMOTE-BACKFILL', status: 'active' })
+          sendJson(res, 200, {
+            ok: true,
+            profiles: [{
+              profile_id: 'wpool_88',
+              default_code: 'Worker #88',
+              display_name: 'Worker #88',
+              pool_state: 'busy',
+              current_work_order_id: 'WO-REMOTE-BACKFILL',
+              total_orders_served: 3,
+            }],
+          })
+          return true
+        }
+        return false
+      },
+    })
+    await hBackfill.workerPool.syncWithServer()
+    expect(hBackfill.leases.getByInstanceKey(backfilledLease!.instanceKey!)?.poolWorkerId).toBe('wpool_88')
+    expect(hBackfill.workerPool.getProfile('wpool_88')?.poolState).toBe('busy')
+
+    // Next sync round MUST still report wpool_88 as busy (never flipped to idle!)
+    await hBackfill.workerPool.syncWithServer()
+    const lastSync = hBackfill.calls.filter(c => c.path.endsWith('/org/worker-pool/sync')).at(-1)!
+    const w88 = (lastSync.body.workers as Array<Record<string, unknown>>).find(w => w.pool_worker_id === 'wpool_88')!
+    expect(w88).toMatchObject({
+      pool_worker_id: 'wpool_88',
+      status: 'busy',
+      current_work_order_id: 'WO-REMOTE-BACKFILL',
+    })
+  })
+
+  it('releases an adopted legacy active Worker back to idle upon work-order archival and reuses it for the next work order', async () => {
+    const h = await createTestHarness({ env: { OPS_LEGACY_IDLE_ADOPT_MAX: '0' } })
+    const legacyActive = seedLegacyLease(h.leases, { woId: 'WO-ADOPT-ARCHIVE-1', status: 'active' })
+
+    const adopted = h.workerPool.adoptLegacyWorkers()
+    expect(adopted.adoptedBusy).toEqual(['wpool_01'])
+    expect(h.leases.getByInstanceKey(legacyActive.instanceKey!)?.poolWorkerId).toBe('wpool_01')
+
+    await h.workerPool.syncWithServer()
+    expect(h.remotePool.get('wpool_01')?.pool_state).toBe('busy')
+
+    // Archive the legacy work order -> wpool_01 transitions to idle and syncs idle to M
+    await h.controller.markArchiveJobCompleted('WO-ADOPT-ARCHIVE-1', undefined, legacyActive.ticketId, '存量老单归档总结')
+    expect(h.workerPool.getProfile('wpool_01')?.poolState).toBe('idle')
+    expect(h.workerPool.getProfile('wpool_01')?.currentWorkOrderId).toBeUndefined()
+    expect(h.remotePool.get('wpool_01')?.pool_state).toBe('idle')
+
+    // Next work order acquires directly from idle pool -> MUST reuse wpool_01, never spawning wpool_02
+    const nextDispatch = await h.controller.ensureDispatchedWorkOrder('WO-REUSE-AFTER-ADOPT-2', '新工单复用测试', 'init')
+    expect(nextDispatch.poolWorkerId).toBe('wpool_01')
+    expect(h.workerPool.listProfiles().map(p => p.poolWorkerId)).toEqual(['wpool_01'])
   })
 })

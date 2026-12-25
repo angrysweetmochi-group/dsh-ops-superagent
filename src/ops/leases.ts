@@ -1327,6 +1327,37 @@ export class WorkerLeaseManager {
   }
 
   /**
+   * Atomically persists `poolWorkerId` onto an existing lease without disturbing ticket/run/binding pointers.
+   * Used by CM-016 legacy Worker adoption and remote backfill reconciliation.
+   */
+  bindPoolWorkerId(instanceKey: string, poolWorkerId: string): boolean {
+    const cleanKey = String(instanceKey ?? '').trim()
+    const cleanPoolId = String(poolWorkerId ?? '').trim()
+    if (!cleanKey || !cleanPoolId) return false
+    const existing = this.getByInstanceKey(cleanKey)
+    if (!existing) return false
+    if (existing.poolWorkerId === cleanPoolId) return true
+    const updated: PersistedWorkerLease = {
+      ...existing,
+      instanceKey: existing.instanceKey || cleanKey,
+      poolWorkerId: cleanPoolId,
+    }
+    this.store.atomic(() => {
+      const inComposite = this.store.get(KV.ops.leaseByKey(cleanKey))
+      if (inComposite) {
+        this.store.set(KV.ops.leaseByKey(cleanKey), updated)
+      }
+      const prevLegacy = this.store.get(KV.ops.leaseByWo(updated.woId))
+      if (prevLegacy && (prevLegacy.instanceKey === cleanKey || leaseKeyOf(prevLegacy) === cleanKey)) {
+        this.store.set(KV.ops.leaseByWo(updated.woId), updated)
+      } else if (!inComposite) {
+        this.store.set(KV.ops.leaseByKey(cleanKey), updated)
+      }
+    })
+    return true
+  }
+
+  /**
    * Registers a lease directly from an M dispatch/renew payload (e.g. multi-instance W1/W2 or template dispatch).
    */
   registerDispatchedLease(

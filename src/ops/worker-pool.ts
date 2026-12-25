@@ -26,6 +26,28 @@ const MAX_MEMORY_FILE_BYTES = 64 * 1024
 const MAX_MEMORY_ENTRY_CHARS = 1800
 const DEFAULT_PROMPT_MEMORY_CHARS = 3500
 const DEFAULT_SYNC_SUMMARY_CHARS = 1500
+const DEFAULT_LEGACY_IDLE_ADOPT_MAX = 10
+const TERMINAL_LEGACY_LEASE_STATUSES = new Set(['completed', 'stopped', 'revoked', 'expired'])
+
+export interface WorkerPoolLeaseSummary {
+  woId: string
+  instanceKey?: string
+  runId?: string
+  workerActorId?: string
+  poolWorkerId?: string
+  status: string
+  workerRole: string
+  removedFromOrder?: boolean
+  adminOverrideStopped?: boolean
+  workOrderConnected?: boolean
+  updatedAt?: string
+}
+
+export interface AdoptLegacyWorkersResult {
+  adoptedBusy: string[]
+  adoptedIdle: string[]
+  skippedIdleAlreadyMigrated: boolean
+}
 
 export interface AcquirePoolWorkerOptions {
   workOrderId: string
@@ -55,17 +77,13 @@ export interface WorkerPoolManagerOptions {
   readonly hostId: () => string
   readonly masterClient: () => OpsApiClient | undefined
   /** Optional probe returning active work-order leases so `sync()` accurately reflects busy/idle and live connection states. */
-  readonly listActiveWorkLeases?: () => ReadonlyArray<{
-    woId: string
-    instanceKey?: string
-    runId?: string
-    workerActorId?: string
-    poolWorkerId?: string
-    status: string
-    workerRole: string
-    workOrderConnected?: boolean
-    updatedAt?: string
-  }>
+  readonly listActiveWorkLeases?: () => ReadonlyArray<WorkerPoolLeaseSummary>
+  /** Optional probe returning ALL local work-order leases (active + historical terminal) for one-time legacy pool adoption. */
+  readonly listAllWorkLeases?: () => ReadonlyArray<WorkerPoolLeaseSummary>
+  /** Persists a newly adopted `poolWorkerId` back onto the local work-order lease (`leases.bindPoolWorkerId`). */
+  readonly bindLeasePoolWorkerId?: (instanceKey: string, poolWorkerId: string) => boolean
+  /** Optional environment map override (defaults to `process.env`) for `OPS_LEGACY_IDLE_ADOPT_MAX`. */
+  readonly env?: NodeJS.ProcessEnv
   readonly nowMs?: () => number
   readonly logger?: {
     info?: (msg: string, ...args: unknown[]) => void
@@ -98,6 +116,33 @@ function writeTextAtomic(filePath: string, content: string): void {
   const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`
   writeFileSync(tmp, content, { encoding: 'utf8', mode: 0o600 })
   renameSync(tmp, filePath)
+}
+
+function isLiveAdoptableWorkerLease(lease: WorkerPoolLeaseSummary): boolean {
+  if (lease.workerRole !== 'worker') return false
+  if (lease.status !== 'active' && lease.status !== 'paused') return false
+  if (lease.removedFromOrder || lease.adminOverrideStopped) return false
+  return true
+}
+
+function isHistoricalTerminalLegacyWorkerLease(lease: WorkerPoolLeaseSummary): boolean {
+  if (lease.workerRole !== 'worker') return false
+  if (normalizePoolWorkerId(lease.poolWorkerId)) return false
+  return TERMINAL_LEGACY_LEASE_STATUSES.has(lease.status) || lease.removedFromOrder === true
+}
+
+function compareIsoDesc(a?: string, b?: string): number {
+  const sa = String(a ?? '').trim()
+  const sb = String(b ?? '').trim()
+  if (sa === sb) return 0
+  if (!sa) return 1
+  if (!sb) return -1
+  const ta = Date.parse(sa)
+  const tb = Date.parse(sb)
+  if (Number.isFinite(ta) && Number.isFinite(tb) && ta !== tb) {
+    return tb - ta
+  }
+  return sb.localeCompare(sa)
 }
 
 function isEndpointUnavailable(err: unknown): boolean {
@@ -372,6 +417,187 @@ export class WorkerPoolManager {
     return `wpool_${Date.now()}`
   }
 
+  private resolveLegacyIdleAdoptMax(): number {
+    const raw = (this.opts.env ?? process.env).OPS_LEGACY_IDLE_ADOPT_MAX
+    if (raw === undefined || String(raw).trim() === '') return DEFAULT_LEGACY_IDLE_ADOPT_MAX
+    const parsed = Number.parseInt(String(raw).trim(), 10)
+    if (!Number.isFinite(parsed) || parsed < 0) return DEFAULT_LEGACY_IDLE_ADOPT_MAX
+    return Math.trunc(parsed)
+  }
+
+  private readLiveAdoptableLeases(): WorkerPoolLeaseSummary[] {
+    const source = this.opts.listActiveWorkLeases?.() ?? this.opts.listAllWorkLeases?.() ?? []
+    return source.filter(isLiveAdoptableWorkerLease)
+  }
+
+  /**
+   * Rule A (idempotent): ensures every active/paused `worker` lease (excluding `kb_summary`, removed, or admin-stopped)
+   * has a persistent `poolWorkerId` bound onto the local lease and a corresponding `busy` profile in `KV.ops.workerPoolProfileById`.
+   * Returns a fallback map of `leaseKey -> poolWorkerId` for leases adopted in this pass.
+   */
+  private adoptLegacyActiveLeases(sourceLeases?: ReadonlyArray<WorkerPoolLeaseSummary>): {
+    adoptedBusy: string[]
+    resolvedByLeaseKey: Map<string, string>
+  } {
+    const raw = sourceLeases ?? this.opts.listAllWorkLeases?.() ?? this.opts.listActiveWorkLeases?.() ?? []
+    const liveLeases = raw
+      .filter(isLiveAdoptableWorkerLease)
+      .sort((a, b) => (a.woId || '').localeCompare(b.woId || '') || (a.instanceKey || '').localeCompare(b.instanceKey || ''))
+
+    const liveWorkerCountByWo = new Map<string, number>()
+    const claimedPoolIds = new Set<string>()
+    for (const lease of liveLeases) {
+      liveWorkerCountByWo.set(lease.woId, (liveWorkerCountByWo.get(lease.woId) ?? 0) + 1)
+      const existingPid = normalizePoolWorkerId(lease.poolWorkerId)
+      if (existingPid) {
+        claimedPoolIds.add(existingPid)
+        // Ensure a local profile exists for any already-bound live worker lease so sync never drops it
+        if (!this.getProfile(existingPid)) {
+          this.createLocalProfile(existingPid, {
+            poolState: 'busy',
+            currentWorkOrderId: lease.woId,
+            ...(lease.instanceKey ? { currentInstanceKey: lease.instanceKey } : {}),
+            totalOrdersServed: 1,
+          })
+        }
+      }
+    }
+
+    const adoptedBusy: string[] = []
+    const resolvedByLeaseKey = new Map<string, string>()
+
+    for (const lease of liveLeases) {
+      if (normalizePoolWorkerId(lease.poolWorkerId)) continue
+      const profiles = this.listProfiles()
+      let matched: PersistedPoolWorkerProfile | undefined
+
+      // Priority 1: match existing profile by exact `currentInstanceKey`
+      if (lease.instanceKey) {
+        matched = profiles.find(
+          p => p.currentInstanceKey === lease.instanceKey && !claimedPoolIds.has(p.poolWorkerId),
+        )
+      }
+      // Priority 2: when this work order has only one live worker lease, reuse unambiguous `currentWorkOrderId` match
+      if (!matched && (liveWorkerCountByWo.get(lease.woId) ?? 0) === 1) {
+        matched = profiles.find(
+          p => p.currentWorkOrderId === lease.woId
+            && !claimedPoolIds.has(p.poolWorkerId)
+            && (!p.currentInstanceKey || !lease.instanceKey || p.currentInstanceKey === lease.instanceKey),
+        )
+      }
+
+      const poolWorkerId = matched?.poolWorkerId ?? this.nextLocalPoolWorkerId()
+      claimedPoolIds.add(poolWorkerId)
+
+      if (lease.instanceKey) {
+        this.opts.bindLeasePoolWorkerId?.(lease.instanceKey, poolWorkerId)
+        resolvedByLeaseKey.set(lease.instanceKey, poolWorkerId)
+      }
+
+      if (matched) {
+        this.saveProfile({
+          ...matched,
+          poolState: 'busy',
+          currentWorkOrderId: lease.woId,
+          ...(lease.instanceKey ? { currentInstanceKey: lease.instanceKey } : {}),
+          currentRoamId: undefined,
+          totalOrdersServed: Math.max(1, matched.totalOrdersServed ?? 0),
+        })
+      } else {
+        this.createLocalProfile(poolWorkerId, {
+          poolState: 'busy',
+          currentWorkOrderId: lease.woId,
+          ...(lease.instanceKey ? { currentInstanceKey: lease.instanceKey } : {}),
+          totalOrdersServed: 1,
+        })
+      }
+
+      adoptedBusy.push(poolWorkerId)
+    }
+
+    return { adoptedBusy, resolvedByLeaseKey }
+  }
+
+  /**
+   * Idempotently adopts pre-CM-016 legacy Workers into the persistent Worker pool:
+   * - Rule A: every active/paused `worker` lease (excluding `kb_summary`, removed, or admin-stopped) without a
+   *   `poolWorkerId` is assigned a `wpool_XX` ID, persisted back onto the local lease, and saved as `busy`.
+   * - Rule B (one-time migration guarded by `KV.ops.workerPoolLegacyIdleAdoptedAt`): deduplicated historical
+   *   terminal `worker` work orders (capped by `OPS_LEGACY_IDLE_ADOPT_MAX`, default 10) are adopted as reusable `idle`
+   *   pool Workers so the idle pool and bulletin-board roaming are immediately ready after upgrade.
+   */
+  adoptLegacyWorkers(): AdoptLegacyWorkersResult {
+    const allLeases = this.opts.listAllWorkLeases?.()
+    const { adoptedBusy } = this.adoptLegacyActiveLeases(allLeases)
+
+    if (!allLeases) {
+      return { adoptedBusy, adoptedIdle: [], skippedIdleAlreadyMigrated: false }
+    }
+
+    if (this.opts.store.get(KV.ops.workerPoolLegacyIdleAdoptedAt)) {
+      return { adoptedBusy, adoptedIdle: [], skippedIdleAlreadyMigrated: true }
+    }
+
+    const maxIdle = this.resolveLegacyIdleAdoptMax()
+    if (maxIdle <= 0) {
+      return { adoptedBusy, adoptedIdle: [], skippedIdleAlreadyMigrated: false }
+    }
+
+    // Re-read after Rule A so newly bound active work orders are excluded from historical idle adoption
+    const refreshedAll = this.opts.listAllWorkLeases?.() ?? allLeases
+    const excludedWoIds = new Set<string>()
+    for (const lease of refreshedAll) {
+      if (lease.workerRole !== 'worker') continue
+      if (isLiveAdoptableWorkerLease(lease) || normalizePoolWorkerId(lease.poolWorkerId)) {
+        excludedWoIds.add(lease.woId)
+      }
+    }
+    for (const p of this.listProfiles()) {
+      if (p.currentWorkOrderId) excludedWoIds.add(p.currentWorkOrderId)
+    }
+
+    // Deduplicate historical terminal worker leases by `woId`, keeping the latest `updatedAt` per work order
+    const latestHistoricalByWo = new Map<string, WorkerPoolLeaseSummary>()
+    for (const lease of refreshedAll) {
+      if (!lease.woId) continue
+      if (excludedWoIds.has(lease.woId)) continue
+      if (!isHistoricalTerminalLegacyWorkerLease(lease)) continue
+      const prev = latestHistoricalByWo.get(lease.woId)
+      if (!prev || compareIsoDesc(lease.updatedAt, prev.updatedAt) < 0) {
+        latestHistoricalByWo.set(lease.woId, lease)
+      }
+    }
+
+    const candidates = [...latestHistoricalByWo.values()]
+      .sort((a, b) => compareIsoDesc(a.updatedAt, b.updatedAt) || (a.woId || '').localeCompare(b.woId || ''))
+      .slice(0, maxIdle)
+
+    const adoptedIdle: string[] = []
+    const now = this.nowIso()
+    for (const lease of candidates) {
+      const poolWorkerId = this.nextLocalPoolWorkerId()
+      if (lease.instanceKey) {
+        this.opts.bindLeasePoolWorkerId?.(lease.instanceKey, poolWorkerId)
+      }
+      this.createLocalProfile(poolWorkerId, {
+        poolState: 'idle',
+        totalOrdersServed: 1,
+        lastReleasedAt: lease.updatedAt || now,
+      })
+      adoptedIdle.push(poolWorkerId)
+    }
+
+    this.opts.store.set(KV.ops.workerPoolLegacyIdleAdoptedAt, now)
+    if (adoptedBusy.length > 0 || adoptedIdle.length > 0) {
+      this.opts.logger?.info?.(
+        '[worker-pool] adopted legacy Workers into persistent pool (busy=%d, idle=%d)',
+        adoptedBusy.length,
+        adoptedIdle.length,
+      )
+    }
+    return { adoptedBusy, adoptedIdle, skippedIdleAlreadyMigrated: false }
+  }
+
   /**
    * Synchronizes the full persistent Worker pool snapshot (`full_snapshot: true`) with M via Agent Center T
    * (`POST /org/worker-pool/sync`), reporting live work-order connection states, roam support, and pulling back
@@ -393,7 +619,10 @@ export class WorkerPoolManager {
     signal?: AbortSignal,
     opts: { markOffline?: boolean } = {},
   ): Promise<{ synced: boolean; profiles: PersistedPoolWorkerProfile[] }> {
-    const activeLeases = this.opts.listActiveWorkLeases?.() ?? []
+    // Lightweight Rule A safety pass: ensure any live active/paused worker lease recovered via legacy paths is bound first
+    const adoptedInPass = opts.markOffline ? undefined : this.adoptLegacyActiveLeases()
+
+    const activeLeases = this.readLiveAdoptableLeases()
     const busyByPoolId = new Map<string, {
       woId: string
       instanceKey?: string
@@ -403,9 +632,8 @@ export class WorkerPoolManager {
       updatedAt?: string
     }>()
     for (const lease of activeLeases) {
-      if (lease.workerRole !== 'worker') continue
-      if (lease.status !== 'active' && lease.status !== 'paused') continue
       const pid = normalizePoolWorkerId(lease.poolWorkerId)
+        || (lease.instanceKey ? normalizePoolWorkerId(adoptedInPass?.resolvedByLeaseKey.get(lease.instanceKey)) : '')
       if (pid) {
         busyByPoolId.set(pid, {
           woId: lease.woId,
@@ -423,7 +651,7 @@ export class WorkerPoolManager {
     for (const p of localProfiles) {
       const liveLease = busyByPoolId.get(p.poolWorkerId)
       if (liveLease) {
-        if (p.poolState !== 'busy' || p.currentWorkOrderId !== liveLease.woId) {
+        if (p.poolState !== 'busy' || p.currentWorkOrderId !== liveLease.woId || p.currentInstanceKey !== liveLease.instanceKey) {
           this.saveProfile({
             ...p,
             poolState: 'busy',
@@ -483,12 +711,39 @@ export class WorkerPoolManager {
         signal,
       )
       const remoteProfiles = Array.isArray(resp.profiles) ? resp.profiles : []
+      const postSyncLiveLeases = opts.markOffline ? [] : this.readLiveAdoptableLeases()
       for (const raw of remoteProfiles) {
         const parsed = parseRemoteProfileRecord(raw)
         if (!parsed?.poolWorkerId) continue
         const pid = parsed.poolWorkerId
         const existing = this.getProfile(pid)
-        const liveLease = busyByPoolId.get(pid)
+        let liveLease = busyByPoolId.get(pid)
+        // Anti-flip defense: if remote reports `busy` for a work order that has an unbound active local worker lease,
+        // durably bind that lease to `pid` right now so the next 45s sync never flips the real active Worker back to `idle`.
+        if (!liveLease && !opts.markOffline && parsed.currentWorkOrderId) {
+          const matchingUnbound = postSyncLiveLeases.filter(
+            l => l.woId === parsed.currentWorkOrderId
+              && (!normalizePoolWorkerId(l.poolWorkerId) || normalizePoolWorkerId(l.poolWorkerId) === pid),
+          )
+          const matchedLease = (existing?.currentInstanceKey
+            ? matchingUnbound.find(l => l.instanceKey === existing.currentInstanceKey)
+            : undefined)
+            ?? (matchingUnbound.length === 1 ? matchingUnbound[0] : undefined)
+          if (matchedLease) {
+            if (matchedLease.instanceKey && !normalizePoolWorkerId(matchedLease.poolWorkerId)) {
+              this.opts.bindLeasePoolWorkerId?.(matchedLease.instanceKey, pid)
+            }
+            liveLease = {
+              woId: matchedLease.woId,
+              instanceKey: matchedLease.instanceKey,
+              runId: matchedLease.runId,
+              workerActorId: matchedLease.workerActorId,
+              workOrderConnected: matchedLease.workOrderConnected,
+              updatedAt: matchedLease.updatedAt,
+            }
+            busyByPoolId.set(pid, liveLease)
+          }
+        }
         const remoteSummary = typeof (raw as Record<string, unknown>).memory_summary_md === 'string'
           ? String((raw as Record<string, unknown>).memory_summary_md)
           : undefined
@@ -593,10 +848,7 @@ export class WorkerPoolManager {
     const profiles = this.listProfiles()
     const isLocallyIdle = (p: PersistedPoolWorkerProfile): boolean => {
       if (p.poolState !== 'idle') return false
-      const liveLeases = this.opts.listActiveWorkLeases?.() ?? []
-      return !liveLeases.some(
-        l => l.workerRole === 'worker' && (l.status === 'active' || l.status === 'paused') && l.poolWorkerId === p.poolWorkerId,
-      )
+      return !this.readLiveAdoptableLeases().some(l => l.poolWorkerId === p.poolWorkerId)
     }
 
     if (preferred) {
@@ -756,10 +1008,7 @@ export class WorkerPoolManager {
     }
 
     // Check active work-order leases first (authoritative runtime busy check)
-    const liveLeases = this.opts.listActiveWorkLeases?.() ?? []
-    const busyLease = liveLeases.find(
-      l => l.workerRole === 'worker' && (l.status === 'active' || l.status === 'paused') && l.poolWorkerId === cleanId,
-    )
+    const busyLease = this.readLiveAdoptableLeases().find(l => l.poolWorkerId === cleanId)
     if (busyLease) {
       return {
         ok: false,

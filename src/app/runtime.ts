@@ -221,22 +221,32 @@ export class Runtime extends Service implements SourceHost {
         logger: ctx.logger,
       })
 
+      const toPoolLeaseSummary = (l: ReturnType<WorkerLeaseManager['listAll']>[number]) => ({
+        woId: l.woId,
+        instanceKey: l.instanceKey,
+        runId: l.runId,
+        workerActorId: l.workerActorId,
+        poolWorkerId: l.poolWorkerId,
+        status: l.status,
+        workerRole: l.workerRole,
+        removedFromOrder: Boolean(l.removedFromOrder),
+        adminOverrideStopped: Boolean(l.adminOverrideStopped),
+        workOrderConnected: Boolean(l.instanceKey && this.opsController?.isWorkerSseConnected(l.instanceKey)),
+        updatedAt: l.updatedAt,
+      })
       const workerPool = this.workerPool = new WorkerPoolManager({
         store,
         stateDir: machine.stateDir,
         hostId: () => this.opsConfig()?.analysisHost || (setup.configured() ? setup.deployment.ops.analysisHost : '') || 'DSH-OPS',
         masterClient: () => this.opsClient(),
-        listActiveWorkLeases: () => leases.listActive(resolveEnvScope()).map(l => ({
-          woId: l.woId,
-          instanceKey: l.instanceKey,
-          runId: l.runId,
-          workerActorId: l.workerActorId,
-          poolWorkerId: l.poolWorkerId,
-          status: l.status,
-          workerRole: l.workerRole,
-          workOrderConnected: Boolean(l.instanceKey && this.opsController?.isWorkerSseConnected(l.instanceKey)),
-          updatedAt: l.updatedAt,
-        })),
+        listActiveWorkLeases: () => leases
+          .listActive(resolveEnvScope())
+          .filter(l => !l.removedFromOrder && !l.adminOverrideStopped)
+          .map(toPoolLeaseSummary),
+        listAllWorkLeases: () => leases
+          .listAll(resolveEnvScope())
+          .map(toPoolLeaseSummary),
+        bindLeasePoolWorkerId: (instanceKey, poolWorkerId) => leases.bindPoolWorkerId(instanceKey, poolWorkerId),
         logger: ctx.logger,
       })
 
@@ -639,6 +649,18 @@ export class Runtime extends Service implements SourceHost {
       this.liveStream.observeServerStreamKeyKid(this.setup.deployment.ops.streamKeyKid, this.lifetime)
     } else {
       void this.liveStream.syncVerifyKeys(this.lifetime).catch(() => {})
+    }
+    try {
+      const adopted = this.workerPool.adoptLegacyWorkers()
+      if (adopted.adoptedBusy.length > 0 || adopted.adoptedIdle.length > 0) {
+        this.ctx.logger.info(
+          'dsh-ops-superagent: adopted legacy Workers into persistent pool (busy=%d, idle=%d)',
+          adopted.adoptedBusy.length,
+          adopted.adoptedIdle.length,
+        )
+      }
+    } catch (error) {
+      this.ctx.logger.warn('dsh-ops-superagent: adoptLegacyWorkers failed: %s', String(error))
     }
     void this.workerPool.syncWithServer(this.lifetime).catch(() => {})
     await this.sessions.ensure(this.masterId, this.machine.stateDir, 'dsh-ops-superagent 主控会话', 'orchestrator')
