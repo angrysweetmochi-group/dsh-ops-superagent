@@ -39,6 +39,7 @@ export const DEFAULT_MAX_FRAME_BYTES = 16 * 1024
 export const DEFAULT_HEARTBEAT_INTERVAL_MS = 15_000
 export const DEFAULT_SLOW_CONSUMER_MAX_QUEUE_BYTES = 256 * 1024
 export const DEFAULT_SLOW_CONSUMER_MAX_BLOCK_MS = 10_000
+export const DEFAULT_ROAM_STREAM_RETENTION_MS = 60_000
 export const MAX_GRANT_TTL_SEC = 600
 export const DEFAULT_CLOCK_SKEW_SEC = 30
 
@@ -114,6 +115,9 @@ export interface VerifiedStreamGrantClaims {
   iat: number
   exp: number
   provider: string
+  session_kind?: string
+  roam_id?: string
+  profile_id?: string
   target_kind?: string
   host_machine_uuid: string
   work_order_id: string
@@ -200,6 +204,8 @@ export interface DshLiveStreamServiceOptions {
   slowConsumerMaxBlockMs?: number
   /** Minimum interval between on-demand unknown-kid verify-key refreshes (default `2_000` ms). */
   unknownKidRefreshCooldownMs?: number
+  /** Tail-buffer retention window (ms) kept in memory after a roaming turn finishes before destroying `roam:{roam_id}` (default `60_000` ms). */
+  roamRetentionMs?: number
   /** Clock function (ms since epoch) for deterministic tests. */
   nowMs?: () => number
   /** Optional process env & platform overrides for tests. */
@@ -237,6 +243,29 @@ export function parseWorkerStreamKey(streamKey: string): { workOrderId: string; 
   const actorId = match[2]!.trim()
   if (!workOrderId || !actorId) return null
   return { workOrderId, actorId }
+}
+
+/** Builds the canonical CM-016 `stream_key` for an isolated AI roaming turn (`roam:{roam_id}`). */
+export function makeRoamStreamKey(roamId: string): string {
+  const rid = String(roamId ?? '').trim()
+  if (!SAFE_KEY_PART_RE.test(rid)) {
+    throw new Error(`Invalid roam stream_key component: roam_id=${rid}`)
+  }
+  const key = `roam:${rid}`
+  if (!STREAM_KEY_RE.test(key)) {
+    throw new Error(`Generated roam stream_key exceeds allowed format: ${key}`)
+  }
+  return key
+}
+
+/** Parses a canonical CM-016 roaming `stream_key` (`roam:{roam_id}`). */
+export function parseRoamStreamKey(streamKey: string): { roamId: string } | null {
+  const raw = String(streamKey ?? '').trim()
+  if (!STREAM_KEY_RE.test(raw)) return null
+  const match = /^roam:([A-Za-z0-9._:-]+)$/.exec(raw)
+  if (!match) return null
+  const roamId = match[1]!.trim()
+  return roamId ? { roamId } : null
 }
 
 /** Resolves the stream-providers discovery directory (`OPS_STREAM_PROVIDER_DIR` or platform default). */
@@ -385,6 +414,10 @@ const SENSITIVE_FIELD_NAMES = new Set([
   'bot_token',
   'worker_token',
   'stream_grant_token',
+  'roam_token',
+  'lease_token',
+  'model_lease',
+  'model_lease_token',
   'authorization',
   'cookie',
   'set-cookie',
@@ -416,9 +449,11 @@ const REDACTION_PATTERNS: ReadonlyArray<[RegExp, string | ((...args: string[]) =
   [/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g, '[REDACTED_PRIVATE_KEY]'],
   // Inline base64 images / data URLs (strictly forbidden in SSE frames)
   [/data:image\/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=\s]{16,}/gi, '[IMAGE_BASE64_OMITTED]'],
-  // Platform bot & worker credentials
+  // Platform bot, worker, roam, & model-lease credentials
   [/\bopsbot_[A-Za-z0-9._-]{4,}\b/g, '[REDACTED_OPSBOT_TOKEN]'],
   [/\bopsworker_[A-Za-z0-9._-]{4,}\b/g, '[REDACTED_OPSWORKER_TOKEN]'],
+  [/\brhtk_[A-Za-z0-9._-]{4,}\b/g, '[REDACTED_ROAM_TOKEN]'],
+  [/\b(?:ml_roam|mltk)_[A-Za-z0-9._-]{4,}\b/g, '[REDACTED_MODEL_LEASE]'],
   // Standard 3-part JWTs (e.g. eyJ... . eyJ... . sig)
   [/\beyJ[A-Za-z0-9_-]{6,}\.eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\b/g, '[REDACTED_JWT]'],
   // Bearer headers / tokens
@@ -429,14 +464,14 @@ const REDACTION_PATTERNS: ReadonlyArray<[RegExp, string | ((...args: string[]) =
   [/(\b(?:Set-)?Cookie\s*[:=]\s*)[^\r\n;]+(?:;[^\r\n]*)?/gi, '$1[REDACTED_COOKIE]'],
   // Platform / internal custom auth headers (`X-Ops-*`, `X-Bot-Token`, `X-Agent-Signature`, `X-PyCCD-Caller-Token`)
   [/(\b(?:X-Ops-[A-Za-z0-9-]+|X-Bot-Token|X-Agent-Signature|X-PyCCD-Caller-Token|X-Caller-Token)\s*[:=]\s*)[^\s"',;}\]]+/gi, '$1[REDACTED]'],
-  // JSON-quoted sensitive key/value pairs: `"password": "secret"`
+  // JSON-quoted sensitive key/value pairs: `"password": "secret"`, `"roam_token": "..."`, `"lease_token": "..."`
   [
-    /("(?:password|passwd|secret|client_secret|api_key|apikey|access_token|refresh_token|auth_token|bot_token|worker_token|stream_grant_token|private_key|signing_secret|cookie|set_cookie|authorization|qianfan_password)"\s*:\s*")([^"\\]*(?:\\.[^"\\]*)*)(")/gi,
+    /("(?:password|passwd|secret|client_secret|api_key|apikey|access_token|refresh_token|auth_token|bot_token|worker_token|stream_grant_token|roam_token|lease_token|model_lease_token|private_key|signing_secret|cookie|set_cookie|authorization|qianfan_password)"\s*:\s*")([^"\\]*(?:\\.[^"\\]*)*)(")/gi,
     '$1[REDACTED]$3',
   ],
-  // Query / env / INI assignments: `password=xxx`, `BOT_TOKEN=xxx`, `OPENAI_API_KEY=xxx`
+  // Query / env / INI assignments: `password=xxx`, `BOT_TOKEN=xxx`, `ROAM_TOKEN=xxx`, `LEASE_TOKEN=xxx`
   [
-    /(\b(?:[A-Z0-9_]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|APIKEY|PRIVATE_KEY|COOKIE)|password|passwd|secret|api_key|apikey|access_token|refresh_token|bot_token|worker_token|qianfan_password)\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s&,;}\]]+)/gi,
+    /(\b(?:[A-Z0-9_]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|APIKEY|PRIVATE_KEY|COOKIE)|password|passwd|secret|api_key|apikey|access_token|refresh_token|bot_token|worker_token|roam_token|lease_token|qianfan_password)\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s&,;}\]]+)/gi,
     '$1[REDACTED]',
   ],
 ]
@@ -661,24 +696,38 @@ export function verifyStreamGrantToken(input: VerifyStreamGrantTokenInput): Stre
     return { ok: false, status: 403, code: 'forbidden', message: 'Token stream_key 与请求路径不匹配' }
   }
   const claimWo = String(payload.work_order_id ?? '').trim()
-  const parsedKey = parseWorkerStreamKey(input.expectedStreamKey)
-  if (expectedProvider === LIVE_STREAM_PROVIDER && !parsedKey) {
-    return { ok: false, status: 403, code: 'forbidden', message: 'stream_key 非合法 Worker 格式' }
-  }
-  if (!claimWo || (parsedKey && claimWo !== parsedKey.workOrderId)) {
-    return { ok: false, status: 403, code: 'forbidden', message: 'Token work_order_id 与 stream_key 不一致' }
-  }
-  if (parsedKey && payload.actor_id && String(payload.actor_id) !== parsedKey.actorId) {
-    return { ok: false, status: 403, code: 'forbidden', message: 'Token actor_id 与 stream_key 不一致' }
-  }
-  if (input.expectedWorkOrderId && claimWo !== input.expectedWorkOrderId) {
-    return { ok: false, status: 403, code: 'forbidden', message: 'Token 工单归属与本地会话不匹配' }
-  }
-  if (input.expectedActorId && payload.actor_id && String(payload.actor_id) !== input.expectedActorId) {
-    return { ok: false, status: 403, code: 'forbidden', message: 'Token actor_id 与本地 Worker 会话不匹配' }
-  }
-  if (input.expectedInstanceId && payload.instance_id && String(payload.instance_id) !== input.expectedInstanceId) {
-    return { ok: false, status: 403, code: 'forbidden', message: 'Token instance_id 与本地 Worker 实例不匹配' }
+  const parsedWorkerKey = parseWorkerStreamKey(input.expectedStreamKey)
+  const parsedRoamKey = parseRoamStreamKey(input.expectedStreamKey)
+  if (parsedRoamKey) {
+    // CM-016 roaming stream (`stream_key = "roam:{roam_id}"`):
+    // Enforce strict exact stream_key (already checked above), optional roam_id match, and ensure work_order_id
+    // (when present) belongs strictly to this roam (`ROAM:{roam_id}` or `{roam_id}` — NEVER a real `WO-*` order!).
+    const claimRoamId = String(payload.roam_id ?? '').trim()
+    if (claimRoamId && claimRoamId !== parsedRoamKey.roamId) {
+      return { ok: false, status: 403, code: 'forbidden', message: 'Token roam_id 与 stream_key 不一致' }
+    }
+    if (claimWo && claimWo !== `ROAM:${parsedRoamKey.roamId}` && claimWo !== parsedRoamKey.roamId) {
+      return { ok: false, status: 403, code: 'forbidden', message: 'Token work_order_id 与漫游 stream_key 不一致' }
+    }
+  } else {
+    if (expectedProvider === LIVE_STREAM_PROVIDER && !parsedWorkerKey) {
+      return { ok: false, status: 403, code: 'forbidden', message: 'stream_key 非合法 Worker 或 Roam 格式' }
+    }
+    if (!claimWo || (parsedWorkerKey && claimWo !== parsedWorkerKey.workOrderId)) {
+      return { ok: false, status: 403, code: 'forbidden', message: 'Token work_order_id 与 stream_key 不一致' }
+    }
+    if (parsedWorkerKey && payload.actor_id && String(payload.actor_id) !== parsedWorkerKey.actorId) {
+      return { ok: false, status: 403, code: 'forbidden', message: 'Token actor_id 与 stream_key 不一致' }
+    }
+    if (input.expectedWorkOrderId && claimWo !== input.expectedWorkOrderId) {
+      return { ok: false, status: 403, code: 'forbidden', message: 'Token 工单归属与本地会话不匹配' }
+    }
+    if (input.expectedActorId && payload.actor_id && String(payload.actor_id) !== input.expectedActorId) {
+      return { ok: false, status: 403, code: 'forbidden', message: 'Token actor_id 与本地 Worker 会话不匹配' }
+    }
+    if (input.expectedInstanceId && payload.instance_id && String(payload.instance_id) !== input.expectedInstanceId) {
+      return { ok: false, status: 403, code: 'forbidden', message: 'Token instance_id 与本地 Worker 实例不匹配' }
+    }
   }
 
   return {
@@ -729,6 +778,7 @@ interface StreamChannelState {
   nextSeq: number
   currentTurnId: string
   currentTurnNumber: number
+  lastTurnEnded?: boolean
   ring: RingEntry[]
   ringBytes: number
   pendingDelta?: PendingDeltaBucket
@@ -739,6 +789,17 @@ interface StreamChannelState {
   toolStarts: Map<string, { name: string; startedAtMs: number }>
   /** Tracks live tool-call stream metadata by assistant content block index. */
   streamToolBlocks: Map<number, { callId: string; name: string }>
+}
+
+interface RoamStreamSlot {
+  streamKey: string
+  roamId: string
+  profileId: string
+  actorId: string
+  displayName: string
+  workOrderId: string
+  state: 'running' | 'ended'
+  cleanupTimer?: ReturnType<typeof setTimeout>
 }
 
 function formatSseFrame(envelope: LiveStreamEnvelope, json: string): string {
@@ -835,8 +896,11 @@ export class DshLiveStreamService {
   private readonly slowConsumerMaxQueueBytes: number
   private readonly slowConsumerMaxBlockMs: number
   private readonly unknownKidRefreshCooldownMs: number
+  private readonly roamRetentionMs: number
 
   private readonly channels = new Map<string, StreamChannelState>()
+  /** Ephemeral pure-memory roaming stream slots keyed by `roamId` (auto-destroyed after retention window). */
+  private readonly roamSlots = new Map<string, RoamStreamSlot>()
   /** Pure in-memory HS256 verify keys keyed by `kid` (NEVER written to disk or logged!). */
   private readonly verifyKeys = new Map<string, Buffer>()
   private activeKeyKid = ''
@@ -864,6 +928,7 @@ export class DshLiveStreamService {
     this.slowConsumerMaxQueueBytes = Math.max(4096, opts.slowConsumerMaxQueueBytes ?? DEFAULT_SLOW_CONSUMER_MAX_QUEUE_BYTES)
     this.slowConsumerMaxBlockMs = Math.max(200, opts.slowConsumerMaxBlockMs ?? DEFAULT_SLOW_CONSUMER_MAX_BLOCK_MS)
     this.unknownKidRefreshCooldownMs = Math.max(0, opts.unknownKidRefreshCooldownMs ?? 2_000)
+    this.roamRetentionMs = Math.max(50, opts.roamRetentionMs ?? DEFAULT_ROAM_STREAM_RETENTION_MS)
     if (opts.hostMachineUuid) {
       this.hostMachineUuidValue = normalizeMachineUuid(opts.hostMachineUuid)
     }
@@ -1013,6 +1078,14 @@ export class DshLiveStreamService {
   async stop(): Promise<void> {
     this.stopped = true
     this.started = false
+
+    for (const slot of this.roamSlots.values()) {
+      if (slot.cleanupTimer) {
+        clearTimeout(slot.cleanupTimer)
+        slot.cleanupTimer = undefined
+      }
+    }
+    this.roamSlots.clear()
 
     for (const ch of this.channels.values()) {
       if (ch.pendingDelta?.timer) {
@@ -1169,12 +1242,163 @@ export class DshLiveStreamService {
     const target = this.opts.resolveWorkerByTicketId(ticketId)
     if (!target) return
     const ch = this.ensureChannel(target)
+    this.ingestAssistantStreamFrame(ch, frame)
+  }
 
+  /** Registers an isolated temporary pure-memory `roam:{roam_id}` stream slot (zero disk writes, zero wo:* mixing). */
+  registerRoamStream(opts: {
+    roamId: string
+    profileId: string
+    actorId?: string
+    displayName?: string
+  }): string {
+    const streamKey = makeRoamStreamKey(opts.roamId)
+    const existing = this.roamSlots.get(opts.roamId)
+    if (existing?.cleanupTimer) {
+      clearTimeout(existing.cleanupTimer)
+      existing.cleanupTimer = undefined
+    }
+    const actorId = String(opts.actorId ?? '').trim() || `worker_pool:${opts.profileId}`
+    const slot: RoamStreamSlot = {
+      streamKey,
+      roamId: opts.roamId,
+      profileId: opts.profileId,
+      actorId,
+      displayName: String(opts.displayName ?? '').trim() || opts.profileId,
+      workOrderId: `ROAM:${opts.roamId}`,
+      state: 'running',
+    }
+    this.roamSlots.set(opts.roamId, slot)
+    this.ensureChannel(slot)
+    return streamKey
+  }
+
+  /** Returns true while an isolated `roam:{roam_id}` slot exists in memory (running or in 60s tail retention). */
+  hasRoamStream(roamId: string): boolean {
+    return this.roamSlots.has(roamId)
+  }
+
+  /** Handles live `agent/assistant-stream` frames for an isolated `roam-{roamId}` session. */
+  recordRoamAssistantStreamFrame(
+    roamId: string,
+    frame: {
+      type: string
+      turn?: number
+      step?: number
+      chunk?: Record<string, unknown>
+    },
+  ): void {
+    if (this.stopped) return
+    const slot = this.roamSlots.get(roamId)
+    if (!slot) return
+    const ch = this.ensureChannel(slot)
+    this.ingestAssistantStreamFrame(ch, frame)
+  }
+
+  /** Handles durable `session/event` callbacks for an isolated `roam-{roamId}` session. */
+  recordRoamSessionEvent(
+    roamId: string,
+    eventType: string,
+    data?: Record<string, unknown>,
+  ): void {
+    if (this.stopped) return
+    const slot = this.roamSlots.get(roamId)
+    if (!slot) return
+    const ch = this.ensureChannel(slot)
+    this.ingestSessionEvent(ch, eventType, data)
+  }
+
+  /** Emits a redacted `stream.notice` into an isolated `roam:{roam_id}` slot. */
+  recordRoamNotice(
+    roamId: string,
+    notice: { level?: 'info' | 'warn' | 'error'; code: string; message: string },
+  ): void {
+    if (this.stopped) return
+    const slot = this.roamSlots.get(roamId)
+    if (!slot) return
+    const ch = this.ensureChannel(slot)
+    this.flushPendingDelta(ch)
+    this.publishEvent(ch, 'stream.notice', {
+      level: notice.level ?? 'info',
+      code: notice.code,
+      message: redactLiveStreamText(notice.message),
+    })
+  }
+
+  /**
+   * Marks a roaming stream slot finished, flushes pending deltas, guarantees a final `turn.end` frame,
+   * retains the in-memory tail ring for `roamRetentionMs` (default 60s), and then destroys the slot completely.
+   */
+  finishRoamStream(
+    roamId: string,
+    opts: { reason?: string; emitTurnEndIfNeeded?: boolean } = {},
+  ): void {
+    const slot = this.roamSlots.get(roamId)
+    if (!slot) return
+    const ch = this.channels.get(slot.streamKey)
+    if (ch) {
+      this.flushPendingDelta(ch)
+      if (opts.emitTurnEndIfNeeded !== false && !ch.lastTurnEnded) {
+        const turnNum = ch.currentTurnNumber > 0 ? ch.currentTurnNumber : 1
+        ch.currentTurnNumber = turnNum
+        ch.currentTurnId = ch.currentTurnId || `turn-${turnNum}`
+        ch.lastTurnEnded = true
+        this.publishEvent(ch, 'turn.end', {
+          turn: turnNum,
+          turn_id: ch.currentTurnId,
+          reason: opts.reason || 'completed',
+        })
+      }
+    }
+    slot.state = 'ended'
+    if (slot.cleanupTimer) clearTimeout(slot.cleanupTimer)
+    slot.cleanupTimer = setTimeout(() => {
+      this.destroyRoamStream(roamId)
+    }, this.roamRetentionMs)
+    slot.cleanupTimer.unref?.()
+  }
+
+  /** Immediately destroys a `roam:{roam_id}` memory slot and disconnects any remaining subscribers. */
+  destroyRoamStream(roamId: string): void {
+    const slot = this.roamSlots.get(roamId)
+    if (!slot) return
+    if (slot.cleanupTimer) {
+      clearTimeout(slot.cleanupTimer)
+      slot.cleanupTimer = undefined
+    }
+    this.roamSlots.delete(roamId)
+    const ch = this.channels.get(slot.streamKey)
+    if (!ch) return
+    this.flushPendingDelta(ch)
+    if (ch.subscribers.size > 0) {
+      this.publishEvent(ch, 'stream.notice', {
+        level: 'info',
+        code: 'roam_stream_expired',
+        message: '本轮漫游实时流尾帧缓冲已到期并释放',
+      })
+      for (const sub of [...ch.subscribers]) {
+        sub.cleanup()
+        try { sub.res.end() } catch { /* ignore */ }
+      }
+    }
+    this.channels.delete(slot.streamKey)
+  }
+
+  private ingestAssistantStreamFrame(
+    ch: StreamChannelState,
+    frame: {
+      type: string
+      turn?: number
+      step?: number
+      chunk?: Record<string, unknown>
+    },
+  ): void {
     if (frame.type === 'start') {
       if (typeof frame.turn === 'number' && Number.isFinite(frame.turn)) {
         ch.currentTurnNumber = frame.turn
         ch.currentTurnId = `turn-${frame.turn}`
       }
+      ch.lastTurnEnded = false
       ch.streamToolBlocks.clear()
       return
     }
@@ -1186,6 +1410,7 @@ export class DshLiveStreamService {
     }
 
     if (frame.type !== 'chunk' || !frame.chunk || typeof frame.chunk !== 'object') return
+    ch.lastTurnEnded = false
     const chunk = frame.chunk
     const chunkType = String(chunk.type ?? '')
     const stepKey = typeof frame.turn === 'number' && typeof frame.step === 'number'
@@ -1265,6 +1490,14 @@ export class DshLiveStreamService {
     const target = this.opts.resolveWorkerByTicketId(ticketId)
     if (!target) return
     const ch = this.ensureChannel(target)
+    this.ingestSessionEvent(ch, eventType, data)
+  }
+
+  private ingestSessionEvent(
+    ch: StreamChannelState,
+    eventType: string,
+    data?: Record<string, unknown>,
+  ): void {
     const rec = data && typeof data === 'object' ? data : {}
 
     if (eventType === 'turn/start') {
@@ -1274,6 +1507,7 @@ export class DshLiveStreamService {
         : ch.currentTurnNumber + 1
       ch.currentTurnNumber = turnNum
       ch.currentTurnId = `turn-${turnNum}`
+      ch.lastTurnEnded = false
       ch.streamedSteps.clear()
       this.publishEvent(ch, 'turn.start', {
         turn: turnNum,
@@ -1291,6 +1525,7 @@ export class DshLiveStreamService {
       const reasonKind = String(reasonObj?.kind ?? rec.reason ?? 'completed').trim() || 'completed'
       const errObj = reasonObj?.error && typeof reasonObj.error === 'object' ? (reasonObj.error as Record<string, unknown>) : undefined
       const errMsg = errObj?.message ? redactLiveStreamText(String(errObj.message)) : undefined
+      ch.lastTurnEnded = true
       this.publishEvent(ch, 'turn.end', {
         turn: turnNum,
         turn_id: ch.currentTurnId || `turn-${turnNum}`,
@@ -1303,6 +1538,7 @@ export class DshLiveStreamService {
 
     if (eventType === 'tool/call') {
       this.flushPendingDelta(ch)
+      ch.lastTurnEnded = false
       const callId = String(rec.callId ?? rec.call_id ?? '').trim()
       const toolName = String(rec.name ?? rec.tool_name ?? '').trim()
       if (callId) {
@@ -1324,6 +1560,7 @@ export class DshLiveStreamService {
 
     if (eventType === 'tool/result') {
       this.flushPendingDelta(ch)
+      ch.lastTurnEnded = false
       const info = extractToolResultPreview(rec.message)
       const callId = info.callId || String(rec.callId ?? rec.call_id ?? '').trim()
       const started = callId ? ch.toolStarts.get(callId) : undefined
@@ -1466,7 +1703,7 @@ export class DshLiveStreamService {
 
   // ==================== Internal Buffering, Coalescing & Fanout ====================
 
-  private ensureChannel(target: ResolvedWorkerStreamTarget): StreamChannelState {
+  private ensureChannel(target: { streamKey: string; workOrderId: string; actorId: string }): StreamChannelState {
     let ch = this.channels.get(target.streamKey)
     if (!ch) {
       ch = {
@@ -1838,29 +2075,62 @@ export class DshLiveStreamService {
       return
     }
 
-    const target = this.opts.resolveWorkerByStreamKey(streamKey)
-    if (!target) {
-      sendJsonResponse(res, 404, {
-        ok: false,
-        code: 'target_not_found',
-        message: '目标工单 Worker 会话不存在或已停止',
-      })
-      return
+    const parsedRoam = parseRoamStreamKey(streamKey)
+    const claims = verified.claims
+    let streamTarget: {
+      streamKey: string
+      workOrderId: string
+      actorId: string
+      running: boolean
+      roamSlot?: RoamStreamSlot
     }
 
-    // Re-verify work_order_id / actor_id / instance_id against the resolved local Worker session
-    const claims = verified.claims
-    if (
-      claims.work_order_id !== target.workOrderId
-      || (claims.actor_id && claims.actor_id !== target.actorId)
-      || (claims.instance_id && target.instanceId && claims.instance_id !== target.instanceId)
-    ) {
-      sendJsonResponse(res, 403, {
-        ok: false,
-        code: 'forbidden',
-        message: 'Token 工单或 Worker 归属与本地会话不一致',
-      })
-      return
+    if (parsedRoam) {
+      const slot = this.roamSlots.get(parsedRoam.roamId)
+      if (!slot) {
+        sendJsonResponse(res, 404, {
+          ok: false,
+          code: 'target_not_found',
+          message: '目标漫游实时流不存在或已清理',
+        })
+        return
+      }
+      streamTarget = {
+        streamKey: slot.streamKey,
+        workOrderId: slot.workOrderId,
+        actorId: slot.actorId,
+        running: slot.state === 'running',
+        roamSlot: slot,
+      }
+    } else {
+      const target = this.opts.resolveWorkerByStreamKey(streamKey)
+      if (!target) {
+        sendJsonResponse(res, 404, {
+          ok: false,
+          code: 'target_not_found',
+          message: '目标工单 Worker 会话不存在或已停止',
+        })
+        return
+      }
+      // Re-verify work_order_id / actor_id / instance_id against the resolved local Worker session
+      if (
+        claims.work_order_id !== target.workOrderId
+        || (claims.actor_id && claims.actor_id !== target.actorId)
+        || (claims.instance_id && target.instanceId && claims.instance_id !== target.instanceId)
+      ) {
+        sendJsonResponse(res, 403, {
+          ok: false,
+          code: 'forbidden',
+          message: 'Token 工单或 Worker 归属与本地会话不一致',
+        })
+        return
+      }
+      streamTarget = {
+        streamKey: target.streamKey,
+        workOrderId: target.workOrderId,
+        actorId: target.actorId,
+        running: target.running,
+      }
     }
 
     // Parse optional `after_seq` (or `Last-Event-ID`) and `replay` query params
@@ -1875,7 +2145,7 @@ export class DshLiveStreamService {
       : this.maxRingEvents
 
     const streamSessionId = String(req.headers['x-stream-session-id'] ?? claims.stream_session_id ?? '').trim()
-    const ch = this.ensureChannel(target)
+    const ch = this.ensureChannel(streamTarget)
     // Flush any pending coalesced delta into the ring so the newly opened viewer sees the freshest text cleanly
     this.flushPendingDelta(ch)
 
@@ -1934,15 +2204,15 @@ export class DshLiveStreamService {
     req.on('close', onClose)
     req.on('aborted', onClose)
 
-    // 1. Send `stream.hello` immediately (idle/standby Workers report `session_state: "idle"`)
+    // 1. Send `stream.hello` immediately (idle/standby Workers & ended roam slots report `session_state: "idle"`)
     const helloEnvelope: LiveStreamEnvelope = {
       v: 1,
       seq: ch.nextSeq,
       ts: this.nowIso(),
       type: 'stream.hello',
       source: 'worker',
-      work_order_id: target.workOrderId,
-      actor_id: target.actorId,
+      work_order_id: streamTarget.workOrderId,
+      actor_id: streamTarget.actorId,
       turn_id: ch.currentTurnId,
       replay: false,
       payload: {
@@ -1950,7 +2220,13 @@ export class DshLiveStreamService {
         provider: LIVE_STREAM_PROVIDER,
         stream_key: streamKey,
         ...(streamSessionId ? { stream_session_id: streamSessionId } : {}),
-        session_state: target.running ? 'running' : 'idle',
+        ...(streamTarget.roamSlot ? {
+          session_kind: 'roam',
+          roam_id: streamTarget.roamSlot.roamId,
+          profile_id: streamTarget.roamSlot.profileId,
+          display_name: streamTarget.roamSlot.displayName,
+        } : {}),
+        session_state: streamTarget.running ? 'running' : 'idle',
         latest_seq: ch.nextSeq,
         replayed_count: replayCandidates.length,
       },
@@ -1970,7 +2246,12 @@ export class DshLiveStreamService {
     if (!sub.closed) {
       sub.heartbeatTimer = setInterval(() => {
         if (sub.closed) return
-        const freshTarget = this.opts.resolveWorkerByStreamKey(streamKey)
+        const freshTarget = parsedRoam
+          ? (() => {
+            const s = this.roamSlots.get(parsedRoam.roamId)
+            return s ? { workOrderId: s.workOrderId, actorId: s.actorId, running: s.state === 'running' } : undefined
+          })()
+          : this.opts.resolveWorkerByStreamKey(streamKey)
         if (!freshTarget) {
           const noticeEnv: LiveStreamEnvelope = {
             v: 1,
@@ -1978,14 +2259,14 @@ export class DshLiveStreamService {
             ts: this.nowIso(),
             type: 'stream.notice',
             source: 'worker',
-            work_order_id: target.workOrderId,
-            actor_id: target.actorId,
+            work_order_id: streamTarget.workOrderId,
+            actor_id: streamTarget.actorId,
             turn_id: ch.currentTurnId,
             replay: false,
             payload: {
               level: 'info',
               code: 'target_closed',
-              message: '目标工单 Worker 已结束，流已关闭',
+              message: parsedRoam ? '目标漫游轮次已结束，流已关闭' : '目标工单 Worker 已结束，流已关闭',
             },
           }
           const nCap = enforceFrameSizeCap(noticeEnv, this.maxFrameBytes)

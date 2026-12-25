@@ -17,6 +17,7 @@ import { mkdir, rm } from 'node:fs/promises'
 import { join, relative, resolve } from 'node:path'
 import { sanitizeFolderSegment } from '../infra/environment.ts'
 import { OpsApiError, type OpsApiClient } from './client.ts'
+import type { DshLiveStreamService } from './live-stream.ts'
 import { sanitizePoolMemoryText, type WorkerPoolManager } from './worker-pool.ts'
 
 export const ROAM_PROTOCOL = 'ai-collective-memory/1.0'
@@ -114,6 +115,8 @@ export interface RoamRunnerOptions {
   readonly stateDir: string
   readonly workerPool: WorkerPoolManager
   readonly masterClient: () => OpsApiClient | undefined
+  /** Optional local `dsh-live-stream/1` service for isolated `roam:{roam_id}` workflow observation (CM-016 supplement). */
+  readonly liveStream?: Pick<DshLiveStreamService, 'registerRoamStream' | 'recordRoamNotice' | 'finishRoamStream'>
   readonly closing?: () => boolean
   readonly paused?: () => boolean
   /** Ensures/creates an isolated `roam-<roamId>` DSH session decorated strictly with read-only roam tools. */
@@ -301,6 +304,12 @@ export class RoamRunner {
     this.activeByRoamId.set(roamId, session)
     this.activeByProfileId.set(profileId, session)
     this.armSafetyTimeout(session)
+    this.opts.liveStream?.registerRoamStream({
+      roamId,
+      profileId,
+      actorId: session.actorId,
+      displayName: session.displayName,
+    })
 
     const sid = roamSessionId(roamId)
     const sessionTitle = `[漫游] ${session.displayName} (${roamId})`
@@ -378,6 +387,11 @@ export class RoamRunner {
 
     const reqId = `roam:remind:${session.roamId}:${session.remindedCount}`
     await this.opts.promptRoamSession(roamSessionId(session.roamId), reqId, reminderText, 'steer')
+    this.opts.liveStream?.recordRoamNotice(session.roamId, {
+      level: 'warn',
+      code: 'roam_remind',
+      message: `⏰ 20 分钟漫游时间到，已向漫游会话注入催稿提醒（剩余约 ${graceSec} 秒收尾）`,
+    })
     this.opts.logger?.info?.('[roam] Delivered 20m reminder #%d to %s (%s)', session.remindedCount, session.roamId, session.profileId)
     return { delivered: true }
   }
@@ -583,6 +597,11 @@ export class RoamRunner {
     if (this.activeByProfileId.get(session.profileId) === session) {
       this.activeByProfileId.delete(session.profileId)
     }
+
+    this.opts.liveStream?.finishRoamStream(roamId, {
+      reason: opts.reason,
+      emitTurnEndIfNeeded: true,
+    })
 
     const sid = roamSessionId(roamId)
     if (opts.cancelAgent) {

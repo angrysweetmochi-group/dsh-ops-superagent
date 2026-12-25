@@ -112,6 +112,17 @@ export interface SessionsHost {
   roamTools?: (roamId: string) => Tool[]
   /** Returns the allowlisted tool-name set enforced by the hard tool guard on `roam-<roamId>` (CM-016). */
   roamAllowedTools?: (roamId: string) => ReadonlySet<string>
+  /** Optional observer for real-time roaming LLM stream frames routed strictly to `roam:{roam_id}` (CM-016 supplement). */
+  onRoamAssistantStream?: (roamId: string, sessionId: string, frame: AssistantStreamFrame) => void
+  /** Optional observer for durable roaming session events routed strictly to `roam:{roam_id}` (CM-016 supplement). */
+  onRoamLiveStreamEvent?: (
+    roamId: string,
+    sessionId: string,
+    eventType: string,
+    data: Record<string, unknown> | undefined,
+  ) => void
+  /** Optional observer for roaming agent runtime errors routed strictly to `roam:{roam_id}` (CM-016 supplement). */
+  onRoamAgentError?: (roamId: string, sessionId: string, error: unknown) => void
 }
 
 /**
@@ -233,6 +244,11 @@ export class Sessions {
       if (agent.id === this.host.masterId) return
       const binding = this.bindings.get(agent)
       if (!binding) return
+      const roamId = roamIdOfSession(agent.id)
+      if (roamId) {
+        this.host.onRoamAssistantStream?.(roamId, agent.id, frame)
+        return
+      }
       const ownerTicketId = binding.subagent ? binding.parentTicketId : ticketOfSession(agent.id)
       if (!ownerTicketId) return
       this.host.onWorkerAssistantStream?.(ownerTicketId, agent.id, frame, { subagent: Boolean(binding.subagent) })
@@ -241,6 +257,11 @@ export class Sessions {
       if (agent.id === this.host.masterId) return
       const binding = this.bindings.get(agent)
       if (!binding) return
+      const roamId = roamIdOfSession(agent.id)
+      if (roamId) {
+        this.host.onRoamAgentError?.(roamId, agent.id, error)
+        return
+      }
       const ownerTicketId = binding.subagent ? binding.parentTicketId : ticketOfSession(agent.id)
       if (!ownerTicketId) return
       this.host.onWorkerAgentError?.(ownerTicketId, agent.id, error, {
@@ -254,10 +275,17 @@ export class Sessions {
       const binding = agent && agent.session === session ? this.bindings.get(agent) : undefined
       if (!agent || !binding) return
       const evType: string = event.type
-      const ownerTicketId = binding.subagent ? binding.parentTicketId : ticketOfSession(session.id)
       const data = event.data && typeof event.data === 'object' && !Array.isArray(event.data)
         ? (event.data as Record<string, unknown>)
         : undefined
+      const roamId = roamIdOfSession(session.id)
+      if (roamId) {
+        if (evType === 'turn/start' || evType === 'turn/end' || evType === 'tool/call' || evType === 'tool/result' || evType === 'assistant/message' || evType === 'llm/retry') {
+          this.host.onRoamLiveStreamEvent?.(roamId, session.id, evType, data)
+        }
+        return
+      }
+      const ownerTicketId = binding.subagent ? binding.parentTicketId : ticketOfSession(session.id)
       if (
         ownerTicketId
         && session.id !== this.host.masterId

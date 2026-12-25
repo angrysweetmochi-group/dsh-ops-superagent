@@ -38,7 +38,9 @@ import {
   LIVE_STREAM_PROVIDER_SCHEMA,
   LIVE_STREAM_SCOPE,
   LIVE_STREAM_SERVICE,
+  makeRoamStreamKey,
   makeWorkerStreamKey,
+  parseRoamStreamKey,
   parseWorkerStreamKey,
   redactLiveStreamText,
   resolveHostMachineUuid,
@@ -48,6 +50,8 @@ import {
   type ResolvedWorkerStreamTarget,
   type StreamVerifyKeyBundle,
 } from '../src/ops/live-stream.ts'
+import { RoamRunner, roamSessionId } from '../src/ops/roam.ts'
+import { WorkerPoolManager } from '../src/ops/worker-pool.ts'
 import { OpsWorkOrderController } from '../src/sources/ops.ts'
 
 function b64uJson(obj: unknown): string {
@@ -264,6 +268,7 @@ describe('CM-016 dsh-live-stream/1 (Role D SuperAgent Worker read-only SSE servi
     slowConsumerMaxQueueBytes?: number
     slowConsumerMaxBlockMs?: number
     unknownKidRefreshCooldownMs?: number
+    roamRetentionMs?: number
     nowMs?: () => number
     logger?: { info?: (msg: string, ...args: unknown[]) => void; warn?: (msg: string, ...args: unknown[]) => void }
   } = {}) {
@@ -310,6 +315,7 @@ describe('CM-016 dsh-live-stream/1 (Role D SuperAgent Worker read-only SSE servi
       slowConsumerMaxQueueBytes: overrides.slowConsumerMaxQueueBytes,
       slowConsumerMaxBlockMs: overrides.slowConsumerMaxBlockMs,
       unknownKidRefreshCooldownMs: overrides.unknownKidRefreshCooldownMs ?? 0,
+      roamRetentionMs: overrides.roamRetentionMs,
       nowMs: overrides.nowMs,
       logger: overrides.logger,
     })
@@ -1546,5 +1552,346 @@ describe('CM-016 dsh-live-stream/1 (Role D SuperAgent Worker read-only SSE servi
       { ticketId: workerTicketId, subId: subSid, state: 'idle' },
       { ticketId: workerTicketId, subId: subSid, state: 'disposed' },
     ])
+  })
+
+  it('streams isolated roam:{roam_id} workflow frames with strict redaction, cross-key denial, zero wo:* pollution, and 60s retention cleanup', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'dsh-roam-stream-'))
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }))
+    const store = new Store(join(dir, 'orchestrator.sqlite'))
+    cleanups.push(() => store.close())
+
+    const { service, keyBuf, kid, defaultStreamKey } = makeTestService({
+      deltaCoalesceMs: 25,
+      heartbeatIntervalMs: 5_000,
+      roamRetentionMs: 180,
+    })
+    const { port } = await service.start()
+
+    const workerPool = new WorkerPoolManager({
+      store,
+      stateDir: dir,
+      hostId: () => 'D-HOST-ROAM-STREAM',
+      masterClient: () => undefined,
+    })
+    const roamRunner = new RoamRunner({
+      stateDir: dir,
+      workerPool,
+      masterClient: () => undefined,
+      liveStream: service,
+      ensureRoamSession: async () => {},
+      promptRoamSession: async () => {},
+      cancelRoamSession: async () => {},
+    })
+
+    const roamId = 'roam_obs_20261225_01'
+    const roamKey = makeRoamStreamKey(roamId)
+    expect(roamKey).toBe(`roam:${roamId}`)
+    expect(parseRoamStreamKey(roamKey)).toEqual({ roamId })
+
+    // 1. Launch roam via RoamRunner -> auto-registers roam:{roam_id} slot
+    const wakeRes = await roamRunner.handleWake({
+      roam_id: roamId,
+      roam_token: 'rhtk_live_roam_secret_001',
+      profile_id: 'wpool_01',
+      agent_kind: 'worker',
+      display_name: '阿卷',
+      needs_naming: false,
+    })
+    expect(wakeRes.accepted).toBe(true)
+    expect(service.hasRoamStream(roamId)).toBe(true)
+
+    const roamPath = `${LIVE_STREAM_BASE_PATH}/sessions/${encodeURIComponent(roamKey)}/events`
+    const woPath = `${LIVE_STREAM_BASE_PATH}/sessions/${encodeURIComponent(defaultStreamKey)}/events`
+
+    const makeRoamToken = (overrides: Record<string, unknown> = {}) =>
+      signTestJwt(keyBuf, kid, makeDefaultClaims({
+        session_kind: 'roam',
+        roam_id: roamId,
+        work_order_id: `ROAM:${roamId}`,
+        actor_id: 'bot:resolver', // Matches M's real stream.authorize actor_id!
+        instance_id: '',
+        stream_key: roamKey,
+        ...overrides,
+      }))
+
+    const checkStatus = async (path: string, token?: string) => {
+      const c = new LiveSseTestClient()
+      cleanups.push(() => c.close())
+      const r = await c.connect({ port, path, token })
+      c.close()
+      return r
+    }
+
+    // 2. Strict cross-key / cross-scope / wrong-provider / missing-roam rejection
+    expect((await checkStatus(roamPath, makeRoamToken({ stream_key: 'roam:roam_other_999', roam_id: 'roam_other_999', work_order_id: 'ROAM:roam_other_999' }))).statusCode).toBe(403)
+    expect((await checkStatus(roamPath, signTestJwt(keyBuf, kid, makeDefaultClaims()))).statusCode).toBe(403)
+    expect((await checkStatus(woPath, makeRoamToken())).statusCode).toBe(403)
+    expect((await checkStatus(roamPath, makeRoamToken({ work_order_id: 'WO-OTHER-123' }))).statusCode).toBe(403)
+    expect((await checkStatus(roamPath, makeRoamToken({ provider: 'jrs-dsh' }))).statusCode).toBe(403)
+    expect((await checkStatus(`${LIVE_STREAM_BASE_PATH}/sessions/${encodeURIComponent('roam:roam_missing')}/events`, makeRoamToken({ stream_key: 'roam:roam_missing', roam_id: 'roam_missing', work_order_id: 'ROAM:roam_missing' }))).statusCode).toBe(404)
+
+    // 3. Connect BOTH a roam viewer AND a sibling work-order viewer to verify 100% physical isolation
+    const roamClient = new LiveSseTestClient()
+    cleanups.push(() => roamClient.close())
+    expect((await roamClient.connect({ port, path: roamPath, token: makeRoamToken() })).statusCode).toBe(200)
+    await roamClient.waitFor(() => roamClient.events.some(e => e.event === 'stream.hello'))
+    expect(roamClient.events[0]!.data.payload).toMatchObject({
+      session_kind: 'roam',
+      roam_id: roamId,
+      profile_id: 'wpool_01',
+      display_name: '阿卷',
+      session_state: 'running',
+    })
+
+    const woClient = new LiveSseTestClient()
+    cleanups.push(() => woClient.close())
+    expect((await woClient.connect({ port, path: woPath, token: signTestJwt(keyBuf, kid, makeDefaultClaims()) })).statusCode).toBe(200)
+    await woClient.waitFor(() => woClient.events.some(e => e.event === 'stream.hello'))
+
+    // 4. Emit full roaming workflow sequence with embedded secrets to verify redaction & coalescing
+    service.recordRoamSessionEvent(roamId, 'turn/start', { turn: 1 })
+    service.recordRoamAssistantStreamFrame(roamId, { type: 'start', turn: 1, step: 1 })
+    service.recordRoamAssistantStreamFrame(roamId, {
+      type: 'chunk',
+      turn: 1,
+      step: 1,
+      chunk: { type: 'reasoning-delta', index: 0, text: '先看看茶水间话题，' },
+    })
+    service.recordRoamAssistantStreamFrame(roamId, {
+      type: 'chunk',
+      turn: 1,
+      step: 1,
+      chunk: { type: 'reasoning-delta', index: 0, text: '绝不泄露 rhtk_live_roam_secret_001 和 mltk_lease_secret_888' },
+    })
+    service.recordRoamSessionEvent(roamId, 'tool/call', {
+      callId: 'roam_call_1',
+      name: 'roam_get_context',
+      arguments: {
+        roam_id: roamId,
+        roam_token: 'rhtk_live_roam_secret_001',
+        model_lease: { lease_id: 'ml_roam_01', lease_token: 'mltk_lease_secret_888' },
+      },
+    })
+    service.recordRoamSessionEvent(roamId, 'tool/result', {
+      callId: 'roam_call_1',
+      message: {
+        toolCallId: 'roam_call_1',
+        toolName: 'roam_get_context',
+        content: [{ type: 'text', text: '{"ok":true,"lease_token":"mltk_nested_leak","opsbot":"opsbot_secret_555"}' }],
+      },
+    })
+    service.recordRoamAssistantStreamFrame(roamId, {
+      type: 'chunk',
+      turn: 1,
+      step: 2,
+      chunk: { type: 'text-delta', index: 0, text: '准备去留言板发一条轻松的随想～' },
+    })
+    await roamRunner.handleBulletinPosted(roamId, { contentMd: '大家好，今天茶水间很热闹！', moodTag: '茶水间' })
+
+    await roamClient.waitFor(() => roamClient.events.some(e => e.event === 'turn.end'))
+    const roamEventTypes = roamClient.events.map(e => e.event)
+    expect(roamEventTypes).toEqual(expect.arrayContaining([
+      'stream.hello',
+      'turn.start',
+      'thinking.delta',
+      'tool.start',
+      'tool.end',
+      'text.delta',
+      'turn.end',
+    ]))
+    // Rapid reasoning deltas coalesced into a single thinking.delta frame
+    expect(roamClient.events.filter(e => e.event === 'thinking.delta')).toHaveLength(1)
+
+    // Mandatory redaction verified across ALL roaming frames
+    const allRoamRaw = roamClient.events.map(e => e.rawData).join('\n')
+    expect(allRoamRaw).not.toContain('rhtk_live_roam_secret_001')
+    expect(allRoamRaw).not.toContain('mltk_lease_secret_888')
+    expect(allRoamRaw).not.toContain('ml_roam_01')
+    expect(allRoamRaw).not.toContain('mltk_nested_leak')
+    expect(allRoamRaw).not.toContain('opsbot_secret_555')
+
+    // Zero cross-pollution into sibling work-order stream!
+    expect(woClient.events.map(e => e.event)).toEqual(['stream.hello'])
+
+    // 5. Late viewer connecting DURING retention window receives tail replay including turn.end
+    const tailClient = new LiveSseTestClient()
+    cleanups.push(() => tailClient.close())
+    expect((await tailClient.connect({ port, path: roamPath, token: makeRoamToken() })).statusCode).toBe(200)
+    await tailClient.waitFor(() => tailClient.events.some(e => e.event === 'turn.end'))
+    expect(tailClient.events[0]!.data.payload.session_state).toBe('idle')
+    expect(tailClient.events.find(e => e.event === 'turn.end')!.data.replay).toBe(true)
+
+    // 6. After retention window expires, slot is destroyed cleanly -> lingering viewers closed & new requests 404
+    await waitUntil(() => !service.hasRoamStream(roamId) && roamClient.closed && tailClient.closed, 1500)
+    expect(service.ringSnapshot(roamKey)).toEqual([])
+    expect((await checkStatus(roamPath, makeRoamToken())).statusCode).toBe(404)
+  })
+
+  it('routes roam-<roamId> events in Sessions strictly to roam hooks without touching Worker hooks', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'dsh-roam-sess-hook-'))
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }))
+    const store = new Store(join(dir, 'orchestrator.sqlite'))
+    cleanups.push(() => store.close())
+
+    const handlers = new Map<string, Array<(...args: any[]) => unknown>>()
+    const emit = async (event: string, ...args: unknown[]) => {
+      for (const fn of handlers.get(event) ?? []) await fn(...args)
+    }
+    const agentMap = new Map<string, any>()
+    const fakeCtx: any = {
+      on: (event: string, fn: (...args: any[]) => unknown) => {
+        const arr = handlers.get(event) ?? []
+        arr.push(fn)
+        handlers.set(event, arr)
+        return () => {}
+      },
+      inject: () => {},
+      get: () => undefined,
+      agents: { get: (id: string) => agentMap.get(id), list: () => [...agentMap.values()] },
+      logger: { info: () => {}, warn: () => {} },
+    }
+
+    const roamEvents: string[] = []
+    const workerEvents: string[] = []
+    const roamId = 'roam_hook_iso_1'
+    const rSid = roamSessionId(roamId)
+
+    const sessions = new Sessions({
+      context: fakeCtx,
+      store,
+      prompts: {
+        current: () => ({ revision: 1, config: { skills: {} } } as never),
+        version: () => ({ revision: 1, config: { skills: {} } } as never),
+        compose: () => 'prompt',
+        skills: () => [],
+      },
+      effects: { enqueue: () => {}, handle: () => {}, idle: async () => {}, pending: () => false },
+      health: { set: () => {} } as never,
+      masterId: 'orchestrator-master',
+      lifetime: new AbortController().signal,
+      closing: () => false,
+      environment: () => [],
+      tools: () => [],
+      hasActiveRoam: id => id === roamId,
+      roamPrompt: () => 'roam-prompt',
+      roamTools: () => [],
+      onWorkerAssistantStream: () => { workerEvents.push('stream') },
+      onWorkerLiveStreamEvent: () => { workerEvents.push('event') },
+      onWorkerAgentError: () => { workerEvents.push('error') },
+      onRoamAssistantStream: id => { roamEvents.push(`stream:${id}`) },
+      onRoamLiveStreamEvent: (id, _sid, type) => { roamEvents.push(`event:${id}:${type}`) },
+      onRoamAgentError: id => { roamEvents.push(`error:${id}`) },
+    })
+    sessions.install()
+
+    const roamAgent = {
+      id: rSid,
+      status: 'running',
+      session: { id: rSid, header: { id: rSid, agentPreset: 'standard' }, snapshotEvents: () => [] },
+      ctx: {
+        systemPrompt: { section: () => () => {} },
+        inject: () => ({ dispose: async () => {}, await: async () => {} }),
+        tools: { get: () => undefined, getAll: () => [], restrict: () => () => {}, guard: () => () => {}, register: () => () => {} },
+        on: () => () => {},
+      },
+    }
+    agentMap.set(rSid, roamAgent)
+
+    await emit('agent/created', { agent: roamAgent })
+    await emit('agent/assistant-stream', { agent: roamAgent, frame: { type: 'chunk', chunk: { type: 'reasoning-delta', text: 'hi' } } })
+    await emit('session/event', roamAgent.session, { type: 'tool/call', seq: 1, time: Date.now(), data: { callId: 'c1', name: 'roam_get_context' } })
+    await emit('agent/error', { agent: roamAgent, turn: 1, step: 1, error: new Error('roam err') })
+
+    expect(workerEvents).toEqual([])
+    expect(roamEvents).toEqual([
+      `stream:${roamId}`,
+      `event:${roamId}:tool/call`,
+      `error:${roamId}`,
+    ])
+  })
+
+  it('passes real Python T stream_grant.py <-> Node.js D end-to-end HTTP SSE interop for roam:{roam_id}', async () => {
+    const tRepoDir = resolve(process.cwd(), '..', 'personal-assistant')
+    const streamGrantPy = join(tRepoDir, 'agent_hub', 'stream_grant.py')
+    if (!existsSync(streamGrantPy)) return
+
+    const pyScript = [
+      'import base64, json, sys, time',
+      `sys.path.insert(0, ${JSON.stringify(tRepoDir)})`,
+      'from agent_hub.stream_grant import make_roam_stream_key, derive_host_stream_key, sign_stream_grant_jwt, STREAM_PROTOCOL, STREAM_SCOPE, PROVIDER_WORKER',
+      'master = b"roam-interop-master-secret-32b!!"',
+      'env_scope = "prod"',
+      'host_uuid = "d-host-roam-interop-01"',
+      'roam_id = "roam_py_interop_01"',
+      'kid = "sk_roam_01"',
+      'stream_key = make_roam_stream_key(roam_id)',
+      'other_key = make_roam_stream_key("roam_other_99")',
+      'host_key = derive_host_stream_key(master, env_scope=env_scope, provider=PROVIDER_WORKER, host_machine_uuid=host_uuid, kid=kid)',
+      'now = int(time.time())',
+      'valid_claims = {',
+      '  "v": 1, "iss": "agent-center", "aud": STREAM_PROTOCOL, "env_scope": env_scope,',
+      '  "scope": STREAM_SCOPE, "jti": "stg_roam_py_1", "iat": now, "exp": now + 300,',
+      '  "session_kind": "roam", "roam_id": roam_id, "profile_id": "wpool_01",',
+      '  "provider": PROVIDER_WORKER, "target_kind": "worker", "host_machine_uuid": host_uuid,',
+      '  "work_order_id": f"ROAM:{roam_id}", "actor_id": "bot:resolver", "agent_id": "ag_ctrl",',
+      '  "instance_id": "", "run_id": roam_id, "stream_key": stream_key,',
+      '  "viewer_role": "admin", "stream_session_id": "st_roam_py_01",',
+      '}',
+      'other_claims = dict(valid_claims, roam_id="roam_other_99", work_order_id="ROAM:roam_other_99", stream_key=other_key)',
+      'out = {',
+      '  "stream_key": stream_key,',
+      '  "bundle": {',
+      '    "ok": True, "schema": "dsh-stream-verify-keys/1", "protocol": STREAM_PROTOCOL,',
+      '    "alg": "HS256", "env_scope": env_scope, "provider": PROVIDER_WORKER,',
+      '    "host_machine_uuid": host_uuid, "active_kid": kid,',
+      '    "keys": [{"kid": kid, "kty": "oct", "alg": "HS256", "k": base64.urlsafe_b64encode(host_key).decode("ascii").rstrip("=")}],',
+      '    "clock_skew_sec": 30,',
+      '  },',
+      '  "valid_token": sign_stream_grant_jwt(host_key, kid=kid, claims=valid_claims),',
+      '  "other_roam_token": sign_stream_grant_jwt(host_key, kid=kid, claims=other_claims),',
+      '}',
+      'print(json.dumps(out))',
+    ].join('\n')
+
+    const pyData = JSON.parse(execFileSync('python', ['-c', pyScript], { encoding: 'utf8', timeout: 15_000 }).trim()) as {
+      stream_key: string
+      bundle: StreamVerifyKeyBundle
+      valid_token: string
+      other_roam_token: string
+    }
+    expect(pyData.stream_key).toBe(makeRoamStreamKey('roam_py_interop_01'))
+
+    const service = new DshLiveStreamService({
+      resolveWorkerByStreamKey: () => undefined,
+      resolveWorkerByTicketId: () => undefined,
+      envScope: () => 'prod',
+      hostMachineUuid: 'd-host-roam-interop-01',
+      skipProviderFile: true,
+      allowLoopbackIdentityProbe: false,
+      deltaCoalesceMs: 0,
+    })
+    cleanups.push(() => service.stop())
+    expect(service.applyVerifyKeyBundle(pyData.bundle)).toBe(true)
+    const { port } = await service.start()
+
+    service.registerRoamStream({ roamId: 'roam_py_interop_01', profileId: 'wpool_01', displayName: '小墨' })
+    const path = `${LIVE_STREAM_BASE_PATH}/sessions/${encodeURIComponent(pyData.stream_key)}/events`
+
+    const okClient = new LiveSseTestClient()
+    cleanups.push(() => okClient.close())
+    expect((await okClient.connect({ port, path, token: pyData.valid_token })).statusCode).toBe(200)
+    await okClient.waitFor(() => okClient.events.some(e => e.event === 'stream.hello'))
+    service.recordRoamAssistantStreamFrame('roam_py_interop_01', {
+      type: 'chunk',
+      turn: 1,
+      step: 1,
+      chunk: { type: 'reasoning-delta', index: 0, text: 'T->D 漫游流跨语言互通成功' },
+    })
+    await okClient.waitFor(() => okClient.events.some(e => e.event === 'thinking.delta'))
+    expect(okClient.events.find(e => e.event === 'thinking.delta')!.data.payload.delta).toBe('T->D 漫游流跨语言互通成功')
+
+    const crossRoamClient = new LiveSseTestClient()
+    expect((await crossRoamClient.connect({ port, path, token: pyData.other_roam_token })).statusCode).toBe(403)
+    crossRoamClient.close()
   })
 })

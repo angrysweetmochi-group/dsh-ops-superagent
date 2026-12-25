@@ -244,6 +244,7 @@ export class Runtime extends Service implements SourceHost {
         stateDir: machine.stateDir,
         workerPool,
         masterClient: () => this.opsClient(),
+        liveStream,
         closing: () => this.closing(),
         paused: () => this.paused(),
         ensureRoamSession: async (sessionId, cwd, title) => {
@@ -382,6 +383,22 @@ export class Runtime extends Service implements SourceHost {
         roamPrompt: roamId => roamRunner.buildRoamSystemPrompt(roamId),
         roamTools: roamId => roamSessionTools(roamRunner, roamId),
         roamAllowedTools: roamId => roamRunner.allowedToolsFor(roamId),
+        onRoamAssistantStream: (roamId, _sessionId, frame) => {
+          liveStream.recordRoamAssistantStreamFrame(
+            roamId,
+            frame as unknown as { type: string; turn?: number; step?: number; chunk?: Record<string, unknown> },
+          )
+        },
+        onRoamLiveStreamEvent: (roamId, _sessionId, eventType, data) => {
+          liveStream.recordRoamSessionEvent(roamId, eventType, data)
+        },
+        onRoamAgentError: (roamId, _sessionId, error) => {
+          liveStream.recordRoamNotice(roamId, {
+            level: 'error',
+            code: 'roam_agent_error',
+            message: error instanceof Error ? error.message : String(error ?? '漫游轮次执行异常'),
+          })
+        },
       })
       const policyChanged: EngineForSettings['policyChanged'] = (from, to, eff) => { this.engine.policyChanged(from, to, eff) }
       this.settings = new Settings({
