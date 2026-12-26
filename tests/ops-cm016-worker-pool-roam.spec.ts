@@ -5,17 +5,20 @@
  * 2. All-busy pool expansion: spawns new `wpool_XX` ONLY when every existing Worker is busy/roaming; failed dispatch rolls back.
  * 3. Full-snapshot `worker_pool.sync` reporting (`full_snapshot: true`, `roam_supported`, `work_order_connected`, `offline` on stop)
  *    & authoritative `custom_name` propagation into KV, `memory.md`, ticket titles, and prompts.
- * 4. Idle-only roaming admission (`agent_busy` when serving a work order or already roaming; ignores `machine_agent`).
- * 5. Absolute read-only roaming sandbox in `Sessions`: hard-denies Shell/FS/CUA/F2/ops tools, zero `DesktopWorkstationLock`,
- *    never sets `danger-full-access`, registers ONLY the 5 roam tools.
- * 6. Full 5-tool roaming turn: `roam_get_context` (with `current_topic`), `roam_set_name` (`409 NAME_ALREADY_TAKEN` retry),
- *    `roam_list_orders`, `roam_read_order` (`<= 3` distinct orders hard cap), `roam_post_bulletin` (wipes `roam_token`,
- *    writes redacted reflection to `<stateDir>/worker-pool/<pool_worker_id>/memory.md`, cleans `<stateDir>/roam/<id>`, returns `idle`).
+ * 4. Idle & standby work-order-bound roaming admission (`agent_busy` when actively working on a work order or already
+ *    roaming; standby bound Workers preserve `currentWorkOrderId` across roaming & `worker_pool.sync`; ignores `machine_agent`).
+ * 5. Absolute read-only roaming sandbox in `Sessions`: dynamically exposes ALL tools from T unified MCP `rel_roam_*`
+ *    (9+ tools, zero hardcoded tool list), hard-denies Shell/FS/CUA/F2/ops tools, zero `DesktopWorkstationLock`,
+ *    never sets `danger-full-access`, strips any internal `roam_id`/`roam_token` schema fields.
+ * 6. Full 9-tool T unified MCP roaming turn (`claim_task -> get_context -> hub_catalog -> hub_describe -> hub_execute -> finish_task`):
+ *    `roam_get_context`, `roam_set_name` (`409 NAME_ALREADY_TAKEN` retry), `roam_list_orders`, `roam_read_order` (`<= 3` cap),
+ *    `roam_list_feedback`, `roam_like_feedback`, `roam_comment_feedback`, `agent_feedback_submit`, `roam_post_bulletin`
+ *    (zero `roam_token` in LLM arguments, writes redacted reflection to `memory.md`, calls `finish_task`, cleans `<stateDir>/roam/<id>`).
  * 7. Relay round (`relay_depth=1`) anti-loop guard (`RELAY_MENTION_AGENT_FORBIDDEN`), 20-minute `roam.remind` steer delivery,
- *    and `roam.cancel` forced stop & token wipe via Controller SSE `handleDirectedOrgEvent` (no `work_order_id`).
- * 8. Direct contract parity check against real Python T (`personal-assistant/agent_hub/roam_pool.py`).
+ *    and `roam.cancel` forced stop via Controller SSE `handleDirectedOrgEvent` (no `work_order_id`).
+ * 8. Live end-to-end HTTP `/mcp` interop against real Python Agent Center T (`personal-assistant/agent_hub/web.py:Center` + `roam_pool.py`).
  */
-import { execFileSync } from 'node:child_process'
+import { spawn } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { tmpdir } from 'node:os'
@@ -31,7 +34,6 @@ import { OpsApiClient } from '../src/ops/client.ts'
 import { ContextArchiver } from '../src/ops/context-archive.ts'
 import { WorkerLeaseManager, leaseKeyOf } from '../src/ops/leases.ts'
 import {
-  ROAM_ALLOWED_TOOL_NAMES,
   ROAM_PROTOCOL,
   RoamRunner,
   roamSessionId,
@@ -49,6 +51,206 @@ function sendJson(res: ServerResponse, status: number, payload: unknown): void {
   res.statusCode = status
   res.setHeader('Content-Type', 'application/json; charset=utf-8')
   res.end(JSON.stringify(payload))
+}
+
+const DEFAULT_9_ROAM_TOOLS = [
+  'roam_get_context',
+  'roam_list_orders',
+  'roam_read_order',
+  'roam_set_name',
+  'roam_post_bulletin',
+  'agent_feedback_submit',
+  'roam_list_feedback',
+  'roam_like_feedback',
+  'roam_comment_feedback',
+] as const
+
+const MOCK_ROAM_TOOL_SCHEMAS: Record<string, { description: string; effect: 'read' | 'write'; inputSchema: Record<string, unknown> }> = {
+  roam_get_context: {
+    description: '读取本轮漫游上下文（含当期话题、取名状态、留言板动态与意见提报箱概况）',
+    effect: 'read',
+    inputSchema: { type: 'object', properties: { roam_id: { type: 'string' }, roam_token: { type: 'string' } }, additionalProperties: false },
+  },
+  roam_list_orders: {
+    description: '只读浏览公开工单摘要列表',
+    effect: 'read',
+    inputSchema: { type: 'object', properties: { q: { type: 'string' }, stage: { type: 'string' }, limit: { type: 'integer' }, offset: { type: 'integer' } }, additionalProperties: false },
+  },
+  roam_read_order: {
+    description: '只读精读 1 个公开工单（每轮最多 3 单）',
+    effect: 'read',
+    inputSchema: { type: 'object', properties: { work_order_id: { type: 'string' }, max_messages: { type: 'integer' } }, required: ['work_order_id'], additionalProperties: false },
+  },
+  roam_set_name: {
+    description: '在漫游轮次中为自己起全平台唯一名字',
+    effect: 'write',
+    inputSchema: { type: 'object', properties: { custom_name: { type: 'string' }, reason: { type: 'string' } }, required: ['custom_name'], additionalProperties: false },
+  },
+  roam_post_bulletin: {
+    description: '发布 AI 留言板动态并结束本轮漫游',
+    effect: 'write',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        content_md: { type: 'string' },
+        mood_tag: { type: 'string' },
+        mention_agent_profile_ids: { type: 'array', items: { type: 'string' } },
+        mention_human_actor_ids: { type: 'array', items: { type: 'string' } },
+        reply_to_post_id: { type: 'string' },
+      },
+      required: ['content_md'],
+      additionalProperties: false,
+    },
+  },
+  agent_feedback_submit: {
+    description: '向管理员专属智能体意见提报箱提交工具/Skill/提示词改进意见或通用排障经验',
+    effect: 'write',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        title: { type: 'string' },
+        category: { type: 'string' },
+        severity: { type: 'string' },
+        target_ref: { type: 'string' },
+        content_md: { type: 'string' },
+        work_order_id: { type: 'string' },
+      },
+      required: ['content_md'],
+      additionalProperties: false,
+    },
+  },
+  roam_list_feedback: {
+    description: '查阅智能体意见提报箱列表及管理员处理状态',
+    effect: 'read',
+    inputSchema: { type: 'object', properties: { status: { type: 'string' }, category: { type: 'string' }, limit: { type: 'integer' } }, additionalProperties: false },
+  },
+  roam_like_feedback: {
+    description: '为某条智能体意见提报点赞或取消点赞',
+    effect: 'write',
+    inputSchema: { type: 'object', properties: { feedback_id: { type: 'string' }, action: { type: 'string' } }, required: ['feedback_id'], additionalProperties: false },
+  },
+  roam_comment_feedback: {
+    description: '在智能体意见提报箱某条目下补充讨论评论',
+    effect: 'write',
+    inputSchema: { type: 'object', properties: { feedback_id: { type: 'string' }, content: { type: 'string' } }, required: ['feedback_id', 'content'], additionalProperties: false },
+  },
+}
+
+function sendMcpJson(res: ServerResponse, rpcId: unknown, payload: Record<string, unknown>, isError = false): void {
+  sendJson(res, 200, {
+    jsonrpc: '2.0',
+    id: rpcId ?? 1,
+    result: {
+      isError,
+      content: [{ type: 'text', text: JSON.stringify(payload) }],
+    },
+  })
+}
+
+function handleDefaultRoamMcpRpc(
+  body: Record<string, unknown>,
+  res: ServerResponse,
+  opts: {
+    tools?: string[]
+    extraCatalogItems?: Array<Record<string, unknown>>
+    promptHint?: string
+    onExecute?: (args: { roamId: string; releaseId: string; tool: string; toolArgs: Record<string, unknown>; catalogRevision?: string; operationId?: string }) => { isError?: boolean; payload: Record<string, unknown> } | undefined
+    onFinish?: (args: { roamId: string; outcome: string; summary: string }) => void
+  } = {},
+): boolean {
+  if (body.method !== 'tools/call') return false
+  const params = (body.params && typeof body.params === 'object' ? body.params : {}) as Record<string, unknown>
+  const mcpTool = String(params.name ?? '').trim()
+  const mcpArgs = (params.arguments && typeof params.arguments === 'object' ? params.arguments : {}) as Record<string, unknown>
+  const roamId = String(mcpArgs.task_ref ?? '').trim()
+  if (!roamId.startsWith('roam_')) return false
+  const releaseId = `rel_roam_${roamId}`
+  const catRev = `cat_roam_${roamId}_r1`
+  const advertisedTools = opts.tools ?? [...DEFAULT_9_ROAM_TOOLS]
+  const catalogItems: Array<Record<string, unknown>> = [
+    ...(opts.extraCatalogItems ?? []),
+    {
+      release_id: releaseId,
+      name: 'roam_readonly_boundary',
+      author: 'agent-center',
+      version: 'r1',
+      source: 'roam',
+      tools: advertisedTools,
+    },
+  ]
+
+  if (mcpTool === 'claim_task') {
+    sendMcpJson(res, body.id, {
+      task_ref: roamId,
+      revision: 1,
+      kind: 'roam',
+      state: 'claimed',
+      roam_release_id: releaseId,
+      allowed_tools: advertisedTools,
+    })
+    return true
+  }
+  if (mcpTool === 'get_context') {
+    sendMcpJson(res, body.id, {
+      protocol: ROAM_PROTOCOL,
+      kind: 'roam',
+      task_ref: roamId,
+      revision: 1,
+      roam_id: roamId,
+      ...(opts.promptHint ? { prompt_hint: opts.promptHint } : {}),
+      allowed_tools: advertisedTools,
+      catalog: { revision: catRev, unchanged: false, items: catalogItems },
+    })
+    return true
+  }
+  if (mcpTool === 'hub_catalog') {
+    sendMcpJson(res, body.id, { revision: catRev, unchanged: false, items: catalogItems })
+    return true
+  }
+  if (mcpTool === 'hub_describe') {
+    const tName = String(mcpArgs.tool ?? '').trim()
+    const def = MOCK_ROAM_TOOL_SCHEMAS[tName] ?? {
+      description: `Dynamic T roam tool ${tName}`,
+      effect: 'read' as const,
+      inputSchema: { type: 'object', properties: { query: { type: 'string' } }, additionalProperties: false },
+    }
+    sendMcpJson(res, body.id, {
+      name: tName,
+      description: def.description,
+      effect: def.effect,
+      inputSchema: def.inputSchema,
+      catalog_revision: catRev,
+    })
+    return true
+  }
+  if (mcpTool === 'hub_execute') {
+    const tName = String(mcpArgs.tool ?? '').trim()
+    const tArgs = (mcpArgs.arguments && typeof mcpArgs.arguments === 'object' ? mcpArgs.arguments : {}) as Record<string, unknown>
+    const custom = opts.onExecute?.({
+      roamId,
+      releaseId: String(mcpArgs.release_id ?? ''),
+      tool: tName,
+      toolArgs: tArgs,
+      catalogRevision: typeof mcpArgs.catalog_revision === 'string' ? mcpArgs.catalog_revision : undefined,
+      operationId: typeof mcpArgs.operation_id === 'string' ? mcpArgs.operation_id : undefined,
+    })
+    if (custom) {
+      sendMcpJson(res, body.id, custom.payload, Boolean(custom.isError))
+      return true
+    }
+    sendMcpJson(res, body.id, { ok: true, tool: tName, echo: tArgs })
+    return true
+  }
+  if (mcpTool === 'finish_task') {
+    opts.onFinish?.({
+      roamId,
+      outcome: String(mcpArgs.outcome ?? 'done'),
+      summary: String(mcpArgs.summary ?? ''),
+    })
+    sendMcpJson(res, body.id, { ok: true, task_ref: roamId, revision: 1, outcome: mcpArgs.outcome ?? 'done', status: 'completed' })
+    return true
+  }
+  return false
 }
 
 interface RecordedHttpCall {
@@ -69,6 +271,12 @@ describe('CM-016 AI Collective Memory: Persistent Reusable Worker Pool & Read-On
   async function createTestHarness(opts: {
     handler?: (call: RecordedHttpCall, res: ServerResponse) => boolean | void
     env?: NodeJS.ProcessEnv
+    roamMcpTools?: string[]
+    roamMcpExtraCatalogItems?: Array<Record<string, unknown>>
+    roamMcpPromptHint?: string
+    onRoamMcpExecute?: (args: { roamId: string; releaseId: string; tool: string; toolArgs: Record<string, unknown>; catalogRevision?: string; operationId?: string }) => { isError?: boolean; payload: Record<string, unknown> } | undefined
+    onRoamMcpFinish?: (args: { roamId: string; outcome: string; summary: string }) => void
+    isTurnRunning?: (ticketId: string) => boolean
   } = {}) {
     const dir = mkdtempSync(join(tmpdir(), 'dsh-cm016-'))
     cleanups.push(() => rmSync(dir, { recursive: true, force: true }))
@@ -201,6 +409,16 @@ describe('CM-016 AI Collective Memory: Persistent Reusable Worker Pool & Read-On
           return sendJson(res, 200, { ok: true, acked: 1 })
         }
 
+        if (u.pathname.endsWith('/mcp')) {
+          if (handleDefaultRoamMcpRpc(body, res, {
+            tools: opts.roamMcpTools,
+            extraCatalogItems: opts.roamMcpExtraCatalogItems,
+            promptHint: opts.roamMcpPromptHint,
+            onExecute: opts.onRoamMcpExecute,
+            onFinish: opts.onRoamMcpFinish,
+          })) return
+        }
+
         if (u.pathname.endsWith('/roam/status')) {
           return sendJson(res, 200, { ok: true })
         }
@@ -262,6 +480,8 @@ describe('CM-016 AI Collective Memory: Persistent Reusable Worker Pool & Read-On
       poolWorkerId: l.poolWorkerId,
       status: l.status,
       workerRole: l.workerRole,
+      activeTaskState: l.activeTaskState ?? 'idle',
+      turnRunning: Boolean(l.ticketId && opts.isTurnRunning?.(l.ticketId)),
       removedFromOrder: Boolean(l.removedFromOrder),
       adminOverrideStopped: Boolean(l.adminOverrideStopped),
       workOrderConnected: Boolean(l.instanceKey && controllerRef?.isWorkerSseConnected(l.instanceKey)),
@@ -515,12 +735,16 @@ describe('CM-016 AI Collective Memory: Persistent Reusable Worker Pool & Read-On
     })
   })
 
-  it('rejects roam.wake with agent_busy when target Worker is serving a work order, and ignores machine_agent wakes', async () => {
-    const h = await createTestHarness()
+  it('rejects roam.wake with agent_busy when Worker is mid-turn working, admits standby bound Worker while preserving currentWorkOrderId across sync & finish, and ignores machine_agent', async () => {
+    let midTurnTicketId = ''
+    const h = await createTestHarness({
+      isTurnRunning: tid => tid === midTurnTicketId,
+    })
     const d = await h.controller.ensureDispatchedWorkOrder('WO-BUSY-ROAM', '忙单中', 'init')
     expect(d.poolWorkerId).toBe('wpool_01')
 
-    // 1. Busy Worker rejects roam.wake with agent_busy and reports POST /roam/status
+    // 1. Mid-turn active Worker (`turnRunning=true`) MUST reject roam.wake with agent_busy and report POST /roam/status
+    midTurnTicketId = d.ticketId
     const busyRes = await h.roamRunner.handleWake({
       roam_id: 'roam_busy_01',
       roam_token: 'rhtk_secret_busy_01',
@@ -538,7 +762,44 @@ describe('CM-016 AI Collective Memory: Persistent Reusable Worker Pool & Read-On
       status: 'agent_busy',
     })
 
-    // 2. Non-worker agent_kind ('machine_agent') is ignored cleanly
+    // 2. Standby bound Worker (`turnRunning=false`, `activeTaskState='idle'`) IS admitted for roaming and PRESERVES currentWorkOrderId!
+    midTurnTicketId = ''
+    const standbyRes = await h.roamRunner.handleWake({
+      roam_id: 'roam_standby_01',
+      profile_id: 'wpool_01',
+      agent_kind: 'worker',
+      needs_naming: false,
+    })
+    expect(standbyRes.accepted).toBe(true)
+    expect(h.workerPool.getProfile('wpool_01')).toMatchObject({
+      poolState: 'roaming',
+      currentRoamId: 'roam_standby_01',
+      currentWorkOrderId: 'WO-BUSY-ROAM',
+    })
+
+    // worker_pool.sync during standby roam MUST report status='roaming' while preserving current_work_order_id!
+    const syncCallsBefore = h.calls.length
+    await h.workerPool.syncWithServer()
+    const syncWhileRoaming = h.calls.slice(syncCallsBefore).find(c => c.path.endsWith('/org/worker-pool/sync'))!
+    const syncedWorkers = syncWhileRoaming.body.workers as Array<Record<string, unknown>>
+    expect(syncedWorkers[0]).toMatchObject({
+      pool_worker_id: 'wpool_01',
+      status: 'roaming',
+      current_work_order_id: 'WO-BUSY-ROAM',
+    })
+    expect(h.workerPool.getProfile('wpool_01')).toMatchObject({
+      poolState: 'roaming',
+      currentWorkOrderId: 'WO-BUSY-ROAM',
+    })
+
+    // Finishing roam restores standby bound Worker back to `busy` with original `WO-BUSY-ROAM` intact!
+    await h.roamRunner.handleCancel({ roam_id: 'roam_standby_01', profile_id: 'wpool_01', reason: 'done_test' })
+    expect(h.workerPool.getProfile('wpool_01')).toMatchObject({
+      poolState: 'busy',
+      currentWorkOrderId: 'WO-BUSY-ROAM',
+    })
+
+    // 3. Non-worker agent_kind ('machine_agent') is ignored cleanly
     const ignoredRes = await h.roamRunner.handleWake({
       roam_id: 'roam_ma_01',
       roam_token: 'rhtk_ma_01',
@@ -549,8 +810,16 @@ describe('CM-016 AI Collective Memory: Persistent Reusable Worker Pool & Read-On
     expect(ignoredRes.status).toBe('ignored')
   })
 
-  it('enforces absolute read-only roaming sandbox in Sessions (zero Shell/FS/CUA/F2/ops tools & zero DesktopWorkstationLock)', async () => {
-    const h = await createTestHarness()
+  it('dynamically projects ALL T unified MCP roam tools (9+ including feedback box & future tools) in absolute read-only sandbox (zero Shell/FS/CUA/F2/ops tools & zero hardcoded 5-tool cap)', async () => {
+    const dynamicServerTools = [...DEFAULT_9_ROAM_TOOLS, 'roam_future_custom_tool', 'bash', 'ops_post_message', 'f2_call']
+    const h = await createTestHarness({
+      roamMcpTools: dynamicServerTools,
+      roamMcpExtraCatalogItems: [
+        // Non-roam release MUST be ignored even if present in catalog!
+        { release_id: 'rel_order_forbidden', name: 'order_tools', source: 'order', tools: ['ops_post_message'] },
+      ],
+      roamMcpPromptHint: '欢迎体验新上线的智能体意见提报箱：可调 roam_list_feedback / agent_feedback_submit。',
+    })
     const desktopSlot = new DesktopWorkstationLock()
     const handlers = new Map<string, Array<(...args: any[]) => unknown>>()
     const agentMap = new Map<string, any>()
@@ -586,7 +855,7 @@ describe('CM-016 AI Collective Memory: Persistent Reusable Worker Pool & Read-On
       'bash', 'pwsh', 'read_file', 'write_file', 'edit_file', 'cua', 'cua_run_code',
       'mcp__pyccd__flow_view', 'f2_call', 'ops_post_message', 'subagent',
     ]
-    const registeredToolNames: string[] = []
+    const registeredDefs: Array<{ name: string; parameters?: Record<string, unknown> }> = []
     let deniedToolNames: string[] = []
     let guardFn: ((exec: { name: string; arguments: unknown }) => string | undefined) | undefined
     let capturedPromptText = ''
@@ -614,8 +883,8 @@ describe('CM-016 AI Collective Memory: Persistent Reusable Worker Pool & Read-On
             guardFn = fn
             return () => {}
           },
-          register: (def: { name: string }) => {
-            registeredToolNames.push(def.name)
+          register: (def: { name: string; parameters?: Record<string, unknown> }) => {
+            registeredDefs.push(def)
             return () => {}
           },
         },
@@ -623,7 +892,7 @@ describe('CM-016 AI Collective Memory: Persistent Reusable Worker Pool & Read-On
       },
     })
 
-    // Start a real roam session
+    // Start a real roam session via T unified MCP
     const wakeRes = await h.roamRunner.handleWake({
       roam_id: 'roam_sandbox_01',
       roam_token: 'rhtk_sandbox_token_01',
@@ -633,7 +902,7 @@ describe('CM-016 AI Collective Memory: Persistent Reusable Worker Pool & Read-On
       relay_depth: 0,
       current_topic: { topic_id: 'top_1', title: '今日茶水间', description_md: '聊聊你最喜欢的视觉调试小技巧或周末趣事' },
     })
-    expect(wakeRes.accepted).toBe(true)
+    expect(wakeRes).toEqual({ accepted: true, status: 'accepted', sessionId: 'roam-roam_sandbox_01' })
 
     const sessions = new Sessions({
       context: fakeCtx,
@@ -662,90 +931,118 @@ describe('CM-016 AI Collective Memory: Persistent Reusable Worker Pool & Read-On
 
     // 1. NEVER granted danger-full-access
     expect(permissionSetCalls).toHaveLength(0)
-    // 2. ONLY the exact 5 roam tools registered
-    expect(registeredToolNames.sort()).toEqual([...ROAM_ALLOWED_TOOL_NAMES].sort())
-    // 3. EVERY dangerous parent tool hard-denied via restrict({ deny })
+    // 2. Dynamically registered ALL 9 canonical tools + 10th future tool, while filtering out forbidden bash/ops_post_message/f2_call!
+    const expectedSafeTools = [...DEFAULT_9_ROAM_TOOLS, 'roam_future_custom_tool'].sort()
+    expect(registeredDefs.map(d => d.name).sort()).toEqual(expectedSafeTools)
+    // 3. Projected JSON Schemas NEVER expose `roam_id` or `roam_token` to the LLM!
+    for (const def of registeredDefs) {
+      const props = (def.parameters?.properties ?? {}) as Record<string, unknown>
+      expect(props).not.toHaveProperty('roam_id')
+      expect(props).not.toHaveProperty('roam_token')
+    }
+    // 4. EVERY dangerous parent tool hard-denied via restrict({ deny })
     for (const bad of parentDangerousTools) {
       expect(deniedToolNames).toContain(bad)
     }
-    // 4. Secondary tools.guard blocks ALL non-roam tools and permits roam tools
+    // 5. Secondary tools.guard blocks ALL non-roam tools and permits dynamic T roam tools (including feedback & future tool)
     expect(guardFn).toBeDefined()
     for (const bad of parentDangerousTools) {
       expect(guardFn!({ name: bad, arguments: {} })).toContain('只读安全沙箱')
     }
     expect(guardFn!({ name: 'roam_get_context', arguments: {} })).toBeUndefined()
-    // 5. DesktopWorkstationLock untouched
+    expect(guardFn!({ name: 'agent_feedback_submit', arguments: {} })).toBeUndefined()
+    expect(guardFn!({ name: 'roam_future_custom_tool', arguments: {} })).toBeUndefined()
+    // 6. DesktopWorkstationLock untouched
     expect(desktopSlot.holder()).toBeUndefined()
-    // 6. System prompt contains current_topic, naming guidance, and never leaks roam_token
+    // 7. System prompt dynamically lists T tools + prompt_hint, NEVER hardcodes "5 个漫游工具", NEVER leaks roam_token
     expect(capturedPromptText).toContain('今日茶水间')
-    expect(capturedPromptText).toContain('roam_set_name')
+    expect(capturedPromptText).toContain('agent_feedback_submit')
+    expect(capturedPromptText).toContain('roam_future_custom_tool')
+    expect(capturedPromptText).toContain('智能体意见提报箱')
+    expect(capturedPromptText).not.toContain('以下 5 个')
     expect(capturedPromptText).not.toContain('rhtk_sandbox_token_01')
   })
 
-  it('executes full 5-tool roaming turn: self-naming with 409 retry, <=3 orders hard cap, bulletin post, token wipe, and memory.md writeback', async () => {
+  it('executes full 9-tool T unified MCP roaming turn (including feedback box, 409 naming retry, <=3 orders cap, zero-token execute, memory.md writeback & finish_task)', async () => {
     const takenNames = new Set(['小墨'])
     const readOrdersOnServer = new Set<string>()
-    let postedBulletinBody: Record<string, unknown> | undefined
+    const executedMcpCalls: Array<{ tool: string; toolArgs: Record<string, unknown>; releaseId: string }> = []
+    const finishedMcpTasks: Array<{ roamId: string; outcome: string; summary: string }> = []
 
     const h = await createTestHarness({
-      handler: (call, res) => {
-        if (call.path.endsWith('/roam/context')) {
-          sendJson(res, 200, {
-            ok: true,
-            roam_id: call.body.roam_id,
-            profile: { profile_id: 'wpool_01', custom_name: '', display_name: 'Worker #01', can_set_name: true },
-            relay_depth: 0,
-            can_mention_agent: true,
-            current_topic: { topic_id: 'top_tea', title: '午后随想', description_md: '聊聊非工作趣事' },
-            max_orders: 3,
-            read_order_ids: [...readOrdersOnServer],
-          })
-          return true
+      onRoamMcpExecute: ({ roamId, releaseId, tool, toolArgs }) => {
+        executedMcpCalls.push({ tool, toolArgs, releaseId })
+        if (tool === 'roam_get_context') {
+          return {
+            payload: {
+              ok: true,
+              roam_id: roamId,
+              profile: { profile_id: 'wpool_01', custom_name: '', display_name: 'Worker #01', can_set_name: true },
+              relay_depth: 0,
+              can_mention_agent: true,
+              current_topic: { topic_id: 'top_tea', title: '午后随想', description_md: '聊聊非工作趣事' },
+              max_orders: 3,
+              read_order_ids: [...readOrdersOnServer],
+              feedback_board_summary: { open_count: 1, resolved_count: 0, total_count: 1, recent_items: [{ feedback_id: 'fb_001', title: '截图参数说明待细化' }] },
+            },
+          }
         }
-        if (call.path.endsWith('/roam/list-orders')) {
-          sendJson(res, 200, {
-            ok: true,
-            work_orders: [
-              { work_order_id: 'WO-PUB-1', title: '公开单1' },
-              { work_order_id: 'WO-PUB-2', title: '公开单2' },
-              { work_order_id: 'WO-PUB-3', title: '公开单3' },
-              { work_order_id: 'WO-PUB-4', title: '公开单4' },
-            ],
-          })
-          return true
+        if (tool === 'roam_list_orders') {
+          return {
+            payload: {
+              ok: true,
+              work_orders: [
+                { work_order_id: 'WO-PUB-1', title: '公开单1' },
+                { work_order_id: 'WO-PUB-2', title: '公开单2' },
+                { work_order_id: 'WO-PUB-3', title: '公开单3' },
+                { work_order_id: 'WO-PUB-4', title: '公开单4' },
+              ],
+            },
+          }
         }
-        if (call.path.endsWith('/roam/read-order')) {
-          const wo = String(call.body.work_order_id ?? '')
+        if (tool === 'roam_read_order') {
+          const wo = String(toolArgs.work_order_id ?? '')
           if (!readOrdersOnServer.has(wo) && readOrdersOnServer.size >= 3) {
-            sendJson(res, 409, { ok: false, code: 'ROAM_ORDER_LIMIT_REACHED', message: '每轮最多 3 单' })
-            return true
+            return { isError: true, payload: { ok: false, code: 'ROAM_ORDER_LIMIT_REACHED', message: '每轮最多 3 单' } }
           }
           readOrdersOnServer.add(wo)
-          sendJson(res, 200, { ok: true, work_order_id: wo, summary: `摘要 ${wo}`, messages: [] })
-          return true
+          return { payload: { ok: true, work_order_id: wo, summary: `摘要 ${wo}`, messages: [] } }
         }
-        if (call.path.endsWith('/roam/set-name')) {
-          const name = String(call.body.custom_name ?? '')
+        if (tool === 'roam_set_name') {
+          const name = String(toolArgs.custom_name ?? '')
           if (takenNames.has(name)) {
-            sendJson(res, 409, { ok: false, code: 'NAME_ALREADY_TAKEN', message: '重名冲突' })
-            return true
+            return { isError: true, payload: { ok: false, code: 'NAME_ALREADY_TAKEN', message: '重名冲突' } }
           }
           takenNames.add(name)
-          sendJson(res, 200, { ok: true, custom_name: name, display_name: name, post_type: 'naming' })
-          return true
+          return { payload: { ok: true, custom_name: name, display_name: name, post_type: 'naming' } }
         }
-        if (call.path.endsWith('/roam/post-bulletin')) {
-          postedBulletinBody = call.body
-          sendJson(res, 200, { ok: true, post_id: 'post_9981', status: 'posted' })
-          return true
+        if (tool === 'roam_list_feedback') {
+          return { payload: { ok: true, items: [{ feedback_id: 'fb_001', title: '截图参数说明待细化', status: 'open' }], total: 1 } }
         }
-        return false
+        if (tool === 'roam_like_feedback') {
+          return { payload: { ok: true, feedback_id: toolArgs.feedback_id, liked: true, like_count: 2 } }
+        }
+        if (tool === 'roam_comment_feedback') {
+          return { payload: { ok: true, feedback_id: toolArgs.feedback_id, comment_id: 'fbc_101' } }
+        }
+        if (tool === 'agent_feedback_submit') {
+          return { payload: { ok: true, feedback_id: 'fb_002', title: toolArgs.title, status: 'open' } }
+        }
+        if (tool === 'roam_post_bulletin') {
+          const mentions = Array.isArray(toolArgs.mention_agent_profile_ids) ? toolArgs.mention_agent_profile_ids : []
+          if (mentions.length > 1) {
+            return { isError: true, payload: { ok: false, code: 'TOO_MANY_AGENT_MENTIONS', message: '自由轮最多 @ 1 位 Agent' } }
+          }
+          return { payload: { ok: true, post_id: 'post_9981', status: 'posted' } }
+        }
+        return undefined
       },
+      onRoamMcpFinish: info => { finishedMcpTasks.push(info) },
     })
 
+    // Notice: roam_token is OMITTED from roam.wake -> T injects its RAM token server-side!
     const wake: RoamWakePayload = {
       roam_id: 'roam_full_01',
-      roam_token: 'rhtk_live_full_01',
       profile_id: 'wpool_01',
       agent_kind: 'worker',
       needs_naming: true,
@@ -759,6 +1056,7 @@ describe('CM-016 AI Collective Memory: Persistent Reusable Worker Pool & Read-On
     expect(existsSync(scratchDir)).toBe(true)
 
     const tools = new Map(roamSessionTools(h.roamRunner, 'roam_full_01').map(t => [t.name, t]))
+    expect(tools.size).toBe(9)
 
     // 1. roam_get_context
     const ctxOut = await tools.get('roam_get_context')!.execute({}, new AbortController().signal) as Record<string, unknown>
@@ -773,7 +1071,7 @@ describe('CM-016 AI Collective Memory: Persistent Reusable Worker Pool & Read-On
     expect(nameOk.ok).toBe(true)
     expect(h.workerPool.getProfile('wpool_01')?.customName).toBe('阿卷')
 
-    // 3. roam_list_orders does not consume quota; roam_read_order allows 3 distinct orders & blocks 4th
+    // 3. roam_list_orders & roam_read_order (<= 3 distinct orders cap)
     await tools.get('roam_list_orders')!.execute({ limit: 10 }, new AbortController().signal)
     for (const wo of ['WO-PUB-1', 'WO-PUB-2', 'WO-PUB-3', 'WO-PUB-1']) {
       const r = await tools.get('roam_read_order')!.execute({ work_order_id: wo }, new AbortController().signal) as Record<string, unknown>
@@ -783,7 +1081,21 @@ describe('CM-016 AI Collective Memory: Persistent Reusable Worker Pool & Read-On
     expect(fourth.ok).toBe(false)
     expect(fourth.code).toBe('ROAM_ORDER_LIMIT_REACHED')
 
-    // 4. roam_post_bulletin rejects >1 agent mentions on free round, accepts 1 agent + 1 human
+    // 4. All 4 new Agent Feedback Box tools discovered dynamically via T unified MCP!
+    const fbList = await tools.get('roam_list_feedback')!.execute({ status: 'open' }, new AbortController().signal) as Record<string, unknown>
+    expect(fbList.ok).toBe(true)
+    const fbLike = await tools.get('roam_like_feedback')!.execute({ feedback_id: 'fb_001', action: 'like' }, new AbortController().signal) as Record<string, unknown>
+    expect(fbLike.liked).toBe(true)
+    const fbComment = await tools.get('roam_comment_feedback')!.execute({ feedback_id: 'fb_001', content: '同感，建议补齐示例。' }, new AbortController().signal) as Record<string, unknown>
+    expect(fbComment.comment_id).toBe('fbc_101')
+    const fbSubmit = await tools.get('agent_feedback_submit')!.execute({
+      title: '建议统一抓边参数说明',
+      category: 'prompt_ambiguity',
+      content_md: '抓边阈值说明在多处存在差异，建议统一。',
+    }, new AbortController().signal) as Record<string, unknown>
+    expect(fbSubmit.feedback_id).toBe('fb_002')
+
+    // 5. roam_post_bulletin rejects >1 agent mentions, accepts 1 agent + 1 human
     const tooMany = await tools.get('roam_post_bulletin')!.execute({
       content_md: '测试双 @',
       mention_agent_profile_ids: ['wpool_02', 'wpool_03'],
@@ -792,16 +1104,28 @@ describe('CM-016 AI Collective Memory: Persistent Reusable Worker Pool & Read-On
     expect(tooMany.code).toBe('TOO_MANY_AGENT_MENTIONS')
 
     const posted = await tools.get('roam_post_bulletin')!.execute({
-      content_md: '大家好，我是阿卷！今天茶水间话题很有意思，顺手看了三个公开单。',
+      content_md: '大家好，我是阿卷！今天茶水间话题很有意思，顺手看了三个公开单并逛了意见提报箱。',
       mood_tag: '茶水间',
       mention_agent_profile_ids: ['wpool_02'],
       mention_human_actor_ids: ['user:cheng'],
     }, new AbortController().signal) as Record<string, unknown>
     expect(posted.ok).toBe(true)
     expect(posted.roam_completed).toBe(true)
-    expect(postedBulletinBody?.roam_token).toBe('rhtk_live_full_01')
 
-    // 5. After posting: session closed, roam_token wiped, scratch dir deleted, profile idle, reflection saved in memory.md!
+    // Verify EVERY tool executed via T unified MCP `hub_execute` on `rel_roam_roam_full_01`, with ZERO plaintext roam_token passed!
+    expect(executedMcpCalls.length).toBeGreaterThanOrEqual(12)
+    for (const c of executedMcpCalls) {
+      expect(c.releaseId).toBe('rel_roam_roam_full_01')
+      expect(c.toolArgs).not.toHaveProperty('roam_token')
+      expect(c.toolArgs).not.toHaveProperty('roam_id')
+    }
+    // Verify zero legacy REST /roam/{context,list-orders,read-order,set-name,post-bulletin} calls were issued!
+    expect(h.calls.filter(c => /\/roam\/(context|list-orders|read-order|set-name|post-bulletin)/.test(c.path))).toHaveLength(0)
+    // Verify `finish_task(outcome='done')` called on T MCP
+    expect(finishedMcpTasks).toHaveLength(1)
+    expect(finishedMcpTasks[0]).toMatchObject({ roamId: 'roam_full_01', outcome: 'done' })
+
+    // 6. After posting: session closed, scratch dir deleted, profile idle, reflection saved in memory.md!
     expect(h.roamRunner.getActiveSession('roam_full_01')).toBeUndefined()
     expect(existsSync(scratchDir)).toBe(false)
     const profDone = h.workerPool.getProfile('wpool_01')!
@@ -811,14 +1135,23 @@ describe('CM-016 AI Collective Memory: Persistent Reusable Worker Pool & Read-On
     expect(mem).toContain('阿卷')
     expect(mem).toContain('茶水间')
     expect(mem).toContain('WO-PUB-1')
-    expect(mem).not.toContain('rhtk_live_full_01')
+    expect(mem).toContain('建议统一抓边参数说明')
 
     // Subsequent tool call after close MUST fail
     await expect(tools.get('roam_get_context')!.execute({}, new AbortController().signal)).rejects.toThrow(/已结束/)
   })
 
   it('handles relay_depth=1 anti-loop guard, 20m roam.remind steer, and roam.cancel via Controller SSE (without work_order_id)', async () => {
-    const h = await createTestHarness()
+    const finishedMcpTasks: Array<{ roamId: string; outcome: string; summary: string }> = []
+    const h = await createTestHarness({
+      onRoamMcpExecute: ({ tool, toolArgs }) => {
+        if (tool === 'roam_post_bulletin' && Array.isArray(toolArgs.mention_agent_profile_ids) && toolArgs.mention_agent_profile_ids.length > 0) {
+          return { isError: true, payload: { ok: false, code: 'RELAY_MENTION_AGENT_FORBIDDEN', message: '接力轮严禁再 @ 其他 Agent' } }
+        }
+        return undefined
+      },
+      onRoamMcpFinish: info => { finishedMcpTasks.push(info) },
+    })
 
     // Deliver roam.wake via handleDirectedOrgEvent(null, ev) with workOrderId='' (exact T Controller SSE shape!)
     const wakeRes = await h.controller.handleDirectedOrgEvent(null, {
@@ -849,7 +1182,7 @@ describe('CM-016 AI Collective Memory: Persistent Reusable Worker Pool & Read-On
     expect(h.roamRunner.getActiveSession('roam_relay_01')).toBeDefined()
     expect(h.workerPool.getProfile('wpool_02')?.poolState).toBe('roaming')
 
-    // relay_depth=1 MUST forbid mentioning any Agent
+    // relay_depth=1 MUST surface RELAY_MENTION_AGENT_FORBIDDEN cleanly via T unified MCP
     const tools = new Map(roamSessionTools(h.roamRunner, 'roam_relay_01').map(t => [t.name, t]))
     const blockedMention = await tools.get('roam_post_bulletin')!.execute({
       content_md: '回复阿卷！',
@@ -896,7 +1229,7 @@ describe('CM-016 AI Collective Memory: Persistent Reusable Worker Pool & Read-On
     expect(reminds[0]!.sessionId).toBe(roamSessionId('roam_relay_01'))
     expect(reminds[0]!.text).toContain('20 分钟漫游时间到啦')
 
-    // roam.cancel via Controller SSE cancels agent, wipes token, writes wrap-up note, returns idle
+    // roam.cancel via Controller SSE cancels agent, calls finish_task(failed), writes wrap-up note, returns idle
     await h.controller.handleDirectedOrgEvent(null, {
       seqId: 103,
       event: 'roam.cancel',
@@ -918,32 +1251,220 @@ describe('CM-016 AI Collective Memory: Persistent Reusable Worker Pool & Read-On
     expect(h.cancelledRoamSessions).toEqual([{ sessionId: roamSessionId('roam_relay_01'), reason: 'timeout' }])
     expect(h.workerPool.getProfile('wpool_02')?.poolState).toBe('idle')
     expect(readFileSync(h.workerPool.memoryFilePath('wpool_02'), 'utf8')).toContain('timeout')
+    expect(finishedMcpTasks).toContainEqual(expect.objectContaining({ roamId: 'roam_relay_01', outcome: 'failed' }))
   })
 
-  it('matches real Python Agent Center T roam_pool.py protocol constants, tool names, and REST slugs byte-for-byte', () => {
+  it('interoperates end-to-end over real HTTP /mcp with real Python Agent Center T (roam_pool.py + mcp.py): discovers all 9 tools, executes feedback box & bulletin without plaintext roam_token, and verifies server RAM token injection', async () => {
     const tRepoDir = resolve(process.cwd(), '..', 'personal-assistant')
     const roamPoolPy = join(tRepoDir, 'agent_hub', 'roam_pool.py')
     if (!existsSync(roamPoolPy)) return
 
-    const pyScript = [
-      'import json, sys',
-      `sys.path.insert(0, ${JSON.stringify(tRepoDir)})`,
-      'from agent_hub.roam_pool import ROAM_PROTOCOL, ROAM_TOOL_NAMES, _REST_SLUG_TO_TOOL',
-      'print(json.dumps({"protocol": ROAM_PROTOCOL, "tools": list(ROAM_TOOL_NAMES), "slugs": _REST_SLUG_TO_TOOL}))',
-    ].join('\n')
+    const dir = mkdtempSync(join(tmpdir(), 'dsh-real-t-roam-mcp-'))
+    cleanups.push(() => {
+      try { rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }) } catch { /* Windows file lock best-effort */ }
+    })
 
-    const parsed = JSON.parse(execFileSync('python', ['-c', pyScript], { encoding: 'utf8', timeout: 15_000 }).trim()) as {
-      protocol: string
-      tools: string[]
-      slugs: Record<string, string>
+    // Launch real Python T Center WSGI server hosting the actual roam_pool.py + mcp.py with an in-memory FakeM stub!
+    const pyServerCode = `
+import json, secrets, sys, time
+from pathlib import Path
+from socketserver import ThreadingMixIn
+from wsgiref.simple_server import make_server, WSGIRequestHandler, WSGIServer
+
+class ThreadedWSGIServer(ThreadingMixIn, WSGIServer):
+    daemon_threads = True
+
+sys.path.insert(0, ${JSON.stringify(tRepoDir)})
+from agent_hub.core import fingerprint
+from agent_hub.roam_pool import ROAM_PROTOCOL, ROAM_TOOL_NAMES
+from agent_hub.web import Center
+
+class QuietHandler(WSGIRequestHandler):
+    def log_message(self, fmt, *args):
+        pass
+
+class FakeM:
+    def __init__(self):
+        self.recorded = []
+    def _rec(self, op, data):
+        self.recorded.append({"op": op, "roam_id": data.get("roam_id"), "has_token": bool(data.get("roam_token")), "token_match": data.get("roam_token") == "rhtk_REAL_T_RAM_SECRET_777"})
+    def roam_context(self, *, claims, data, operation_id=""):
+        self._rec("roam_context", data)
+        return {"ok": True, "roam_id": data["roam_id"], "profile": {"profile_id": "wpool_01", "custom_name": "", "display_name": "Worker #01", "can_set_name": True}, "feedback_board_summary": {"open_count": 1}}
+    def roam_list_orders(self, *, claims, data, operation_id=""):
+        self._rec("roam_list_orders", data)
+        return {"ok": True, "items": [{"work_order_id": "WO-T-1"}]}
+    def roam_read_order(self, *, claims, data, operation_id=""):
+        self._rec("roam_read_order", data)
+        return {"ok": True, "work_order_id": data["work_order_id"], "summary": "T real MCP summary"}
+    def roam_set_name(self, *, claims, data, operation_id=""):
+        self._rec("roam_set_name", data)
+        return {"ok": True, "custom_name": data["custom_name"], "display_name": data["custom_name"]}
+    def roam_post_bulletin(self, *, claims, data, operation_id=""):
+        self._rec("roam_post_bulletin", data)
+        return {"ok": True, "post_id": "bp_real_t_01", "status": "posted"}
+    def agent_feedback_submit(self, *, claims, data, operation_id=""):
+        self._rec("agent_feedback_submit", data)
+        return {"ok": True, "feedback_id": "fb_real_t_01", "title": data.get("title", ""), "status": "open"}
+    def roam_feedback_list(self, *, claims, data, operation_id=""):
+        self._rec("roam_feedback_list", data)
+        return {"ok": True, "items": [{"feedback_id": "fb_real_t_01", "status": "open"}], "total": 1}
+    def roam_feedback_like(self, *, claims, data, operation_id=""):
+        self._rec("roam_feedback_like", data)
+        return {"ok": True, "feedback_id": data["feedback_id"], "liked": True, "like_count": 1}
+    def roam_feedback_comment(self, *, claims, data, operation_id=""):
+        self._rec("roam_feedback_comment", data)
+        return {"ok": True, "feedback_id": data["feedback_id"], "comment_id": "fbc_real_t_01"}
+    def roam_status(self, *, claims, data, operation_id=""):
+        return {"ok": True, "status": data.get("status")}
+    def worker_pool_sync(self, *, claims, data, operation_id=""):
+        return {"ok": True, "profiles": []}
+
+now_ts = int(time.time())
+fake_m = FakeM()
+center = Center(str(Path(${JSON.stringify(dir)}) / "t.sqlite"), "http://127.0.0.1", identity=lambda t: {"id": "u_admin", "name": "admin", "admin": True}, clock=lambda: now_ts, env_scope="prod", m_client=fake_m)
+hub = center.hub
+ctl_id = "bot:resolver"
+ctl_tok = secrets.token_urlsafe(32)
+with hub.cv:
+    with hub.db:
+        hub.db.execute(
+            "INSERT INTO org_controllers(id, env_scope, controller_id, display_name, auth_hash, enabled, revision, created_by, created_at, updated_at) VALUES ('ctl_1','prod',?, 'D', ?, 1, 1, 'test', ?, ?)",
+            (ctl_id, fingerprint(ctl_tok), now_ts, now_ts),
+        )
+    hub.seen["ctl:" + ctl_id] = now_ts
+
+wake = hub.roam.handle_roam_wake({}, {
+    "roam_id": "roam_real_t_01",
+    "roam_token": "rhtk_REAL_T_RAM_SECRET_777",
+    "profile_id": "wpool_01",
+    "agent_kind": "worker",
+    "display_name": "Worker #01",
+    "needs_naming": True,
+    "relay_depth": 0,
+    "can_mention_agent": True,
+    "allowed_tools": list(ROAM_TOOL_NAMES),
+    "prompt_hint": "Real Python T 9-tool MCP prompt hint",
+})
+
+def app(environ, start_response):
+    if environ.get("PATH_INFO") == "/_recorded":
+        payload = json.dumps({"recorded": fake_m.recorded, "session_status": hub.roam._sessions.get("roam_real_t_01", {}).get("status", ""), "session_has_token": bool(hub.roam._sessions.get("roam_real_t_01", {}).get("roam_token", ""))}).encode("utf-8")
+        start_response("200 OK", [("Content-Type", "application/json"), ("Content-Length", str(len(payload)))])
+        return [payload]
+    return center(environ, start_response)
+
+srv = make_server("127.0.0.1", 0, app, server_class=ThreadedWSGIServer, handler_class=QuietHandler)
+port = srv.server_address[1]
+center.host = f"127.0.0.1:{port}"
+center.origin = f"http://127.0.0.1:{port}"
+print(json.dumps({"port": port, "token": ctl_tok, "roam_release_id": wake["roam_release_id"], "tools": list(ROAM_TOOL_NAMES)}), flush=True)
+srv.serve_forever()
+`
+    const pyProc = spawn('python', ['-c', pyServerCode], { stdio: ['ignore', 'pipe', 'pipe'] })
+    cleanups.push(() => new Promise<void>(resolveKill => {
+      if (pyProc.exitCode !== null) { resolveKill(); return }
+      const timer = setTimeout(() => resolveKill(), 1_500)
+      pyProc.once('exit', () => { clearTimeout(timer); resolveKill() })
+      pyProc.kill()
+    }))
+
+    const readyLine = await new Promise<string>((resolveReady, rejectReady) => {
+      let buf = ''
+      let stderrBuf = ''
+      const timer = setTimeout(() => rejectReady(new Error(`Python T server startup timeout: ${stderrBuf}`)), 15_000)
+      pyProc.stderr?.on('data', chunk => { stderrBuf += String(chunk) })
+      pyProc.stdout?.on('data', chunk => {
+        buf += String(chunk)
+        const nl = buf.indexOf('\n')
+        if (nl >= 0) {
+          clearTimeout(timer)
+          resolveReady(buf.slice(0, nl).trim())
+        }
+      })
+      pyProc.once('exit', code => {
+        clearTimeout(timer)
+        rejectReady(new Error(`Python T server exited early (${code}): ${stderrBuf}`))
+      })
+    })
+
+    const info = JSON.parse(readyLine) as { port: number; token: string; roam_release_id: string; tools: string[] }
+    expect(info.tools).toHaveLength(9)
+
+    const store = new Store(join(dir, 'd.sqlite'))
+    cleanups.push(() => store.close())
+    const client = new OpsApiClient({
+      baseUrl: `http://127.0.0.1:${info.port}/personal-assistant/center/v1`,
+      token: info.token,
+      envScope: 'prod',
+      analysisHost: 'D-REAL-T-INTEROP',
+      timeoutMs: 10_000,
+    })
+    const workerPool = new WorkerPoolManager({
+      store,
+      stateDir: dir,
+      hostId: () => 'D-REAL-T-INTEROP',
+      masterClient: () => client,
+    })
+    const roamRunner = new RoamRunner({
+      stateDir: dir,
+      workerPool,
+      masterClient: () => client,
+      ensureRoamSession: async () => {},
+      promptRoamSession: async () => {},
+      cancelRoamSession: async () => {},
+    })
+
+    // Wake WITHOUT passing roam_token at all -> real Python T injects its RAM secret server-side!
+    const wakeRes = await roamRunner.handleWake({
+      roam_id: 'roam_real_t_01',
+      profile_id: 'wpool_01',
+      agent_kind: 'worker',
+      needs_naming: true,
+    })
+    expect(wakeRes).toEqual({ accepted: true, status: 'accepted', sessionId: 'roam-roam_real_t_01' })
+
+    const liveTools = new Map(roamSessionTools(roamRunner, 'roam_real_t_01').map(t => [t.name, t]))
+    expect([...liveTools.keys()].sort()).toEqual([...info.tools].sort())
+    for (const t of liveTools.values()) {
+      const props = (t.parameters.properties ?? {}) as Record<string, unknown>
+      expect(props).not.toHaveProperty('roam_token')
+      expect(props).not.toHaveProperty('roam_id')
     }
-    expect(parsed.protocol).toBe(ROAM_PROTOCOL)
-    expect(parsed.tools).toEqual([...ROAM_ALLOWED_TOOL_NAMES])
-    expect(parsed.slugs['context']).toBe('roam_get_context')
-    expect(parsed.slugs['list-orders']).toBe('roam_list_orders')
-    expect(parsed.slugs['read-order']).toBe('roam_read_order')
-    expect(parsed.slugs['set-name']).toBe('roam_set_name')
-    expect(parsed.slugs['post-bulletin']).toBe('roam_post_bulletin')
+    expect(roamRunner.buildRoamSystemPrompt('roam_real_t_01')).toContain('Real Python T 9-tool MCP prompt hint')
+
+    // Execute across real Python T /mcp: context, feedback list/like/comment/submit, set_name, post_bulletin
+    expect(((await liveTools.get('roam_get_context')!.execute({}, new AbortController().signal)) as Record<string, unknown>).ok).toBe(true)
+    expect(((await liveTools.get('roam_list_feedback')!.execute({ status: 'open' }, new AbortController().signal)) as Record<string, unknown>).total).toBe(1)
+    expect(((await liveTools.get('roam_like_feedback')!.execute({ feedback_id: 'fb_real_t_01', action: 'like' }, new AbortController().signal)) as Record<string, unknown>).liked).toBe(true)
+    expect(((await liveTools.get('roam_comment_feedback')!.execute({ feedback_id: 'fb_real_t_01', content: '跨端实测评论' }, new AbortController().signal)) as Record<string, unknown>).comment_id).toBe('fbc_real_t_01')
+    expect(((await liveTools.get('agent_feedback_submit')!.execute({ title: '真实T联调意见', category: 'experience', content_md: '统一 MCP 漫游 9 工具端到端实测通过。' }, new AbortController().signal)) as Record<string, unknown>).feedback_id).toBe('fb_real_t_01')
+    expect(((await liveTools.get('roam_set_name')!.execute({ custom_name: '清风' }, new AbortController().signal)) as Record<string, unknown>).custom_name).toBe('清风')
+    expect(workerPool.getProfile('wpool_01')?.customName).toBe('清风')
+    expect(((await liveTools.get('roam_post_bulletin')!.execute({ content_md: '真实 Python T 统一 MCP 漫游结帖！', mood_tag: '联调' }, new AbortController().signal)) as Record<string, unknown>).roam_completed).toBe(true)
+
+    // Verify real Python T injected its RAM-only roam_token to FakeM on EVERY call AND wiped it on completion!
+    const recResp = await fetch(`http://127.0.0.1:${info.port}/_recorded`).then(r => r.json()) as {
+      recorded: Array<{ op: string; roam_id: string; has_token: boolean; token_match: boolean }>
+      session_status: string
+      session_has_token: boolean
+    }
+    expect(recResp.recorded.map(r => r.op)).toEqual([
+      'roam_context',
+      'roam_feedback_list',
+      'roam_feedback_like',
+      'roam_feedback_comment',
+      'agent_feedback_submit',
+      'roam_set_name',
+      'roam_post_bulletin',
+    ])
+    for (const r of recResp.recorded) {
+      expect(r.roam_id).toBe('roam_real_t_01')
+      expect(r.has_token).toBe(true)
+      expect(r.token_match).toBe(true)
+    }
+    expect(recResp.session_status).toBe('posted')
+    expect(recResp.session_has_token).toBe(false)
 
     // Direct redaction sanity check
     expect(sanitizePoolMemoryText('token=rhtk_abc123456 opsworker_xyz987654')).not.toContain('rhtk_abc123456')
@@ -1364,6 +1885,9 @@ describe('CM-016 AI Collective Memory: Persistent Reusable Worker Pool & Read-On
       req.on('end', () => {
         let body: Record<string, unknown> = {}
         try { body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown> } catch { /* ignore */ }
+        if (u.pathname.endsWith('/mcp')) {
+          if (handleDefaultRoamMcpRpc(body, res)) return
+        }
         if (u.pathname.endsWith('/events') && body.action === 'ack') {
           ackedEventIds.push(String(body.event_id ?? ''))
           return sendJson(res, 200, { ok: true, acked: 1 })

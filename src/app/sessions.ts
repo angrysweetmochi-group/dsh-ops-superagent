@@ -30,7 +30,8 @@ import { SKILL_PREFIX, type PromptVersion, type Prompts } from './prompts.ts'
 import type { Store } from './store.ts'
 import { KV } from '../kv.ts'
 import { F2_RENDER_IMAGES_KEY } from './tools/f2-local.ts'
-import { ROAM_ALLOWED_TOOL_SET, roamIdOfSession } from '../ops/roam.ts'
+import { isForbiddenRoamHostTool, roamIdOfSession } from '../ops/roam.ts'
+import type { RoamDynamicTool } from './tools/roam.ts'
 import type { RegisterTool, Tool } from './tools/tool.ts'
 
 /** Host dependencies used by `Sessions`. */
@@ -108,9 +109,9 @@ export interface SessionsHost {
   hasActiveRoam?: (roamId: string) => boolean
   /** Returns the dedicated sandboxed system prompt for an active `roam-<roamId>` session (CM-016). */
   roamPrompt?: (roamId: string) => string | undefined
-  /** Returns the strictly allowlisted roaming toolset (<= 5 roam tools) for `roam-<roamId>` (CM-016). */
-  roamTools?: (roamId: string) => Tool[]
-  /** Returns the allowlisted tool-name set enforced by the hard tool guard on `roam-<roamId>` (CM-016). */
+  /** Returns the dynamically discovered T unified MCP roaming tools for `roam-<roamId>` (CM-016). */
+  roamTools?: (roamId: string) => RoamDynamicTool[]
+  /** Returns the dynamically discovered safe tool-name set enforced by the hard guard on `roam-<roamId>` (CM-016). */
   roamAllowedTools?: (roamId: string) => ReadonlySet<string>
   /** Optional observer for real-time roaming LLM stream frames routed strictly to `roam:{roam_id}` (CM-016 supplement). */
   onRoamAssistantStream?: (roamId: string, sessionId: string, frame: AssistantStreamFrame) => void
@@ -631,7 +632,7 @@ export class Sessions {
   }
   /**
    * Decorates a `roam-<roamId>` session in absolute read-only sandbox mode (CM-016):
-   * - Registers ONLY the allowlisted roam tools (subset of the 5 canonical `roam_*` tools)
+   * - Dynamically registers ONLY the tools returned by Agent Center T unified MCP (`rel_roam_*`)
    * - Hard-denies EVERY inherited DSH tool (Shell, FS read/write/edit, CUA, Browser, F2, MCP, Subagent, etc.)
    * - Never acquires `DesktopWorkstationLock` and never loads work-order prompts or skills.
    */
@@ -647,13 +648,16 @@ export class Sessions {
       text: () => host.roamPrompt?.(roamId) ?? '当前漫游轮次已结束，请停止操作。',
     }))
 
+    const dynamicTools = (host.roamTools?.(roamId) ?? []).filter(t => !isForbiddenRoamHostTool(t.name))
+    const dynamicAllowSet = new Set<string>(dynamicTools.map(t => t.name))
+
     // Hard-deny EVERY inherited parent tool (Shell, FS, CUA, Browser, MCP, Subagent, host tools)
     const parent = scopeParentOf(agent)
     const denySet = new Set<string>()
     const getAll = agent.ctx.tools.getAll
     if (typeof getAll === 'function') {
       for (const def of getAll.call(agent.ctx.tools, parent)) {
-        if (def?.name && !ROAM_ALLOWED_TOOL_SET.has(def.name)) {
+        if (def?.name && (!dynamicAllowSet.has(def.name) || isForbiddenRoamHostTool(def.name))) {
           denySet.add(def.name)
         }
       }
@@ -666,7 +670,7 @@ export class Sessions {
       'subagent', 'delegation', 'f2_discover', 'f2_call',
     ]
     for (const name of fallbackDangerousNames) {
-      if (!ROAM_ALLOWED_TOOL_SET.has(name) && agent.ctx.tools.get(name, parent)) {
+      if (agent.ctx.tools.get(name, parent)) {
         denySet.add(name)
       }
     }
@@ -674,19 +678,28 @@ export class Sessions {
       binding.disposers.push(agent.ctx.tools.restrict({ deny: [...denySet] }))
     }
 
-    // Register ONLY the strictly allowlisted roam tools
-    const register = this.registerTool(agent, binding)
-    for (const t of host.roamTools?.(roamId) ?? []) {
-      if (ROAM_ALLOWED_TOOL_SET.has(t.name)) {
-        register(t.name, t.description, t.schema, t.execute)
-      }
+    // Register ONLY the dynamically discovered T unified MCP roam tools using their authoritative JSON Schemas
+    for (const t of dynamicTools) {
+      binding.disposers.push(agent.ctx.tools.register({
+        name: t.name,
+        description: t.description,
+        parameters: t.parameters,
+        output: {
+          schema: { type: 'object', additionalProperties: true },
+          render: (_args, value) => [{ type: 'text' as const, text: JSON.stringify(value) }],
+        },
+        execute: (args, execution) => t.execute(
+          args && typeof args === 'object' && !Array.isArray(args) ? (args as Record<string, unknown>) : {},
+          execution.signal,
+        ),
+      }))
     }
 
-    // Second defense-in-depth guard rejecting ANY non-roam tool or post-close tool invocation
+    // Second defense-in-depth guard rejecting ANY non-T-roam tool, forbidden host tool, or post-close tool invocation
     binding.disposers.push(agent.ctx.tools.guard(execution => {
-      const allowed = host.roamAllowedTools?.(roamId) ?? ROAM_ALLOWED_TOOL_SET
-      if (!ROAM_ALLOWED_TOOL_SET.has(execution.name) || !allowed.has(execution.name)) {
-        return '漫游轮次处于绝对只读安全沙箱，严禁调用除 5 个漫游工具外的任何本机、Shell、文件、CUA、F2 或工单工具。'
+      const allowed = host.roamAllowedTools?.(roamId) ?? dynamicAllowSet
+      if (isForbiddenRoamHostTool(execution.name) || !allowed.has(execution.name)) {
+        return '漫游轮次处于绝对只读安全沙箱，仅允许调用 Agent 中心 T 统一 MCP 动态下发的漫游只读工具，严禁调用任何本机、Shell、文件、CUA、F2 或工单写工具。'
       }
       if (!host.hasActiveRoam?.(roamId)) {
         return '当前漫游轮次已结束或已取消，禁止继续调用工具。'

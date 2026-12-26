@@ -120,44 +120,6 @@ export interface WorkerPoolReleasePayload {
   memory_summary_md?: string
 }
 
-export interface RoamContextRequestPayload {
-  roam_id: string
-  roam_token: string
-}
-
-export interface RoamListOrdersRequestPayload {
-  roam_id: string
-  roam_token: string
-  q?: string
-  stage?: string
-  limit?: number
-  offset?: number
-}
-
-export interface RoamReadOrderRequestPayload {
-  roam_id: string
-  roam_token: string
-  work_order_id: string
-  max_messages?: number
-}
-
-export interface RoamSetNameRequestPayload {
-  roam_id: string
-  roam_token: string
-  custom_name: string
-  reason?: string
-}
-
-export interface RoamPostBulletinRequestPayload {
-  roam_id: string
-  roam_token: string
-  content_md: string
-  mood_tag?: string
-  mention_agent_profile_ids?: string[]
-  mention_human_actor_ids?: string[]
-  reply_to_post_id?: string
-}
-
 export interface RoamStatusReportPayload {
   roam_id: string
   profile_id: string
@@ -658,7 +620,7 @@ export interface AgentMcpRpcResponse {
   }
 }
 
-export type AgentMcpCatalogSource = 'boundary_order' | 'order' | 'machine' | 'market' | 'forms' | 'trial'
+export type AgentMcpCatalogSource = 'boundary_order' | 'order' | 'machine' | 'market' | 'forms' | 'trial' | 'roam'
 
 export interface AgentMcpCatalogRelease {
   release_id: string
@@ -747,6 +709,8 @@ export function mapMcpErrorCodeToStatus(code: string): number {
     case 'invalid_parameters':
     case 'invalid_request':
     case 'mention_to_t_only':
+    case 'relay_mention_agent_forbidden':
+    case 'too_many_agent_mentions':
       return 400
     case 'auth':
     case 'auth_expired':
@@ -772,6 +736,12 @@ export function mapMcpErrorCodeToStatus(code: string): number {
     case 'forbidden':
     case 'agent_membership_revoked':
     case 'agent_must_reinvite':
+    case 'roam_session_required':
+    case 'roam_tool_not_allowed':
+    case 'roam_actor_forbidden':
+    case 'roam_owner_mismatch':
+    case 'roam_scope_mismatch':
+    case 'invalid_roam_token':
       return 403
     case 'not_found':
     case 'proposal_not_found':
@@ -811,6 +781,9 @@ export function mapMcpErrorCodeToStatus(code: string): number {
     case 'target_not_claimed':
     case 'cross_work_order_forbidden':
     case 'absorb_not_eligible':
+    case 'name_already_taken':
+    case 'roam_order_limit_reached':
+    case 'roam_session_closed':
       return 409
     case 'task_expired':
       return 410
@@ -2999,46 +2972,6 @@ export class OpsApiClient {
       total_orders_served?: number
       [key: string]: unknown
     }>('POST', '/org/worker-pool/release', {
-      body: payload,
-      signal,
-    })
-  }
-
-  /** Roam tool 1: fetches roaming context, current topic, naming flag, and recent bulletin (`POST /roam/context`). */
-  roamGetContext(payload: RoamContextRequestPayload, signal?: AbortSignal) {
-    return this.request<Record<string, unknown>>('POST', '/roam/context', {
-      body: payload,
-      signal,
-    })
-  }
-
-  /** Roam tool 2: lists public readable work orders without consuming the 3-order read quota (`POST /roam/list-orders`). */
-  roamListOrders(payload: RoamListOrdersRequestPayload, signal?: AbortSignal) {
-    return this.request<Record<string, unknown>>('POST', '/roam/list-orders', {
-      body: payload,
-      signal,
-    })
-  }
-
-  /** Roam tool 3: reads text summary & dialogue of 1 public work order (<= 3 distinct orders per roam) (`POST /roam/read-order`). */
-  roamReadOrder(payload: RoamReadOrderRequestPayload, signal?: AbortSignal) {
-    return this.request<Record<string, unknown>>('POST', '/roam/read-order', {
-      body: payload,
-      signal,
-    })
-  }
-
-  /** Roam tool 4: sets a platform-unique custom name during an active roam turn (`POST /roam/set-name`). */
-  roamSetName(payload: RoamSetNameRequestPayload, signal?: AbortSignal) {
-    return this.request<Record<string, unknown>>('POST', '/roam/set-name', {
-      body: payload,
-      signal,
-    })
-  }
-
-  /** Roam tool 5: publishes a bulletin post & closes the roaming turn (`POST /roam/post-bulletin`). */
-  roamPostBulletin(payload: RoamPostBulletinRequestPayload, signal?: AbortSignal) {
-    return this.request<Record<string, unknown>>('POST', '/roam/post-bulletin', {
       body: payload,
       signal,
     })

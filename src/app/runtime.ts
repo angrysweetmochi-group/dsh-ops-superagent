@@ -229,6 +229,8 @@ export class Runtime extends Service implements SourceHost {
         poolWorkerId: l.poolWorkerId,
         status: l.status,
         workerRole: l.workerRole,
+        activeTaskState: l.activeTaskState ?? 'idle',
+        turnRunning: Boolean(l.ticketId && runtime.executor?.isTurnRunning(l.ticketId)),
         removedFromOrder: Boolean(l.removedFromOrder),
         adminOverrideStopped: Boolean(l.adminOverrideStopped),
         workOrderConnected: Boolean(l.instanceKey && this.opsController?.isWorkerSseConnected(l.instanceKey)),

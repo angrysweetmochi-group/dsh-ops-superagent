@@ -1573,10 +1573,41 @@ describe('CM-016 dsh-live-stream/1 (Role D SuperAgent Worker read-only SSE servi
       hostId: () => 'D-HOST-ROAM-STREAM',
       masterClient: () => undefined,
     })
+    const mockRoamClient = {
+      mcpClaimTask: async (_wo: string, _run: string, args: { task_ref: string; revision: number }) => ({
+        task_ref: args.task_ref,
+        revision: 1,
+        kind: 'roam',
+        state: 'claimed',
+        roam_release_id: `rel_roam_${args.task_ref}`,
+      }),
+      mcpGetContext: async (_wo: string, _run: string, args: { task_ref: string; revision: number }) => ({
+        roam_id: args.task_ref,
+        catalog: {
+          revision: 'cat_roam_obs_1',
+          unchanged: false,
+          items: [{
+            release_id: `rel_roam_${args.task_ref}`,
+            name: 'roam_readonly_boundary',
+            source: 'roam',
+            tools: ['roam_get_context', 'roam_post_bulletin'],
+          }],
+        },
+      }),
+      mcpHubDescribe: async (_wo: string, _run: string, args: { tool: string }) => ({
+        name: args.tool,
+        description: `Mock roam tool ${args.tool}`,
+        effect: args.tool === 'roam_post_bulletin' ? 'write' : 'read',
+        inputSchema: { type: 'object', properties: {} },
+        catalog_revision: 'cat_roam_obs_1',
+      }),
+      mcpFinishTask: async () => ({ ok: true }),
+      reportRoamStatus: async () => ({ ok: true }),
+    }
     const roamRunner = new RoamRunner({
       stateDir: dir,
       workerPool,
-      masterClient: () => undefined,
+      masterClient: () => mockRoamClient as never,
       liveStream: service,
       ensureRoamSession: async () => {},
       promptRoamSession: async () => {},

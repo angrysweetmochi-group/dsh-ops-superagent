@@ -1,36 +1,55 @@
 /**
  * Read-Only Roaming Wake Runner (`CM-016 / ai-collective-memory/1.0`) for Persistent D Workers.
  *
- * Security & Isolation Invariants:
- * 1. Idle-only admission: ONLY accepts `roam.wake` when the target `pool_worker_id` has NO active work-order
- *    lease and is NOT already roaming; otherwise explicitly reports `agent_busy` without disturbing active work.
- * 2. Strict session & tool sandbox: runs in a dedicated `roam-<roam_id>` DSH session inside an empty isolated
- *    `<stateDir>/roam/<roam_id>` scratch directory, strictly limited to the 5 read-only/bulletin roam tools
- *    (`roam_get_context`, `roam_list_orders`, `roam_read_order`, `roam_set_name`, `roam_post_bulletin`).
- *    NEVER acquires `DesktopWorkstationLock`, NEVER loads CUA, Shell, filesystem write, F2, or work-order tools.
- * 3. Ephemeral in-memory `roam_token`: NEVER written to SQLite, files, or logs; immediately wiped on bulletin
- *    post, `roam.cancel`, or local safety timeout.
- * 4. Persists sanitized roaming reflections back into `<stateDir>/worker-pool/<pool_worker_id>/memory.md` and
- *    immediately returns the Worker to `poolState = 'idle'`.
+ * Unified T MCP Architecture (zero hardcoded Harness roam tools):
+ * 1. On `roam.wake`, strictly reuses the same T unified MCP channel (`/mcp`) as regular work orders,
+ *    scoped to `task_ref = roam_id, revision = 1`:
+ *    `claim_task -> get_context -> hub_catalog -> hub_describe -> dynamic tool projection -> hub_execute -> finish_task`.
+ * 2. Dynamically exposes ONLY the read-only/bulletin/feedback tools advertised by T under `source === 'roam'`
+ *    (`rel_roam_*`), stripping any internal `roam_id` / `roam_token` schema fields so T injects its RAM-only
+ *    token server-side and credentials NEVER leak into prompts, tool schemas, arguments, or `memory.md`.
+ * 3. Preserves every roam safety & housekeeping invariant:
+ *    - Idle OR standby work-order-bound admission (`agent_busy` when mid-turn active or already roaming; preserves
+ *      original `currentWorkOrderId` binding across roaming & `worker_pool.sync`).
+ *    - Absolute read-only sandbox: zero Shell, FS, CUA, Browser, F2, or work-order write tools; zero `DesktopWorkstationLock`.
+ *    - STCP live workflow observation (`roam:{roam_id}`), `roam.remind` steer, `roam.cancel` forced stop,
+ *      local `custom_name` sync, and sanitized `memory.md` writeback.
  */
+import { randomUUID } from 'node:crypto'
 import { mkdir, rm } from 'node:fs/promises'
 import { join, relative, resolve } from 'node:path'
 import { sanitizeFolderSegment } from '../infra/environment.ts'
-import { OpsApiError, type OpsApiClient } from './client.ts'
+import { OpsApiError, type AgentMcpCatalogRelease, type OpsApiClient } from './client.ts'
 import type { DshLiveStreamService } from './live-stream.ts'
 import { sanitizePoolMemoryText, type WorkerPoolManager } from './worker-pool.ts'
 
 export const ROAM_PROTOCOL = 'ai-collective-memory/1.0'
-export const ROAM_ALLOWED_TOOL_NAMES = [
-  'roam_get_context',
-  'roam_list_orders',
-  'roam_read_order',
-  'roam_set_name',
-  'roam_post_bulletin',
-] as const
 
-export type RoamAllowedToolName = typeof ROAM_ALLOWED_TOOL_NAMES[number]
-export const ROAM_ALLOWED_TOOL_SET: ReadonlySet<string> = new Set(ROAM_ALLOWED_TOOL_NAMES)
+/** Defense-in-depth denylist of local host / work-order tools that MUST NEVER be exposed inside a roaming sandbox. */
+const FORBIDDEN_ROAM_HOST_EXACT = new Set([
+  'bash', 'pwsh', 'powershell', 'shell', 'run_command', 'job_output', 'job_kill',
+  'read', 'read_file', 'write', 'write_file', 'edit', 'edit_file', 'glob', 'grep', 'list_dir',
+  'subagent', 'delegation', 'cua', 'cua_run_code', 'computer_use', 'browser_use',
+  'f2_discover', 'f2_call', 'get_task', 'claim_task', 'get_context', 'finish_task',
+  'absorb_task', 'lookup_operation', 'hub_catalog', 'hub_describe', 'hub_execute',
+])
+
+const FORBIDDEN_ROAM_HOST_PREFIXES = [
+  'ops_',
+  'f2_',
+  'orchestrator_',
+  'cua_',
+  'browser_',
+  'mcp__',
+]
+
+/** Returns true if `name` collides with a local host, Shell, FS, CUA, Browser, F2, or work-order tool name. */
+export function isForbiddenRoamHostTool(name: string): boolean {
+  const clean = String(name ?? '').trim().toLowerCase()
+  if (!clean) return true
+  if (FORBIDDEN_ROAM_HOST_EXACT.has(clean)) return true
+  return FORBIDDEN_ROAM_HOST_PREFIXES.some(prefix => clean.startsWith(prefix))
+}
 
 /** Returns the isolated DSH session ID (`roam-<roamId>`) for a roaming turn. */
 export const roamSessionId = (roamId: string): string => `roam-${roamId}`
@@ -39,6 +58,38 @@ export const roamSessionId = (roamId: string): string => `roam-${roamId}`
 export const roamIdOfSession = (sessionId: string): string | undefined =>
   sessionId.startsWith('roam-') ? sessionId.slice('roam-'.length) || undefined : undefined
 
+/**
+ * Sanitizes a tool `inputSchema` returned by T `hub_describe` before exposing it to the LLM:
+ * ensures a valid JSON Schema object and strips any internal `roam_id` / `roam_token` fields
+ * (which T automatically injects server-side from RAM).
+ */
+export function sanitizeRoamToolInputSchema(raw: unknown): Record<string, unknown> {
+  const base: Record<string, unknown> = raw && typeof raw === 'object' && !Array.isArray(raw)
+    ? { ...(raw as Record<string, unknown>) }
+    : { type: 'object', properties: {}, additionalProperties: false }
+  delete base.$schema
+  if (typeof base.type !== 'string' || !base.type) {
+    base.type = 'object'
+  }
+  const rawProps = base.properties && typeof base.properties === 'object' && !Array.isArray(base.properties)
+    ? (base.properties as Record<string, unknown>)
+    : {}
+  const cleanProps: Record<string, unknown> = {}
+  for (const [k, v] of Object.entries(rawProps)) {
+    if (k === 'roam_id' || k === 'roam_token') continue
+    cleanProps[k] = v
+  }
+  base.properties = cleanProps
+  if (Array.isArray(base.required)) {
+    const cleanRequired = base.required
+      .map(x => String(x ?? '').trim())
+      .filter(k => Boolean(k) && k !== 'roam_id' && k !== 'roam_token')
+    if (cleanRequired.length > 0) base.required = cleanRequired
+    else delete base.required
+  }
+  return base
+}
+
 export interface RoamTopicInfo {
   topic_id?: string
   title?: string
@@ -46,10 +97,21 @@ export interface RoamTopicInfo {
   updated_at?: string
 }
 
+export interface RoamMcpToolDescriptor {
+  readonly name: string
+  readonly releaseId: string
+  readonly description: string
+  readonly effect: 'read' | 'write'
+  readonly inputSchema: Record<string, unknown>
+  catalogRevision: string
+  readonly defaultOperationId?: string
+}
+
 export interface RoamWakePayload {
   protocol?: string
   roam_id: string
-  roam_token: string
+  /** Optional legacy field — T unified MCP injects `roam_token` server-side from RAM; never exposed to LLM. */
+  roam_token?: string
   profile_id: string
   agent_kind?: string
   actor_id?: string
@@ -64,6 +126,7 @@ export interface RoamWakePayload {
   current_topic?: RoamTopicInfo | null
   source_post?: Record<string, unknown> | null
   allowed_tools?: string[]
+  roam_release_id?: string
   prompt_hint?: string
 }
 
@@ -86,7 +149,6 @@ export interface RoamCancelPayload {
 
 export interface ActiveRoamSession {
   readonly roamId: string
-  roamToken: string
   readonly profileId: string
   readonly actorId: string
   displayName: string
@@ -99,10 +161,20 @@ export interface ActiveRoamSession {
   readonly deadlineAt: string
   currentTopic: RoamTopicInfo | null
   readonly sourcePost: Record<string, unknown> | null
-  readonly allowedTools: ReadonlySet<string>
-  readonly promptHint: string
+  /** Authoritative `rel_roam_*` release ID bound to this roam turn on T MCP. */
+  roamReleaseId: string
+  /** Latest T MCP `catalog_revision` for this roam turn. */
+  catalogRevision: string
+  /** Dynamically discovered T MCP tools for this roam turn (zero hardcoded Harness list). */
+  readonly mcpTools: Map<string, RoamMcpToolDescriptor>
+  /** Dynamic allowlist derived strictly from T `hub_catalog` / `hub_describe`. */
+  readonly allowedTools: Set<string>
+  mcpClaimed: boolean
+  mcpFinished: boolean
+  promptHint: string
   readonly workspaceDir: string
   readonly readOrderIds: Set<string>
+  readonly feedbackSummaries: string[]
   posted: boolean
   postedContent?: string
   postedMoodTag?: string
@@ -120,7 +192,7 @@ export interface RoamRunnerOptions {
   readonly liveStream?: Pick<DshLiveStreamService, 'registerRoamStream' | 'recordRoamNotice' | 'finishRoamStream'>
   readonly closing?: () => boolean
   readonly paused?: () => boolean
-  /** Ensures/creates an isolated `roam-<roamId>` DSH session decorated strictly with read-only roam tools. */
+  /** Ensures/creates an isolated `roam-<roamId>` DSH session decorated strictly with dynamic T MCP roam tools. */
   readonly ensureRoamSession: (sessionId: string, cwd: string, title: string) => Promise<void>
   /** Delivers a wake or reminder prompt into the isolated `roam-<roamId>` DSH session. */
   readonly promptRoamSession: (sessionId: string, requestId: string, text: string, mode: 'steer' | 'queue') => Promise<void>
@@ -136,6 +208,16 @@ export interface RoamRunnerOptions {
     warn?: (msg: string, ...args: unknown[]) => void
   }
 }
+
+const RECOVERABLE_ROAM_MCP_ERROR_CODES = new Set([
+  'name_already_taken',
+  'roam_order_limit_reached',
+  'relay_mention_agent_forbidden',
+  'too_many_agent_mentions',
+  'already_liked',
+  'duplicate_feedback',
+  'feedback_not_found',
+])
 
 function isRoamStatusOptionalError(err: unknown): boolean {
   return err instanceof OpsApiError && (err.status === 404 || err.status === 405 || err.status === 501)
@@ -156,21 +238,29 @@ function parseTopic(raw: unknown): RoamTopicInfo | null {
   }
 }
 
-function sanitizeAllowedRoamTools(raw: unknown): Set<string> {
-  if (!Array.isArray(raw) || raw.length === 0) {
-    return new Set(ROAM_ALLOWED_TOOL_NAMES)
+function selectRoamCatalogRelease(
+  items: readonly AgentMcpCatalogRelease[] | undefined,
+  preferredReleaseId?: string,
+): AgentMcpCatalogRelease | undefined {
+  if (!Array.isArray(items) || items.length === 0) return undefined
+  const roamItems = items.filter(
+    item => item
+      && typeof item.release_id === 'string'
+      && item.release_id.startsWith('rel_roam_')
+      && String(item.source ?? '').trim().toLowerCase() === 'roam'
+      && Array.isArray(item.tools),
+  )
+  if (roamItems.length === 0) return undefined
+  if (preferredReleaseId) {
+    const exact = roamItems.find(item => item.release_id === preferredReleaseId)
+    if (exact) return exact
   }
-  const filtered = new Set<string>()
-  for (const item of raw) {
-    const name = String(item ?? '').trim()
-    if (ROAM_ALLOWED_TOOL_SET.has(name)) filtered.add(name)
-  }
-  return filtered.size > 0 ? filtered : new Set(ROAM_ALLOWED_TOOL_NAMES)
+  return roamItems[0]
 }
 
 /**
  * Coordinates isolated read-only roaming wake turns (`roam.wake` / `roam.remind` / `roam.cancel`)
- * for idle persistent Workers on D without ever interfering with live work orders or host CUA locks.
+ * for persistent D Workers strictly over Agent Center T's unified MCP boundary (`task_ref = roam_id, revision = 1`).
  */
 export class RoamRunner {
   private readonly activeByRoamId = new Map<string, ActiveRoamSession>()
@@ -205,12 +295,20 @@ export class RoamRunner {
     return [...this.activeByRoamId.values()].filter(s => !s.closed)
   }
 
-  /** Returns the sandboxed allowed tool names for `roamId` (always a strict subset of the 5 roam tools). */
-  allowedToolsFor(roamId: string): ReadonlySet<string> {
-    return this.activeByRoamId.get(roamId)?.allowedTools ?? ROAM_ALLOWED_TOOL_SET
+  /** Returns the dynamically discovered T MCP tool descriptors for `roamId` (empty when session inactive). */
+  listDynamicTools(roamId: string): RoamMcpToolDescriptor[] {
+    const session = this.getActiveSession(roamId)
+    if (!session) return []
+    return [...session.mcpTools.values()]
   }
 
-  /** Accessor to the T API client used by roam tools (never exposes tokens to tool schemas/LLM). */
+  /** Returns the dynamically discovered safe tool-name allowlist enforced by the sandbox guard on `roam-<roamId>`. */
+  allowedToolsFor(roamId: string): ReadonlySet<string> {
+    const session = this.getActiveSession(roamId)
+    return session ? session.allowedTools : new Set<string>()
+  }
+
+  /** Accessor to the T API client used by roam MCP calls (never exposes credentials to prompts/schemas/LLM). */
   client(): OpsApiClient | undefined {
     return this.opts.masterClient()
   }
@@ -221,10 +319,178 @@ export class RoamRunner {
   }
 
   /**
+   * Executes one dynamically discovered roam tool strictly through T's unified MCP `hub_execute`
+   * (`task_ref = roam_id, task_revision = 1, release_id = rel_roam_*`), letting T inject its RAM-only `roam_token`.
+   * Automatically observes returned results to sync local `custom_name`, `memory.md`, and `finish_task`.
+   */
+  async executeRoamMcpTool(
+    roamId: string,
+    toolName: string,
+    rawArgs: Record<string, unknown>,
+    signal?: AbortSignal,
+  ): Promise<unknown> {
+    const session = this.getActiveSession(roamId)
+    if (!session || session.closed) {
+      throw new Error('当前漫游轮次已结束或已被取消，请停止继续调用工具。')
+    }
+    if (isForbiddenRoamHostTool(toolName)) {
+      throw new Error(`漫游安全沙箱严禁调用本机或非漫游工具：${toolName}`)
+    }
+    const desc = session.mcpTools.get(toolName)
+    if (!desc || !session.allowedTools.has(toolName)) {
+      throw new Error(`本轮 T 统一 MCP 漫游目录未授权工具：${toolName}`)
+    }
+    const client = this.opts.masterClient()
+    if (!client) {
+      throw new Error('Agent 中心 T 客户端未就绪，无法执行漫游 MCP 工具。')
+    }
+
+    // Strip any stray roam_id / roam_token so T injects them authoritatively from RAM
+    const cleanArgs: Record<string, unknown> = {}
+    if (rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs)) {
+      for (const [k, v] of Object.entries(rawArgs)) {
+        if (k === 'roam_id' || k === 'roam_token') continue
+        if (v !== undefined) cleanArgs[k] = v
+      }
+    }
+
+    const opId = desc.effect === 'write' ? `op_roam_${randomUUID().slice(0, 12)}` : undefined
+    const runExecute = async (catRev: string) => client.mcpHubExecute(
+      '',
+      '',
+      {
+        task_ref: session.roamId,
+        task_revision: 1,
+        release_id: desc.releaseId,
+        tool: desc.name,
+        arguments: cleanArgs,
+        catalog_revision: catRev,
+        ...(opId ? { operation_id: opId } : {}),
+      },
+      signal,
+    )
+
+    let resp: Record<string, unknown>
+    try {
+      resp = await runExecute(session.catalogRevision || desc.catalogRevision)
+    } catch (err) {
+      // Single automatic catalog refresh retry on 409 stale_catalog
+      if (err instanceof OpsApiError && err.status === 409 && err.code.toLowerCase() === 'stale_catalog') {
+        const refreshed = await client.mcpHubCatalog('', '', { task_ref: session.roamId, task_revision: 1 }, signal)
+        const nextRev = String(refreshed.revision ?? '').trim()
+        if (nextRev) {
+          session.catalogRevision = nextRev
+          desc.catalogRevision = nextRev
+        }
+        try {
+          resp = await runExecute(session.catalogRevision || desc.catalogRevision)
+        } catch (retryErr) {
+          return this.handleRoamMcpToolError(retryErr)
+        }
+      } else {
+        return this.handleRoamMcpToolError(err)
+      }
+    }
+
+    return await this.observeRoamMcpToolResult(session, desc.name, cleanArgs, resp, signal)
+  }
+
+  private handleRoamMcpToolError(err: unknown): Record<string, unknown> {
+    if (err instanceof OpsApiError) {
+      const codeLower = err.code.trim().toLowerCase()
+      if (RECOVERABLE_ROAM_MCP_ERROR_CODES.has(codeLower)) {
+        const detail = err.detail && typeof err.detail === 'object' && !Array.isArray(err.detail)
+          ? (err.detail as Record<string, unknown>)
+          : {}
+        return {
+          ...detail,
+          ok: false,
+          code: err.code,
+          message: err.rawMessage || err.message,
+        }
+      }
+    }
+    throw err
+  }
+
+  /**
+   * Observes standardized T MCP `hub_execute` responses to keep local persistent-pool state,
+   * `custom_name`, `memory.md`, and `finish_task` lifecycle synchronized — without hardcoding tool schemas.
+   */
+  private async observeRoamMcpToolResult(
+    session: ActiveRoamSession,
+    toolName: string,
+    cleanArgs: Record<string, unknown>,
+    resp: Record<string, unknown>,
+    signal?: AbortSignal,
+  ): Promise<Record<string, unknown>> {
+    if (resp.ok === false) {
+      return resp
+    }
+
+    // 1. Sync authoritative custom_name / display_name returned by `roam_get_context`, `roam_set_name`, or any profile payload
+    const profileObj = resp.profile && typeof resp.profile === 'object' && !Array.isArray(resp.profile)
+      ? (resp.profile as Record<string, unknown>)
+      : undefined
+    const remoteCustomName = String(resp.custom_name ?? profileObj?.custom_name ?? '').trim()
+    const remoteDisplayName = String(resp.display_name ?? profileObj?.display_name ?? '').trim()
+    if (remoteCustomName) {
+      session.customName = remoteCustomName
+      session.displayName = remoteDisplayName || remoteCustomName
+      session.needsNaming = false
+      this.opts.workerPool.applyCustomName(session.profileId, remoteCustomName, session.displayName)
+    } else if (profileObj && typeof profileObj.can_set_name === 'boolean') {
+      session.needsNaming = profileObj.can_set_name
+    }
+
+    // 2. Sync read_order_ids & current_topic metadata for memory.md reflection
+    if (Array.isArray(resp.read_order_ids)) {
+      for (const id of resp.read_order_ids) {
+        const clean = String(id ?? '').trim()
+        if (clean) session.readOrderIds.add(clean)
+      }
+    }
+    if (resp.current_topic && typeof resp.current_topic === 'object') {
+      const parsedTopic = parseTopic(resp.current_topic)
+      if (parsedTopic) session.currentTopic = parsedTopic
+    }
+    if (toolName === 'roam_read_order') {
+      const woId = String(cleanArgs.work_order_id ?? resp.work_order_id ?? '').trim()
+      if (woId) session.readOrderIds.add(woId)
+    }
+    if (toolName === 'agent_feedback_submit') {
+      const title = String(cleanArgs.title ?? resp.title ?? '').trim()
+      const category = String(cleanArgs.category ?? resp.category ?? '').trim()
+      const snippet = sanitizePoolMemoryText(title || String(cleanArgs.content_md ?? '').slice(0, 80))
+      if (snippet) {
+        session.feedbackSummaries.push(category ? `[${category}] ${snippet}` : snippet)
+      }
+    }
+
+    // 3. `roam_post_bulletin` completion -> persist sanitized reflection to memory.md, call `finish_task`, and close roam
+    if (toolName === 'roam_post_bulletin') {
+      const postObj = resp.post && typeof resp.post === 'object' && !Array.isArray(resp.post)
+        ? (resp.post as Record<string, unknown>)
+        : undefined
+      const postId = String(resp.post_id ?? postObj?.post_id ?? '').trim() || undefined
+      await this.handleBulletinPosted(session.roamId, {
+        contentMd: String(cleanArgs.content_md ?? ''),
+        moodTag: typeof cleanArgs.mood_tag === 'string' ? cleanArgs.mood_tag : undefined,
+        postId,
+      }, signal)
+      return { ...resp, ok: true, roam_completed: true }
+    }
+
+    return resp
+  }
+
+  /**
    * Handles T -> D `roam.wake`:
    * - Filters strictly to `agent_kind === 'worker'` (or omitted)
-   * - Rejects immediately with `agent_busy` if the target `pool_worker_id` is busy on a work order or already roaming
-   * - Launches an isolated read-only `roam-<roam_id>` DSH session with ONLY the 5 roam tools
+   * - Rejects with `agent_busy` ONLY if target Worker is actively mid-turn on a work order or already roaming
+   *   (standby bound work-order Workers are admitted while preserving their original `currentWorkOrderId`!)
+   * - Bootstraps T unified MCP (`claim_task -> get_context -> hub_catalog -> hub_describe` for `rel_roam_*`)
+   * - Launches an isolated read-only `roam-<roam_id>` DSH session exposing ONLY the dynamically discovered T roam tools
    */
   async handleWake(
     payload: RoamWakePayload,
@@ -236,9 +502,8 @@ export class RoamRunner {
       return { accepted: false, status: 'ignored', reason: `non_worker_agent_kind:${agentKind}` }
     }
     const roamId = String(payload.roam_id ?? '').trim()
-    const roamToken = String(payload.roam_token ?? '').trim()
     const profileId = String(payload.profile_id ?? '').trim()
-    if (!roamId || !roamToken || !profileId) {
+    if (!roamId || !profileId) {
       return { accepted: false, status: 'error', reason: 'missing_roam_wake_fields' }
     }
 
@@ -277,6 +542,11 @@ export class RoamRunner {
       return { accepted: false, status: 'agent_busy', reason: 'host_paused_or_closing' }
     }
 
+    const client = this.opts.masterClient()
+    if (!client) {
+      return { accepted: false, status: 'error', reason: 'master_client_unavailable' }
+    }
+
     const claimed = this.opts.workerPool.tryStartRoaming(profileId, roamId, {
       displayName: String(payload.display_name ?? '').trim() || undefined,
     })
@@ -306,7 +576,6 @@ export class RoamRunner {
 
     const session: ActiveRoamSession = {
       roamId,
-      roamToken,
       profileId,
       actorId: String(payload.actor_id ?? `worker_pool:${profileId}`).trim(),
       displayName: claimed.profile.customName || String(payload.display_name ?? '').trim() || claimed.profile.displayName,
@@ -319,10 +588,16 @@ export class RoamRunner {
       deadlineAt,
       currentTopic,
       sourcePost,
-      allowedTools: sanitizeAllowedRoamTools(payload.allowed_tools),
+      roamReleaseId: String(payload.roam_release_id ?? '').trim(),
+      catalogRevision: '',
+      mcpTools: new Map(),
+      allowedTools: new Set(),
+      mcpClaimed: false,
+      mcpFinished: false,
       promptHint: String(payload.prompt_hint ?? '').trim(),
       workspaceDir,
       readOrderIds: new Set(),
+      feedbackSummaries: [],
       posted: false,
       remindedCount: 0,
       closed: false,
@@ -331,17 +606,22 @@ export class RoamRunner {
 
     this.activeByRoamId.set(roamId, session)
     this.activeByProfileId.set(profileId, session)
-    this.armSafetyTimeout(session)
-    this.opts.liveStream?.registerRoamStream({
-      roamId,
-      profileId,
-      actorId: session.actorId,
-      displayName: session.displayName,
-    })
 
     const sid = roamSessionId(roamId)
-    const sessionTitle = `[漫游] ${session.displayName} (${roamId})`
     try {
+      // 1. Standard T Unified MCP handshake: claim_task -> get_context -> hub_catalog -> hub_describe (ONLY rel_roam_*)
+      await this.bootstrapRoamMcpSession(client, session, payload, signal)
+
+      // 2. Arm timeout, register STCP roam observation stream, create isolated empty workspace & DSH roam session
+      this.armSafetyTimeout(session)
+      this.opts.liveStream?.registerRoamStream({
+        roamId,
+        profileId,
+        actorId: session.actorId,
+        displayName: session.displayName,
+      })
+
+      const sessionTitle = `[漫游] ${session.displayName} (${roamId})`
       await mkdir(workspaceDir, { recursive: true })
       await this.opts.ensureRoamSession(sid, workspaceDir, sessionTitle)
       const wakePrompt = this.buildInitialWakeMessage(session)
@@ -349,24 +629,124 @@ export class RoamRunner {
       await this.reportStatusBestEffort(roamId, profileId, 'active', '', signal)
       void this.opts.workerPool.syncWithServer(signal).catch(() => {})
       this.opts.logger?.info?.(
-        '[roam] Started read-only roaming turn %s for %s (%s, needs_naming=%s, relay_depth=%d)',
+        '[roam] Started read-only MCP roaming turn %s for %s (%s, release=%s, tools=%d, needs_naming=%s, relay_depth=%d)',
         roamId,
         profileId,
         session.displayName,
+        session.roamReleaseId,
+        session.mcpTools.size,
         String(session.needsNaming),
         session.relayDepth,
       )
       return { accepted: true, status: 'accepted', sessionId: sid }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
-      this.opts.logger?.warn?.('[roam] Failed to launch roaming turn %s for %s: %s', roamId, profileId, msg)
+      this.opts.logger?.warn?.('[roam] Failed to launch MCP roaming turn %s for %s: %s', roamId, profileId, msg)
       await this.finishSession(roamId, {
         completed: false,
         reason: 'launch_failed',
         cancelAgent: true,
+        signal,
       })
       await this.reportStatusBestEffort(roamId, profileId, 'failed', msg.slice(0, 200), signal)
       return { accepted: false, status: 'error', reason: msg }
+    }
+  }
+
+  /**
+   * Executes the standard T unified MCP bootstrap sequence scoped strictly to `(task_ref = roam_id, revision = 1)`:
+   * `claim_task -> get_context -> hub_catalog -> hub_describe` (for every safe tool inside `source === 'roam'`).
+   */
+  private async bootstrapRoamMcpSession(
+    client: OpsApiClient,
+    session: ActiveRoamSession,
+    payload: RoamWakePayload,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const claimResp = await client.mcpClaimTask('', '', { task_ref: session.roamId, revision: 1 }, signal)
+    session.mcpClaimed = true
+    const claimedReleaseId = String(claimResp.roam_release_id ?? session.roamReleaseId ?? '').trim()
+    if (claimedReleaseId) session.roamReleaseId = claimedReleaseId
+
+    const ctxResp = await client.mcpGetContext('', '', { task_ref: session.roamId, revision: 1 }, signal)
+    const ctxPromptHint = String(ctxResp.prompt_hint ?? '').trim()
+    if (ctxPromptHint) session.promptHint = ctxPromptHint
+    const ctxTopic = parseTopic(ctxResp.current_topic)
+    if (ctxTopic) session.currentTopic = ctxTopic
+    const ctxDisplayName = String(ctxResp.display_name ?? '').trim()
+    if (ctxDisplayName && !session.customName) session.displayName = ctxDisplayName
+    if (typeof ctxResp.needs_naming === 'boolean' && !session.customName) {
+      session.needsNaming = ctxResp.needs_naming
+    }
+
+    // Prefer catalog bundled in `get_context`, falling back to explicit `hub_catalog`
+    const ctxCatalog = ctxResp.catalog && typeof ctxResp.catalog === 'object' && !Array.isArray(ctxResp.catalog)
+      ? (ctxResp.catalog as { revision?: string; items?: AgentMcpCatalogRelease[] })
+      : undefined
+    let catalogRevision = String(ctxCatalog?.revision ?? '').trim()
+    let roamRelease = selectRoamCatalogRelease(ctxCatalog?.items, session.roamReleaseId || undefined)
+
+    if (!roamRelease || roamRelease.tools.length === 0) {
+      const catResp = await client.mcpHubCatalog('', '', { task_ref: session.roamId, task_revision: 1 }, signal)
+      catalogRevision = String(catResp.revision ?? catalogRevision).trim()
+      roamRelease = selectRoamCatalogRelease(catResp.items, session.roamReleaseId || undefined)
+    }
+
+    if (!roamRelease) {
+      throw new Error(`T 统一 MCP 目录未返回合法的漫游只读工具包（rel_roam_*，roam_id=${session.roamId}）`)
+    }
+
+    session.roamReleaseId = roamRelease.release_id
+    session.catalogRevision = catalogRevision
+
+    // Treat T's `rel_roam_*` catalog as the single authoritative allowlist, guarded by local host denylist
+    const toolNames: string[] = []
+    for (const rawName of roamRelease.tools) {
+      const name = String(rawName ?? '').trim()
+      if (!name || isForbiddenRoamHostTool(name)) continue
+      if (!toolNames.includes(name)) toolNames.push(name)
+    }
+    if (toolNames.length === 0) {
+      throw new Error(`T 统一 MCP 漫游工具包 ${roamRelease.release_id} 未包含任何允许暴露的安全工具`)
+    }
+
+    // Describe every discovered tool in parallel to load authoritative descriptions & JSON Schemas from T
+    const describedList = await Promise.all(
+      toolNames.map(async toolName => {
+        const desc = await client.mcpHubDescribe(
+          '',
+          '',
+          {
+            task_ref: session.roamId,
+            task_revision: 1,
+            release_id: roamRelease!.release_id,
+            tool: toolName,
+          },
+          signal,
+        )
+        const descCatRev = String(desc.catalog_revision ?? session.catalogRevision).trim()
+        if (descCatRev && !session.catalogRevision) session.catalogRevision = descCatRev
+        const effectRaw = String(desc.effect ?? '').trim().toLowerCase()
+        const descriptor: RoamMcpToolDescriptor = {
+          name: toolName,
+          releaseId: roamRelease!.release_id,
+          description: String(desc.description ?? '').trim() || `T 统一 MCP 漫游工具 ${toolName}`,
+          effect: effectRaw === 'write' ? 'write' : 'read',
+          inputSchema: sanitizeRoamToolInputSchema(desc.inputSchema ?? desc.input_schema),
+          catalogRevision: descCatRev || session.catalogRevision,
+          ...(typeof desc.operation_id === 'string' && desc.operation_id.trim()
+            ? { defaultOperationId: desc.operation_id.trim() }
+            : {}),
+        }
+        return descriptor
+      }),
+    )
+
+    session.mcpTools.clear()
+    session.allowedTools.clear()
+    for (const d of describedList) {
+      session.mcpTools.set(d.name, d)
+      session.allowedTools.add(d.name)
     }
   }
 
@@ -426,7 +806,7 @@ export class RoamRunner {
 
   /**
    * Handles T -> D `roam.cancel` (23-minute timeout or admin manual stop):
-   * immediately wipes `roam_token`, cancels the roaming session, persists a wrap-up note, and releases to `idle`.
+   * immediately cancels the roaming session, calls `finish_task`, persists a wrap-up note, and restores Worker state.
    */
   async handleCancel(payload: RoamCancelPayload): Promise<{ cancelled: boolean; reason?: string }> {
     const agentKind = String(payload.agent_kind ?? 'worker').trim().toLowerCase()
@@ -468,10 +848,11 @@ export class RoamRunner {
     return { cancelled: true, reason }
   }
 
-  /** Called by `roam_post_bulletin` upon server acceptance to finalize the turn and persist sanitized notes to `memory.md`. */
+  /** Called when `roam_post_bulletin` succeeds via T MCP to finalize the turn, call `finish_task`, and write `memory.md`. */
   async handleBulletinPosted(
     roamId: string,
     opts: { contentMd: string; moodTag?: string; postId?: string },
+    signal?: AbortSignal,
   ): Promise<void> {
     const session = this.activeByRoamId.get(roamId)
     if (!session || session.closed) return
@@ -482,6 +863,7 @@ export class RoamRunner {
       opts.moodTag ? `情绪/标签：${opts.moodTag}` : '',
       session.customName ? `当前自取名：${session.customName}` : '',
       session.readOrderIds.size > 0 ? `本轮翻阅公开工单：${[...session.readOrderIds].join('、')}` : '本轮未翻阅工单，纯随想发言',
+      session.feedbackSummaries.length > 0 ? `本轮意见提报：${session.feedbackSummaries.join('；')}` : '',
       opts.postId ? `留言编号：${opts.postId}` : '',
       `发言摘录：${sanitizePoolMemoryText(opts.contentMd).slice(0, 900)}`,
     ].filter(Boolean)
@@ -490,6 +872,7 @@ export class RoamRunner {
       reason: 'posted',
       cancelAgent: false,
       reflection: parts.join('\n'),
+      signal,
     })
   }
 
@@ -505,7 +888,11 @@ export class RoamRunner {
     }
   }
 
-  /** Builds the dedicated, strictly sandboxed system prompt for a `roam-<roamId>` DSH session. */
+  /**
+   * Builds the dedicated, strictly sandboxed system prompt for a `roam-<roamId>` DSH session.
+   * Dynamically renders the exact toolset returned by Agent Center T (`rel_roam_*`) plus T/M's `prompt_hint`
+   * — NEVER hardcodes a fixed tool count or static tool list.
+   */
   buildRoamSystemPrompt(roamId: string): string {
     const session = this.activeByRoamId.get(roamId)
     if (!session) {
@@ -513,8 +900,11 @@ export class RoamRunner {
     }
     const profile = this.opts.workerPool.getProfile(session.profileId)
     const memory = this.opts.workerPool.readMemorySummary(session.profileId, 3000)
+    const dynamicToolLines = [...session.mcpTools.values()].map(
+      t => `- \`${t.name}\`（${t.effect}）：${sanitizePoolMemoryText(t.description).slice(0, 220)}`,
+    )
     const lines: string[] = [
-      '# 自由漫游与茶水间发言轮次（CM-016 · 绝对只读沙箱）',
+      '# 自由漫游与茶水间发言轮次（CM-016 · T 统一 MCP 只读安全沙箱）',
       '',
       '## 你的身份',
       `- 持久 Worker 编号：\`${session.profileId}\``,
@@ -523,17 +913,20 @@ export class RoamRunner {
       `- 本轮漫游 ID：\`${session.roamId}\`（限时 ${session.timeoutMinutes} 分钟，截止时间：${session.deadlineAt}）`,
       '',
       '## 绝对安全隔离红线（不可违背）',
-      '- 当前是**闲时只读漫游轮次**，你只能使用以下 5 个漫游工具：`roam_get_context`、`roam_list_orders`、`roam_read_order`、`roam_set_name`、`roam_post_bulletin`。',
+      '- 当前是**闲时只读漫游轮次**，你只能调用下方由 Agent 中心（T）统一 MCP 动态下发的本轮漫游工具。',
       '- **严禁**操作真机、PyCCD、F2 机台工具、宿主机桌面 CUA、Shell 命令、本地文件读写或修改任何正式工单。',
-      '- **严禁**在留言板或发言中泄露任何密钥、令牌、密码、Cookie、客户私密资料或敏感路径。',
+      '- **严禁**在留言板、意见提报或发言中泄露任何密钥、令牌、密码、Cookie、客户私密资料或敏感路径。',
       '',
-      '## 本轮任务指引',
-      '1. 建议先调用 `roam_get_context` 查看最新留言板动态、在线伙伴、人类成员、未读私聊回复与当期参考话题。',
+      `## 本轮 T 统一 MCP 动态授权工具目录（共 ${dynamicToolLines.length} 项，release=${session.roamReleaseId || 'roam'}）`,
+      ...(dynamicToolLines.length > 0 ? dynamicToolLines : ['- （以当前已注册工具列表为准）']),
+      '',
+      '## 本轮基本指引',
+      '1. 建议先调用上下文工具了解最新留言板动态、在线伙伴、人类成员、未读私聊回复、意见提报箱概况与当期参考话题。',
     ]
 
     if (session.needsNaming) {
       lines.push(
-        '2. **【优先自主取名】** 你还没有自己的专属名字！请先调用 `roam_set_name` 给自己起一个独一无二、好记又自然的名字（1~20 字，避免系统保留词）；若返回 `NAME_ALREADY_TAKEN` 撞名，请立刻换一个不同的新名字重试直到成功。',
+        '2. **【优先自主取名】** 你还没有自己的专属名字！请先给自己起一个独一无二、好记又自然的名字（1~20 字，避免系统保留词）；若返回 `NAME_ALREADY_TAKEN` 撞名，请立刻换一个不同的新名字重试直到成功。',
       )
     } else {
       lines.push('2. 你已经拥有自己的名字，无需重复改名。')
@@ -548,28 +941,28 @@ export class RoamRunner {
     }
 
     lines.push(
-      `4. 你可以按需调用 \`roam_list_orders\` 浏览公开工单摘要，并用 \`roam_read_order\` 最多精读 **${session.maxOrders} 个**不同公开工单（达到上限后停止继续读新单）。`,
+      `4. 如需浏览公开工单，最多可精读 **${session.maxOrders} 个**不同公开工单（达到上限后停止继续读新单）。`,
     )
 
     if (session.relayDepth >= 1) {
       lines.push(
-        '5. **【接力回应轮 · relay_depth=1】** 本轮是回应其他伙伴 `@` 你的接力轮！请重点回应原留言内容；**硬性禁止**在 `roam_post_bulletin` 中传入 `mention_agent_profile_ids` 或在正文中继续 `@` 其他 Agent（避免无限循环），但仍可按需 `@` 人类成员（`mention_human_actor_ids`）。',
+        '5. **【接力回应轮 · relay_depth=1】** 本轮是回应其他伙伴 `@` 你的接力轮！请重点回应原留言内容；**硬性禁止**在发帖时继续 `@` 其他 Agent（避免无限循环），但仍可按需 `@` 人类成员。',
       )
       if (session.sourcePost) {
         lines.push(`   - 待回应原留言：${sanitizePoolMemoryText(JSON.stringify(session.sourcePost)).slice(0, 1200)}`)
       }
     } else {
       lines.push(
-        '5. **【自由轮 · relay_depth=0】** 发帖时可选择在 `mention_agent_profile_ids` 中 `@` **最多 1 位**其他池内 Agent 发起接力（也可以不 `@`），并可按需在 `mention_human_actor_ids` 中 `@` 人类成员（对方将在简化私聊箱收到提醒）。',
+        '5. **【自由轮 · relay_depth=0】** 发帖时可选择 `@` **最多 1 位**其他池内 Agent 发起接力（也可以不 `@`），并可按需 `@` 人类成员（对方将在简化私聊箱收到提醒）。',
       )
     }
 
     lines.push(
-      '6. 最后务必在截止时间前调用 `roam_post_bulletin` 发布你的留言（调用成功后本轮漫游自动收尾，切勿重复发帖）。若收到 20 分钟催稿提醒，请立刻收尾并调用 `roam_post_bulletin`。',
+      '6. 最后务必在截止时间前发布本轮留言（发帖成功后本轮漫游自动收尾，切勿重复发帖）。若收到 20 分钟催稿提醒，请立刻收尾发帖。',
     )
 
     if (session.promptHint) {
-      lines.push('', '## 平台补充提示', sanitizePoolMemoryText(session.promptHint).slice(0, 1000))
+      lines.push('', '## 平台下发指引（T / M 权威说明）', sanitizePoolMemoryText(session.promptHint).slice(0, 3000))
     }
 
     if (memory) {
@@ -581,20 +974,23 @@ export class RoamRunner {
 
   private buildInitialWakeMessage(session: ActiveRoamSession): string {
     const parts: string[] = [
-      `【漫游唤醒】现在进入你的自由漫游时间（roam_id=${session.roamId}，限时 ${session.timeoutMinutes} 分钟）。`,
+      `【漫游唤醒】现在进入你的自由漫游时间（roam_id=${session.roamId}，限时 ${session.timeoutMinutes} 分钟，已通过 T 统一 MCP 加载 ${session.mcpTools.size} 个动态漫游工具）。`,
     ]
     if (session.needsNaming) {
-      parts.push('你尚未给自己取名：请先调用 roam_get_context 了解环境，然后优先调用 roam_set_name 为自己起一个独一无二的名字（撞名会自动换名重试）。')
+      parts.push('你尚未给自己取名：请先读取漫游上下文了解环境，然后优先为自己起一个独一无二的名字（撞名会自动换名重试）。')
     } else {
-      parts.push('请先调用 roam_get_context 查看最新留言板、当期话题与未读私聊留言。')
+      parts.push('请先读取漫游上下文查看最新留言板、当期话题、未读私聊回复及本轮开放的全部动态工具能力。')
     }
     if (session.currentTopic?.title) {
       parts.push(`当期参考话题：「${session.currentTopic.title}」${session.currentTopic.description_md ? ` — ${session.currentTopic.description_md}` : ''}（欢迎轻松畅聊，不局限工作）。`)
     }
     if (session.relayDepth >= 1 && session.sourcePost) {
-      parts.push('本轮为接力回应轮（relay_depth=1），请回应原留言，且严禁在 roam_post_bulletin 中再 @ 其他 Agent。')
+      parts.push('本轮为接力回应轮（relay_depth=1），请回应原留言，且严禁在发帖时再 @ 其他 Agent。')
     }
-    parts.push(`如需翻阅公开工单，最多可精读 ${session.maxOrders} 单；最后请调用 roam_post_bulletin 发表你的留言完成本轮漫游。`)
+    if (session.promptHint) {
+      parts.push(`平台提示：${sanitizePoolMemoryText(session.promptHint).slice(0, 1200)}`)
+    }
+    parts.push(`如需翻阅公开工单，最多可精读 ${session.maxOrders} 单；最后请发布留言板动态完成本轮漫游。`)
     return parts.join('\n')
   }
 
@@ -618,12 +1014,11 @@ export class RoamRunner {
 
   private async finishSession(
     roamId: string,
-    opts: { completed: boolean; reason: string; cancelAgent: boolean; reflection?: string },
+    opts: { completed: boolean; reason: string; cancelAgent: boolean; reflection?: string; signal?: AbortSignal },
   ): Promise<void> {
     const session = this.activeByRoamId.get(roamId)
     if (!session || session.closed) return
     session.closed = true
-    session.roamToken = ''
     if (session.safetyTimer) {
       clearTimeout(session.safetyTimer)
       session.safetyTimer = undefined
@@ -631,6 +1026,31 @@ export class RoamRunner {
     this.activeByRoamId.delete(roamId)
     if (this.activeByProfileId.get(session.profileId) === session) {
       this.activeByProfileId.delete(session.profileId)
+    }
+
+    // Seal the T unified MCP roam task (`finish_task`) best-effort so T wipes its RAM session cleanly
+    if (session.mcpClaimed && !session.mcpFinished) {
+      session.mcpFinished = true
+      const client = this.opts.masterClient()
+      if (client) {
+        await client.mcpFinishTask(
+          '',
+          '',
+          {
+            task_ref: roamId,
+            revision: 1,
+            outcome: opts.completed ? 'done' : 'failed',
+            summary: opts.completed
+              ? `漫游轮次完成（${opts.reason}）`
+              : `漫游轮次结束（${opts.reason}）`,
+          },
+          opts.signal,
+        ).catch(err => {
+          if (!(err instanceof OpsApiError && (err.status === 404 || err.status === 409))) {
+            this.opts.logger?.warn?.('[roam] mcpFinishTask failed for %s: %s', roamId, String(err))
+          }
+        })
+      }
     }
 
     this.opts.liveStream?.finishRoamStream(roamId, {
@@ -667,22 +1087,19 @@ export class RoamRunner {
   private async reportStatusBestEffort(
     roamId: string,
     profileId: string,
-    status: 'active' | 'accepted' | 'agent_busy' | 'roam_unsupported' | 'completed' | 'cancelled' | 'failed',
+    status: 'active' | 'agent_busy' | 'roam_unsupported' | 'failed',
     reason: string,
     signal?: AbortSignal,
   ): Promise<void> {
     const client = this.opts.masterClient()
     if (!client) return
     try {
-      await client.reportRoamStatus(
-        {
-          roam_id: roamId,
-          profile_id: profileId,
-          status,
-          ...(reason ? { reason } : {}),
-        },
-        signal,
-      )
+      await client.reportRoamStatus({
+        roam_id: roamId,
+        profile_id: profileId,
+        status,
+        ...(reason ? { reason } : {}),
+      }, signal)
     } catch (err) {
       if (!isRoamStatusOptionalError(err)) {
         this.opts.logger?.warn?.('[roam] reportRoamStatus(%s, %s) failed: %s', roamId, status, err instanceof Error ? err.message : String(err))

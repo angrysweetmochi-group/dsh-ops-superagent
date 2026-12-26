@@ -37,6 +37,8 @@ export interface WorkerPoolLeaseSummary {
   poolWorkerId?: string
   status: string
   workerRole: string
+  activeTaskState?: string
+  turnRunning?: boolean
   removedFromOrder?: boolean
   adminOverrideStopped?: boolean
   workOrderConnected?: boolean
@@ -123,6 +125,18 @@ function isLiveAdoptableWorkerLease(lease: WorkerPoolLeaseSummary): boolean {
   if (lease.status !== 'active' && lease.status !== 'paused') return false
   if (lease.removedFromOrder || lease.adminOverrideStopped) return false
   return true
+}
+
+/**
+ * Returns true ONLY when a bound work-order Worker is mid-turn actively working right now (`turnRunning` or `claimed`).
+ * A bound work-order Worker waiting in standby (`turnRunning === false && activeTaskState !== 'claimed'`) remains eligible
+ * for isolated read-only roaming while preserving its original `currentWorkOrderId` binding!
+ */
+function isLeaseActivelyWorking(lease: WorkerPoolLeaseSummary): boolean {
+  if (lease.turnRunning === true) return true
+  if (lease.activeTaskState === 'claimed') return true
+  if (lease.turnRunning === undefined && lease.activeTaskState === undefined) return true
+  return false
 }
 
 function isHistoricalTerminalLegacyWorkerLease(lease: WorkerPoolLeaseSummary): boolean {
@@ -646,11 +660,25 @@ export class WorkerPoolManager {
       }
     }
 
-    // Reconcile local profiles against live leases first
+    // Reconcile local profiles against live leases first (preserving active roaming & standby work-order binding!)
     const localProfiles = this.listProfiles()
     for (const p of localProfiles) {
       const liveLease = busyByPoolId.get(p.poolWorkerId)
-      if (liveLease) {
+      if (p.poolState === 'roaming' && p.currentRoamId) {
+        if (liveLease && (p.currentWorkOrderId !== liveLease.woId || p.currentInstanceKey !== liveLease.instanceKey)) {
+          this.saveProfile({
+            ...p,
+            currentWorkOrderId: liveLease.woId,
+            currentInstanceKey: liveLease.instanceKey,
+          })
+        } else if (!liveLease && (p.currentWorkOrderId || p.currentInstanceKey)) {
+          this.saveProfile({
+            ...p,
+            currentWorkOrderId: undefined,
+            currentInstanceKey: undefined,
+          })
+        }
+      } else if (liveLease) {
         if (p.poolState !== 'busy' || p.currentWorkOrderId !== liveLease.woId || p.currentInstanceKey !== liveLease.instanceKey) {
           this.saveProfile({
             ...p,
@@ -685,6 +713,8 @@ export class WorkerPoolManager {
           : (p.poolState === 'busy' || Boolean(liveLease))
             ? 'busy'
             : 'idle'
+      // Standby bound Workers keep their original `current_work_order_id` intact during roaming!
+      const boundWoId = (status === 'busy' || status === 'roaming') ? (liveLease?.woId ?? p.currentWorkOrderId ?? '') : ''
       return {
         pool_worker_id: p.poolWorkerId,
         default_code: p.defaultCode,
@@ -692,10 +722,10 @@ export class WorkerPoolManager {
         connected: !isOffline,
         roam_supported: true,
         roam_protocol: WORKER_POOL_ROAM_PROTOCOL,
-        current_work_order_id: status === 'busy' ? (liveLease?.woId ?? p.currentWorkOrderId ?? '') : '',
-        current_run_id: status === 'busy' ? (liveLease?.runId ?? '') : '',
-        current_worker_actor_id: status === 'busy' ? (liveLease?.workerActorId ?? '') : '',
-        work_order_connected: status === 'busy' ? Boolean(liveLease?.workOrderConnected) : false,
+        current_work_order_id: boundWoId,
+        current_run_id: boundWoId ? (liveLease?.runId ?? '') : '',
+        current_worker_actor_id: boundWoId ? (liveLease?.workerActorId ?? '') : '',
+        work_order_connected: boundWoId ? Boolean(liveLease?.workOrderConnected) : false,
         last_active_at: liveLease?.updatedAt ?? p.updatedAt ?? now,
         memory_summary: this.readMemorySummary(p.poolWorkerId, DEFAULT_SYNC_SUMMARY_CHARS),
       }
@@ -755,14 +785,16 @@ export class WorkerPoolManager {
             : parsed.poolState === 'busy' && parsed.currentWorkOrderId && !existing
               ? 'busy'
               : 'idle'
+        const keepBoundOrder = resolvedState === 'busy'
+          || (resolvedState === 'roaming' && Boolean(liveLease || existing?.currentWorkOrderId))
         const saved = this.saveProfile({
           poolWorkerId: pid,
           defaultCode: parsed.defaultCode ?? existing?.defaultCode ?? defaultCodeForId(pid),
           customName: parsed.customName ?? existing?.customName,
           displayName: parsed.customName ?? existing?.customName ?? parsed.displayName ?? existing?.displayName ?? defaultCodeForId(pid),
           poolState: resolvedState,
-          currentWorkOrderId: resolvedState === 'busy' ? (liveLease?.woId ?? parsed.currentWorkOrderId ?? existing?.currentWorkOrderId) : undefined,
-          currentInstanceKey: resolvedState === 'busy' ? (liveLease?.instanceKey ?? existing?.currentInstanceKey) : undefined,
+          currentWorkOrderId: keepBoundOrder ? (liveLease?.woId ?? existing?.currentWorkOrderId ?? parsed.currentWorkOrderId) : undefined,
+          currentInstanceKey: keepBoundOrder ? (liveLease?.instanceKey ?? existing?.currentInstanceKey) : undefined,
           currentRoamId: resolvedState === 'roaming' ? existing?.currentRoamId : undefined,
           totalOrdersServed: Math.max(parsed.totalOrdersServed ?? 0, existing?.totalOrdersServed ?? 0),
           totalRoamsCompleted: Math.max(parsed.totalRoamsCompleted ?? 0, existing?.totalRoamsCompleted ?? 0),
@@ -993,8 +1025,10 @@ export class WorkerPoolManager {
   }
 
   /**
-   * Attempts to claim an `idle` persistent Worker for a read-only roaming turn (`roam.wake`).
-   * Strictly rejects with `busy` if the Worker is serving a work order or already roaming.
+   * Attempts to claim an `idle` or `standby` work-order-bound persistent Worker for a read-only roaming turn (`roam.wake`).
+   * - Strictly rejects with `busy` if the Worker is mid-turn actively working on a work order or already roaming.
+   * - When admitting a `standby` bound work-order Worker, PRESERVES its `currentWorkOrderId` & `currentInstanceKey`
+   *   so work-order binding is never lost during or after roaming.
    */
   tryStartRoaming(
     poolWorkerId: string,
@@ -1007,19 +1041,19 @@ export class WorkerPoolManager {
       return { ok: false, reason: 'invalid_pool_worker_or_roam_id' }
     }
 
-    // Check active work-order leases first (authoritative runtime busy check)
-    const busyLease = this.readLiveAdoptableLeases().find(l => l.poolWorkerId === cleanId)
-    if (busyLease) {
+    // Check active work-order leases first (authoritative runtime busy vs standby check)
+    const liveLease = this.readLiveAdoptableLeases().find(l => l.poolWorkerId === cleanId)
+    if (liveLease && isLeaseActivelyWorking(liveLease)) {
       return {
         ok: false,
-        reason: `worker_busy_on_order:${busyLease.woId}`,
+        reason: `worker_busy_on_order:${liveLease.woId}`,
         profile: this.getProfile(cleanId),
       }
     }
 
     const existing = this.getProfile(cleanId)
     if (existing) {
-      if (existing.poolState === 'busy') {
+      if (existing.poolState === 'busy' && !liveLease) {
         return {
           ok: false,
           reason: `worker_busy_on_order:${existing.currentWorkOrderId ?? 'unknown'}`,
@@ -1039,19 +1073,21 @@ export class WorkerPoolManager {
       customName: defaults.customName,
       displayName: defaults.displayName,
     })
+    const preservedWoId = liveLease?.woId ?? (liveLease ? base.currentWorkOrderId : undefined)
+    const preservedInstKey = liveLease?.instanceKey ?? (liveLease ? base.currentInstanceKey : undefined)
     const updated = this.saveProfile({
       ...base,
       ...(defaults.customName && !base.customName ? { customName: defaults.customName } : {}),
       ...(defaults.displayName && !base.customName ? { displayName: defaults.displayName } : {}),
       poolState: 'roaming',
       currentRoamId: cleanRoamId,
-      currentWorkOrderId: undefined,
-      currentInstanceKey: undefined,
+      currentWorkOrderId: preservedWoId,
+      currentInstanceKey: preservedInstKey,
     })
     return { ok: true, profile: updated }
   }
 
-  /** Finishes a roaming turn, appends redacted roaming notes to `memory.md`, and returns the Worker to `idle`. */
+  /** Finishes a roaming turn, appends redacted roaming notes to `memory.md`, and restores `busy` (if standby-bound) or `idle`. */
   finishRoaming(opts: {
     poolWorkerId: string
     roamId: string
@@ -1076,9 +1112,15 @@ export class WorkerPoolManager {
       return existing
     }
 
+    const liveLease = this.readLiveAdoptableLeases().find(l => l.poolWorkerId === cleanId)
+    const boundWoId = liveLease?.woId ?? existing.currentWorkOrderId
+    const boundInstKey = liveLease?.instanceKey ?? existing.currentInstanceKey
+
     return this.saveProfile({
       ...existing,
-      poolState: existing.currentWorkOrderId ? 'busy' : 'idle',
+      poolState: boundWoId ? 'busy' : 'idle',
+      currentWorkOrderId: boundWoId,
+      currentInstanceKey: boundInstKey,
       currentRoamId: undefined,
       totalRoamsCompleted: opts.completed ? existing.totalRoamsCompleted + 1 : existing.totalRoamsCompleted,
       lastReleasedAt: this.nowIso(),
