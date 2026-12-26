@@ -31,7 +31,7 @@ import { SKILL_PREFIX, type PromptVersion, type Prompts } from './prompts.ts'
 import type { Store } from './store.ts'
 import { KV } from '../kv.ts'
 import { F2_RENDER_IMAGES_KEY } from './tools/f2-local.ts'
-import { isForbiddenRoamHostTool, roamIdOfSession } from '../ops/roam.ts'
+import { isForbiddenRoamHostTool, isRoamAllowedWebOrBrowserTool, roamIdOfSession } from '../ops/roam.ts'
 import type { RoamDynamicTool } from './tools/roam.ts'
 import type { RegisterTool, Tool } from './tools/tool.ts'
 
@@ -659,9 +659,11 @@ export class Sessions {
     }
   }
   /**
-   * Decorates a `roam-<roamId>` session in absolute read-only sandbox mode (CM-016):
+   * Decorates a `roam-<roamId>` session in isolated roaming sandbox mode (CM-016):
    * - Dynamically registers ONLY the tools returned by Agent Center T unified MCP (`rel_roam_*`)
-   * - Hard-denies EVERY inherited DSH tool (Shell, FS read/write/edit, CUA, Browser, F2, MCP, Subagent, etc.)
+   * - Permits built-in DSH web search (`web_search` / `web_fetch`) and per-Session isolated headless browser
+   *   (`mcp__playwright-mcp__*`, excluding local file upload) without touching `DesktopWorkstationLock`
+   * - Hard-denies EVERY dangerous host tool (Shell, FS read/write/edit, CUA, F2, PyCCD/other MCP, ops, Subagent, etc.)
    * - Never acquires `DesktopWorkstationLock` and never loads work-order prompts or skills.
    */
   private decorateRoamSession(agent: Agent, roamId: string): void {
@@ -681,13 +683,14 @@ export class Sessions {
     const dynamicTools = (host.roamTools?.(roamId) ?? []).filter(t => !isForbiddenRoamHostTool(t.name))
     const dynamicAllowSet = new Set<string>(dynamicTools.map(t => t.name))
 
-    // Hard-deny EVERY inherited parent tool (Shell, FS, CUA, Browser, MCP, Subagent, host tools)
+    // Hard-deny EVERY dangerous inherited parent tool (Shell, FS, CUA, F2, PyCCD/other MCP, ops, Subagent, browser file upload)
+    // while keeping built-in web search (`web_search`/`web_fetch`) and isolated headless browser (`mcp__playwright-mcp__*`).
     const parent = scopeParentOf(agent)
     const denySet = new Set<string>()
     const getAll = agent.ctx.tools.getAll
     if (typeof getAll === 'function') {
       for (const def of getAll.call(agent.ctx.tools, parent)) {
-        if (def?.name && (!dynamicAllowSet.has(def.name) || isForbiddenRoamHostTool(def.name))) {
+        if (def?.name && !isRoamAllowedWebOrBrowserTool(def.name) && (!dynamicAllowSet.has(def.name) || isForbiddenRoamHostTool(def.name))) {
           denySet.add(def.name)
         }
       }
@@ -698,6 +701,7 @@ export class Sessions {
       'bash', 'pwsh', 'powershell', 'shell', 'run_command', 'job_output', 'job_kill',
       'read', 'read_file', 'write', 'write_file', 'edit', 'edit_file', 'glob', 'grep', 'list_dir',
       'subagent', 'delegation', 'f2_discover', 'f2_call',
+      'mcp__playwright-mcp__browser_file_upload',
     ]
     for (const name of fallbackDangerousNames) {
       if (agent.ctx.tools.get(name, parent)) {
@@ -725,14 +729,17 @@ export class Sessions {
       }))
     }
 
-    // Second defense-in-depth guard rejecting ANY non-T-roam tool, forbidden host tool, or post-close tool invocation
+    // Second defense-in-depth guard: reject post-close calls and any tool outside {T roam MCP, web_search/fetch, isolated headless browser}
     binding.disposers.push(agent.ctx.tools.guard(execution => {
-      const allowed = host.roamAllowedTools?.(roamId) ?? dynamicAllowSet
-      if (isForbiddenRoamHostTool(execution.name) || !allowed.has(execution.name)) {
-        return '漫游轮次处于绝对只读安全沙箱，仅允许调用 Agent 中心 T 统一 MCP 动态下发的漫游只读工具，严禁调用任何本机、Shell、文件、CUA、F2 或工单写工具。'
-      }
       if (!host.hasActiveRoam?.(roamId)) {
         return '当前漫游轮次已结束或已取消，禁止继续调用工具。'
+      }
+      if (isRoamAllowedWebOrBrowserTool(execution.name)) {
+        return undefined
+      }
+      const allowed = host.roamAllowedTools?.(roamId) ?? dynamicAllowSet
+      if (isForbiddenRoamHostTool(execution.name) || !allowed.has(execution.name)) {
+        return '漫游轮次处于只读安全沙箱，仅允许调用 Agent 中心 T 统一 MCP 动态下发的漫游工具、内置联网搜索（web_search）与独立无头浏览器（mcp__playwright-mcp__*），严禁调用任何本机 Shell、文件、CUA、F2 或工单写工具。'
       }
       return undefined
     }))

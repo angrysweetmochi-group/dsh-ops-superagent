@@ -854,7 +854,17 @@ describe('CM-016 AI Collective Memory: Persistent Reusable Worker Pool & Read-On
     const parentDangerousTools = [
       'bash', 'pwsh', 'read_file', 'write_file', 'edit_file', 'cua', 'cua_run_code',
       'mcp__pyccd__flow_view', 'f2_call', 'ops_post_message', 'subagent',
+      'mcp__playwright-mcp__browser_file_upload',
     ]
+    const parentAllowedWebAndBrowserTools = [
+      'web_search',
+      'web_fetch',
+      'mcp__playwright-mcp__browser_navigate',
+      'mcp__playwright-mcp__browser_snapshot',
+      'mcp__playwright-mcp__browser_click',
+      'mcp__playwright-mcp__browser_evaluate',
+    ]
+    const allParentTools = [...parentDangerousTools, ...parentAllowedWebAndBrowserTools]
     const registeredDefs: Array<{ name: string; parameters?: Record<string, unknown> }> = []
     let deniedToolNames: string[] = []
     let guardFn: ((exec: { name: string; arguments: unknown }) => string | undefined) | undefined
@@ -873,8 +883,8 @@ describe('CM-016 AI Collective Memory: Persistent Reusable Worker Pool & Read-On
         },
         inject: () => ({ dispose: async () => {}, await: async () => {} }),
         tools: {
-          getAll: () => parentDangerousTools.map(name => ({ name })),
-          get: (name: string) => parentDangerousTools.includes(name) ? { name } : undefined,
+          getAll: () => allParentTools.map(name => ({ name })),
+          get: (name: string) => allParentTools.includes(name) ? { name } : undefined,
           restrict: (opts: { deny?: string[] }) => {
             deniedToolNames = opts.deny ?? []
             return () => {}
@@ -940,24 +950,38 @@ describe('CM-016 AI Collective Memory: Persistent Reusable Worker Pool & Read-On
       expect(props).not.toHaveProperty('roam_id')
       expect(props).not.toHaveProperty('roam_token')
     }
-    // 4. EVERY dangerous parent tool hard-denied via restrict({ deny })
+    // 4. EVERY dangerous parent tool (incl. browser_file_upload) hard-denied via restrict({ deny }),
+    // while web_search/web_fetch & isolated headless browser (mcp__playwright-mcp__*) stay available!
     for (const bad of parentDangerousTools) {
       expect(deniedToolNames).toContain(bad)
     }
-    // 5. Secondary tools.guard blocks ALL non-roam tools and permits dynamic T roam tools (including feedback & future tool)
+    for (const allowedWebTool of parentAllowedWebAndBrowserTools) {
+      expect(deniedToolNames).not.toContain(allowedWebTool)
+    }
+    // 5. Secondary tools.guard blocks ALL dangerous host tools (incl. browser_file_upload) and permits dynamic T roam tools + web search + headless browser
     expect(guardFn).toBeDefined()
     for (const bad of parentDangerousTools) {
       expect(guardFn!({ name: bad, arguments: {} })).toContain('只读安全沙箱')
+    }
+    for (const allowedWebTool of parentAllowedWebAndBrowserTools) {
+      expect(guardFn!({ name: allowedWebTool, arguments: {} })).toBeUndefined()
     }
     expect(guardFn!({ name: 'roam_get_context', arguments: {} })).toBeUndefined()
     expect(guardFn!({ name: 'agent_feedback_submit', arguments: {} })).toBeUndefined()
     expect(guardFn!({ name: 'roam_future_custom_tool', arguments: {} })).toBeUndefined()
     // 6. DesktopWorkstationLock untouched
     expect(desktopSlot.holder()).toBeUndefined()
-    // 7. System prompt dynamically lists T tools + prompt_hint, NEVER hardcodes "5 个漫游工具", NEVER leaks roam_token
+    // 7. System prompt dynamically lists T tools + web_search + headless browser guidance + prompt_hint, NEVER leaks roam_token
+    expect(capturedPromptText).toContain('web_search')
+    expect(capturedPromptText).toContain('mcp__playwright-mcp__*')
+    expect(capturedPromptText).toContain('不可信外部数据')
     expect(capturedPromptText).toContain('今日茶水间')
     expect(capturedPromptText).toContain('agent_feedback_submit')
     expect(capturedPromptText).toContain('roam_future_custom_tool')
+    // 8. Once roam ends, web_search & headless browser are ALSO immediately blocked by post-close guard
+    await h.roamRunner.handleCancel({ roam_id: 'roam_sandbox_01', reason: 'done' })
+    expect(guardFn!({ name: 'web_search', arguments: {} })).toContain('已结束')
+    expect(guardFn!({ name: 'mcp__playwright-mcp__browser_navigate', arguments: {} })).toContain('已结束')
     expect(capturedPromptText).toContain('智能体意见提报箱')
     expect(capturedPromptText).not.toContain('以下 5 个')
     expect(capturedPromptText).not.toContain('rhtk_sandbox_token_01')
