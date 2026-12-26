@@ -937,7 +937,25 @@ export class OpsWorkOrderController {
       }
     }
 
-    await this.handleControlEvent(normalizedEv, signal)
+    try {
+      await this.handleControlEvent(normalizedEv, signal)
+    } catch (error) {
+      // Controller-level backlog poison-pill defense: terminal 4xx business errors on stale/closed work orders
+      // MUST NOT abort the controller SSE stream or freeze `controllerEventCursorByEnv` forever.
+      if (!instanceKey && isTerminalControllerBacklogError(error)) {
+        this.host.logger?.warn(
+          '[ops-t-events] Ignoring terminal controller event %s (seq=%d, wo=%s, %d %s): %s',
+          normalizedEv.event,
+          normalizedEv.seqId,
+          normalizedEv.workOrderId || '-',
+          error.status,
+          error.code,
+          error.rawMessage,
+        )
+      } else {
+        throw error
+      }
+    }
 
     // Guard against "ACK-first, drop-later": for directed structured tasks carrying `task_ref`, ONLY advance cursor &
     // ACK to T if the task was durably persisted into local inbox, already processed, or buffered in earlyTasksByWo!
@@ -5024,7 +5042,7 @@ export class OpsWorkOrderController {
 
     // CM-016: Read-only roaming lifecycle events (`roam.wake` / `roam.remind` / `roam.cancel`) have NO work_order_id!
     if (ev.event === 'roam.wake') {
-      await this.host.roamRunner?.handleWake(ev.data as unknown as RoamWakePayload, signal)
+      await this.host.roamRunner?.handleWake(ev.data as unknown as RoamWakePayload, signal, { eventCreatedAt: ev.createdAt })
       return
     }
     if (ev.event === 'roam.remind') {
@@ -5064,24 +5082,85 @@ export class OpsWorkOrderController {
       const title = String(ev.data.issue_title ?? woId).trim()
       const explicitTaskScope = String(ev.data.task_scope ?? '').trim()
       const explicitInitialTask = typeof ev.data.initial_task === 'boolean' ? ev.data.initial_task : false
-      await this.ensureDispatchedWorkOrder(
-        woId,
-        title,
-        buildInitialIntakePrompt(woId, title),
-        {
-          actorId: String(ev.data.invited_by ?? 'engineer'),
-          workerActorId: ev.actorId,
-          instanceId: ev.instanceId,
-          workerSuffix: String(ev.data.worker_suffix ?? '').trim() || undefined,
-          templateId: String(ev.data.template_id ?? '').trim() || undefined,
-          taskScope: explicitTaskScope,
-          initialTask: explicitInitialTask,
-          human: true,
-          folderKey: String(ev.data.folder_key ?? '').trim() || undefined,
-          reinvite: true,
-          signal,
-        },
-      )
+      const workerSuffix = String(ev.data.worker_suffix ?? '').trim() || undefined
+
+      // Backlog flood / stale replay protection: if this `agent.invited` event pre-dates a newer local closure,
+      // stop/removal, or already-active lease on the same work order, skip it idempotently instead of resurrecting dead orders.
+      const envScopeNow = this.envScope()
+      const woLeases = this.host.leases.listByWo(woId, envScopeNow)
+      const closedLease = woLeases.find(l => l.orderClosed === true)
+      if (closedLease && isEventOlderThanIso(ev.createdAt, closedLease.updatedAt)) {
+        this.host.logger?.info?.(
+          '[ops-sse] Skipping stale agent.invited for closed work order %s (event=%s < closed=%s)',
+          woId,
+          ev.createdAt ?? '',
+          closedLease.updatedAt,
+        )
+        return
+      }
+      const existingInviteLease = (ev.instanceId || ev.actorId || workerSuffix)
+        ? this.host.leases.findInstance({
+          envScope: envScopeNow,
+          woId,
+          instanceId: ev.instanceId || undefined,
+          actorId: ev.actorId || undefined,
+          workerSuffix,
+          workerRole: 'worker',
+        })
+        : this.host.leases.get(woId)
+      if (existingInviteLease && isEventOlderThanIso(ev.createdAt, existingInviteLease.updatedAt)) {
+        if (
+          existingInviteLease.status === 'completed'
+          || existingInviteLease.status === 'stopped'
+          || existingInviteLease.status === 'revoked'
+          || existingInviteLease.removedFromOrder
+          || existingInviteLease.adminOverrideStopped
+          || existingInviteLease.status === 'active'
+          || existingInviteLease.status === 'paused'
+        ) {
+          this.host.logger?.info?.(
+            '[ops-sse] Skipping superseded historical agent.invited for %s (local status=%s updatedAt=%s > event=%s)',
+            woId,
+            existingInviteLease.status,
+            existingInviteLease.updatedAt,
+            ev.createdAt ?? '',
+          )
+          return
+        }
+      }
+
+      try {
+        await this.ensureDispatchedWorkOrder(
+          woId,
+          title,
+          buildInitialIntakePrompt(woId, title),
+          {
+            actorId: String(ev.data.invited_by ?? 'engineer'),
+            workerActorId: ev.actorId,
+            instanceId: ev.instanceId,
+            workerSuffix,
+            templateId: String(ev.data.template_id ?? '').trim() || undefined,
+            taskScope: explicitTaskScope,
+            initialTask: explicitInitialTask,
+            human: true,
+            folderKey: String(ev.data.folder_key ?? '').trim() || undefined,
+            reinvite: true,
+            signal,
+          },
+        )
+      } catch (error) {
+        if (isTerminalControllerBacklogError(error)) {
+          this.host.logger?.warn(
+            '[ops-sse] Skipping unactionable agent.invited for %s (%d %s): %s',
+            woId,
+            error.status,
+            error.code,
+            error.rawMessage,
+          )
+          return
+        }
+        throw error
+      }
       return
     }
 
@@ -5233,7 +5312,12 @@ export class OpsWorkOrderController {
             || stopReason === 'admin_override_stop'
             || stopReason === 'admin_disabled'
 
-          if (isStop && !isCommand && (lease.status === 'stopped' || lease.status === 'revoked') && lease.runId === targetRunId) {
+          if (
+            isStop
+            && !isCommand
+            && (lease.status === 'stopped' || lease.status === 'revoked' || lease.status === 'completed')
+            && (lease.status === 'completed' || lease.runId === targetRunId)
+          ) {
             if (removedFromOrder && !lease.removedFromOrder) {
               this.host.leases.updateControlStateByKey(instKey, { status: 'revoked', removedFromOrder: true, workerToken: '' })
             } else if (isAdminOverride && !lease.adminOverrideStopped) {
@@ -5944,6 +6028,16 @@ export class OpsWorkOrderController {
           this.host.logger?.warn('[ops-kb] Knowledge summary disabled on server for %s (job=%s); skipping silently.', woId, jobId)
           return
         }
+        if (isTerminalControllerBacklogError(error)) {
+          this.host.store.delete(KV.ops.activeArchiveJobByWo(woId))
+          this.host.logger?.warn(
+            '[ops-kb] Skipping unavailable knowledge summary for %s (job=%s, err=%s).',
+            woId,
+            jobId,
+            error.message,
+          )
+          return
+        }
         throw error
       }
       this.host.engine.wakeForSummary(existingTicketId, trig, `kb_summary:${jobId}`)
@@ -5956,6 +6050,16 @@ export class OpsWorkOrderController {
         if (isKbSummaryDisabledErr(error)) {
           this.host.store.delete(KV.ops.activeArchiveJobByWo(woId))
           this.host.logger?.warn('[ops-kb] Knowledge summary disabled on server for %s (job=%s); skipping silently.', woId, jobId)
+          return
+        }
+        if (isTerminalControllerBacklogError(error)) {
+          this.host.store.delete(KV.ops.activeArchiveJobByWo(woId))
+          this.host.logger?.warn(
+            '[ops-kb] Skipping unavailable knowledge summary for %s (job=%s, err=%s).',
+            woId,
+            jobId,
+            error.message,
+          )
           return
         }
         throw error
@@ -6639,10 +6743,197 @@ export function apply(ctx: Context): void {
   })
 }
 
+function isTerminalControllerBacklogError(error: unknown): error is OpsApiError {
+  return error instanceof OpsApiError && (
+    error.status === 400
+    || error.status === 403
+    || error.status === 404
+    || error.status === 409
+    || error.status === 410
+    || error.status === 422
+  )
+}
+
+function isEventOlderThanIso(eventCreatedAt: string | undefined, referenceIso: string | undefined): boolean {
+  const evMs = eventCreatedAt ? Date.parse(eventCreatedAt) : Number.NaN
+  const refMs = referenceIso ? Date.parse(referenceIso) : Number.NaN
+  return Number.isFinite(evMs) && Number.isFinite(refMs) && evMs < refMs
+}
+
+export interface ConnectedCursorAction {
+  /** When defined, immediately persist this cursor value to KV (`controllerEventCursorByEnv` / `workerEventCursorByInstance`). */
+  persistCursor?: number
+  /** When true, immediately abort the current SSE stream and reconnect without backoff using `persistCursor ?? 0`. */
+  immediateReconnect: boolean
+  /** When true, trigger hub-switch reconciliation (`reconcileAfterReconnect`). */
+  reconcileHubSwitch: boolean
+  reason?: string
+}
+
+/**
+ * Evaluates a `connected` SSE frame against the client's sent/stored cursor and prior `hub_instance_id`.
+ * Prevents permanent SSE cursor deadlock when migrating from legacy M (`lastEventId`) to T (`org_event_inbox`),
+ * when T resets/rebuilds its DB (`sentCursor > maxEventId`), or when `hub_instance_id` changes mid-lifecycle.
+ */
+export function resolveConnectedCursorAction(params: {
+  sentCursor: number
+  storedCursor: number | undefined
+  prevHubId?: string
+  trackHubSwitch?: boolean
+  ev: Pick<ControlEventEnvelope, 'hubInstanceId' | 'afterId' | 'requestedAfterId' | 'maxEventId' | 'cursorReset'>
+}): ConnectedCursorAction {
+  const { sentCursor, storedCursor, prevHubId, trackHubSwitch = false, ev } = params
+  // 1. T already clamped this live SSE stream to a safe cursor (`cursor_reset: true`) -> sync local KV & keep streaming!
+  if (ev.cursorReset === true) {
+    const clamped = ev.afterId !== undefined && ev.afterId >= 0 ? ev.afterId : 0
+    return {
+      persistCursor: clamped,
+      immediateReconnect: false,
+      reconcileHubSwitch: Boolean(trackHubSwitch && ev.hubInstanceId && prevHubId && prevHubId !== ev.hubInstanceId),
+      reason: 'server_cursor_reset',
+    }
+  }
+  // 2. T reported `max_event_id` lower than our requested `after_id` without clamping -> reset to 0 & reconnect immediately!
+  if (ev.maxEventId !== undefined && sentCursor > ev.maxEventId) {
+    return {
+      persistCursor: 0,
+      immediateReconnect: true,
+      reconcileHubSwitch: false,
+      reason: 'cursor_exceeds_max_event_id',
+    }
+  }
+  // 3. Hub instance switched (`prevHubId !== ev.hubInstanceId`) -> reset cursor to 0 & reconnect immediately if `sentCursor > 0`!
+  if (trackHubSwitch && ev.hubInstanceId && prevHubId && prevHubId !== ev.hubInstanceId) {
+    const needsReset = sentCursor > 0 || (storedCursor ?? 0) > 0
+    return {
+      ...(needsReset || storedCursor === undefined ? { persistCursor: 0 } : {}),
+      immediateReconnect: sentCursor > 0,
+      reconcileHubSwitch: true,
+      reason: 'hub_instance_changed',
+    }
+  }
+  // 4. First-ever hub tracking with a non-zero cursor -> reset to 0 & reconnect immediately so legacy cursors never stick!
+  if (trackHubSwitch && ev.hubInstanceId && !prevHubId && sentCursor > 0) {
+    return {
+      persistCursor: 0,
+      immediateReconnect: true,
+      reconcileHubSwitch: false,
+      reason: 'initial_hub_instance_reset',
+    }
+  }
+  // 5. Initialize unset T cursor cleanly to 0 on healthy initial connect (and clear any stale legacy `lastEventId`)
+  if (storedCursor === undefined && sentCursor === 0) {
+    return {
+      persistCursor: 0,
+      immediateReconnect: false,
+      reconcileHubSwitch: false,
+    }
+  }
+  return {
+    immediateReconnect: false,
+    reconcileHubSwitch: false,
+  }
+}
+
+/**
+ * Executes one controller SSE connection attempt against T (`GET /events/stream`).
+ * Strictly reads ONLY `KV.ops.controllerEventCursorByEnv(envScope)` (NEVER falling back to legacy M `KV.ops.lastEventId`),
+ * and aborts + signals `immediateReconnect` whenever cursor reset/out-of-bounds is detected on `connected`.
+ */
+export async function runControllerSseAttempt(params: {
+  state: Pick<Store, 'get' | 'set'>
+  envScope: EnvScope
+  client: Pick<OpsApiClient, 'streamAgentEvents'>
+  opsController: Pick<
+    OpsWorkOrderController,
+    'clearTOutage' | 'setControllerSseConnected' | 'observeLiveStreamKeyKid' | 'syncWorkerPool' | 'reconcileAfterReconnect' | 'handleDirectedOrgEvent'
+  >
+  signal: AbortSignal
+  allowImmediateReconnect?: boolean
+  onConnected?: (ev: ControlEventEnvelope) => void
+  logger?: { info?: (msg: string, ...args: unknown[]) => void; warn?: (msg: string, ...args: unknown[]) => void }
+}): Promise<{ immediateReconnect: boolean; connected: boolean; reason?: string }> {
+  const { state, envScope, client, opsController, signal, allowImmediateReconnect = true, onConnected, logger } = params
+  // NEVER fall back to legacy M `KV.ops.lastEventId` (cross-source sequence deadlock root cause, CM-016)!
+  const storedCursor = state.get(KV.ops.controllerEventCursorByEnv(envScope))
+  const lastEventId = storedCursor !== undefined && Number.isFinite(storedCursor) && storedCursor > 0
+    ? Math.trunc(storedCursor)
+    : 0
+
+  const streamAbort = new AbortController()
+  const onParentAbort = () => streamAbort.abort()
+  if (signal.aborted) streamAbort.abort()
+  else signal.addEventListener('abort', onParentAbort, { once: true })
+
+  let immediateReconnect = false
+  let resetReason: string | undefined
+  let connected = false
+
+  try {
+    await client.streamAgentEvents(lastEventId, streamAbort.signal, async ev => {
+      if (ev.event === 'connected') {
+        connected = true
+        opsController.clearTOutage()
+        opsController.setControllerSseConnected(true)
+        opsController.observeLiveStreamKeyKid(ev.streamKeyKid, streamAbort.signal)
+        const prevHubId = state.get(KV.ops.lastHubInstanceId)
+        const decision = resolveConnectedCursorAction({
+          sentCursor: lastEventId,
+          storedCursor,
+          prevHubId,
+          trackHubSwitch: true,
+          ev,
+        })
+        if (ev.hubInstanceId) {
+          state.set(KV.ops.lastHubInstanceId, ev.hubInstanceId)
+        }
+        if (decision.persistCursor !== undefined) {
+          state.set(KV.ops.controllerEventCursorByEnv(envScope), decision.persistCursor)
+          state.set(KV.ops.lastEventId, decision.persistCursor)
+        }
+        if (decision.reconcileHubSwitch) {
+          await opsController.reconcileAfterReconnect(signal).catch(() => {})
+        }
+        if (decision.immediateReconnect && allowImmediateReconnect) {
+          immediateReconnect = true
+          resetReason = decision.reason
+          logger?.warn?.(
+            '[ops-sse] Controller SSE cursor out-of-bounds/reset (%s: sent=%d, max=%s, hub=%s -> %s); aborting & reconnecting at after_id=%d immediately',
+            decision.reason ?? 'cursor_reset',
+            lastEventId,
+            ev.maxEventId !== undefined ? String(ev.maxEventId) : 'unknown',
+            prevHubId ?? '-',
+            ev.hubInstanceId || '-',
+            decision.persistCursor ?? 0,
+          )
+          streamAbort.abort()
+          return
+        }
+        void opsController.syncWorkerPool(streamAbort.signal).catch(() => {})
+        onConnected?.(ev)
+        return
+      }
+      await opsController.handleDirectedOrgEvent(null, ev, streamAbort.signal)
+    })
+  } catch (error) {
+    if (immediateReconnect && !signal.aborted) {
+      return { immediateReconnect: true, connected, reason: resetReason }
+    }
+    throw error
+  } finally {
+    opsController.setControllerSseConnected(false)
+    signal.removeEventListener('abort', onParentAbort)
+  }
+
+  return { immediateReconnect, connected, reason: resetReason }
+}
+
 async function watchControllerEvents(ctx: Context, source: SourceContext, signal: AbortSignal): Promise<void> {
   await source.ready
   if (!source.configured()) { source.report('ops-sse', health('paused', 'setupPending')); return }
   let backoffMs = 2_000
+  let consecutiveImmediateResets = 0
+  let skipReconcileOnce = false
   while (!signal.aborted) {
     const cfg = source.config<OpsSourceConfig>('ops')
     const opsController = ctx.orchestrator.opsController
@@ -6654,32 +6945,30 @@ async function watchControllerEvents(ctx: Context, source: SourceContext, signal
     }
     try {
       // Offline recovery rule (Criterion 07 & 08): adopt legacy leases + reconcile T control-state BEFORE replaying events!
-      await opsController.reconcileAfterReconnect(signal).catch(() => {})
-      const lastEventId = source.state.get(KV.ops.controllerEventCursorByEnv(cfg.envScope))
-        ?? source.state.get(KV.ops.lastEventId)
-        ?? 0
-      await client.streamAgentEvents(lastEventId, signal, async ev => {
-        if (ev.event === 'connected') {
+      if (!skipReconcileOnce) {
+        await opsController.reconcileAfterReconnect(signal).catch(() => {})
+      }
+      skipReconcileOnce = false
+      const res = await runControllerSseAttempt({
+        state: source.state,
+        envScope: cfg.envScope,
+        client,
+        opsController,
+        signal,
+        allowImmediateReconnect: consecutiveImmediateResets < 3,
+        logger: ctx.logger,
+        onConnected: ev => {
           backoffMs = 2_000
-          opsController.clearTOutage()
-          opsController.setControllerSseConnected(true)
-          opsController.observeLiveStreamKeyKid(ev.streamKeyKid, signal)
-          void opsController.syncWorkerPool(signal).catch(() => {})
-          const prevHubId = source.state.get(KV.ops.lastHubInstanceId)
-          if (ev.hubInstanceId && prevHubId && prevHubId !== ev.hubInstanceId) {
-            source.state.set(KV.ops.controllerEventCursorByEnv(cfg.envScope), 0)
-            source.state.set(KV.ops.lastEventId, 0)
-            source.state.set(KV.ops.lastHubInstanceId, ev.hubInstanceId)
-            await opsController.reconcileAfterReconnect(signal).catch(() => {})
-          } else if (ev.hubInstanceId) {
-            source.state.set(KV.ops.lastHubInstanceId, ev.hubInstanceId)
-          }
+          consecutiveImmediateResets = 0
           source.report('ops-sse', { state: 'ready', detail: `T Controller SSE connected (${ev.envScope || cfg.envScope})`, at: new Date().toISOString() })
-          return
-        }
-        await opsController.handleDirectedOrgEvent(null, ev, signal)
+        },
       })
-      opsController.setControllerSseConnected(false)
+      if (res.immediateReconnect && !signal.aborted) {
+        consecutiveImmediateResets++
+        skipReconcileOnce = true
+        backoffMs = 2_000
+        continue
+      }
     } catch (error) {
       opsController.setControllerSseConnected(false)
       if (!signal.aborted) {
@@ -6719,6 +7008,7 @@ async function watchWorkerEventStreams(ctx: Context, source: SourceContext, sign
       let backoffMs = 1_500
       let connectedOnce = false
       let needsReconnectCatchup = false
+      let consecutiveWorkerResets = 0
       try {
         while (!workerAbort.signal.aborted && !signal.aborted) {
           const opsController = ctx.orchestrator.opsController
@@ -6727,36 +7017,72 @@ async function watchWorkerEventStreams(ctx: Context, source: SourceContext, sign
           if (!opsController || !leases || !lease || !lease.workerToken || lease.workerToken !== token) break
           if (lease.status === 'stopped' || lease.status === 'revoked' || lease.status === 'completed') break
           const workerClient = leases.clientForInstance(instKey)
-          const lastId = source.state.get(KV.ops.workerEventCursorByInstance(instKey)) ?? 0
+          const storedWorkerCursor = source.state.get(KV.ops.workerEventCursorByInstance(instKey))
+          const lastId = storedWorkerCursor !== undefined && Number.isFinite(storedWorkerCursor) && storedWorkerCursor > 0
+            ? Math.trunc(storedWorkerCursor)
+            : 0
+          const attemptAbort = new AbortController()
+          const onWorkerAbort = () => attemptAbort.abort()
+          workerAbort.signal.addEventListener('abort', onWorkerAbort, { once: true })
+          let immediateWorkerReconnect = false
           try {
             let streamClosed = false
-            await workerClient.streamAgentEvents(lastId, workerAbort.signal, async ev => {
+            await workerClient.streamAgentEvents(lastId, attemptAbort.signal, async ev => {
               if (ev.event === 'connected') {
                 backoffMs = 1_500
+                const decision = resolveConnectedCursorAction({
+                  sentCursor: lastId,
+                  storedCursor: storedWorkerCursor,
+                  trackHubSwitch: false,
+                  ev,
+                })
+                if (decision.persistCursor !== undefined) {
+                  source.state.set(KV.ops.workerEventCursorByInstance(instKey), decision.persistCursor)
+                }
+                if (decision.immediateReconnect && consecutiveWorkerResets < 3) {
+                  immediateWorkerReconnect = true
+                  consecutiveWorkerResets++
+                  ctx.logger.warn(
+                    '[ops-workers] Resetting out-of-bounds Worker SSE cursor on %s (%s: sent=%d -> %d) and reconnecting immediately',
+                    instKey,
+                    decision.reason ?? 'cursor_reset',
+                    lastId,
+                    decision.persistCursor ?? 0,
+                  )
+                  attemptAbort.abort()
+                  return
+                }
+                consecutiveWorkerResets = 0
                 opsController.setWorkerSseConnected(instKey, true)
-                opsController.observeLiveStreamKeyKid(ev.streamKeyKid, workerAbort.signal)
+                opsController.observeLiveStreamKeyKid(ev.streamKeyKid, attemptAbort.signal)
                 const shouldCatchUp = needsReconnectCatchup || !opsController.hasInitialWorkerSynced(instKey)
                 connectedOnce = true
                 needsReconnectCatchup = false
                 if (shouldCatchUp) {
                   const fresh = leases.getByInstanceKey(instKey)
                   if (fresh && fresh.status === 'active') {
-                    await opsController.syncWorkOrderMessagesAndHold(fresh, workerAbort.signal).catch(() => 0)
+                    await opsController.syncWorkOrderMessagesAndHold(fresh, attemptAbort.signal).catch(() => 0)
                   }
                 }
                 return
               }
-              const res = await opsController.handleDirectedOrgEvent(instKey, ev, workerAbort.signal)
+              const res = await opsController.handleDirectedOrgEvent(instKey, ev, attemptAbort.signal)
               if (res.closed) {
                 streamClosed = true
                 workerAbort.abort()
               }
             })
             opsController.setWorkerSseConnected(instKey, false)
+            if (immediateWorkerReconnect && !workerAbort.signal.aborted && !signal.aborted) {
+              continue
+            }
             if (connectedOnce && !streamClosed) needsReconnectCatchup = true
             if (streamClosed) break
           } catch (error) {
             opsController.setWorkerSseConnected(instKey, false)
+            if (immediateWorkerReconnect && !workerAbort.signal.aborted && !signal.aborted) {
+              continue
+            }
             if (connectedOnce) needsReconnectCatchup = true
             if (workerAbort.signal.aborted || signal.aborted) break
             if (error instanceof OpsApiError && error.status === 401) {
@@ -6776,6 +7102,8 @@ async function watchWorkerEventStreams(ctx: Context, source: SourceContext, sign
               break
             }
             opsController.recordTOutage(error)
+          } finally {
+            workerAbort.signal.removeEventListener('abort', onWorkerAbort)
           }
           await delay(backoffMs, undefined, { signal: workerAbort.signal }).catch(() => {})
           backoffMs = Math.min(backoffMs * 2, 30_000)

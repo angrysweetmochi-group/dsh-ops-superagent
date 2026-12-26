@@ -60,6 +60,7 @@ export interface RoamWakePayload {
   max_orders?: number
   timeout_minutes?: number
   deadline_at?: string
+  expires_at?: string
   current_topic?: RoamTopicInfo | null
   source_post?: Record<string, unknown> | null
   allowed_tools?: string[]
@@ -175,6 +176,7 @@ export class RoamRunner {
   private readonly activeByRoamId = new Map<string, ActiveRoamSession>()
   private readonly activeByProfileId = new Map<string, ActiveRoamSession>()
   private readonly handledRemindKeys = new Set<string>()
+  private readonly cancelledRoamIds = new Set<string>()
 
   constructor(private readonly opts: RoamRunnerOptions) {}
 
@@ -227,7 +229,8 @@ export class RoamRunner {
   async handleWake(
     payload: RoamWakePayload,
     signal?: AbortSignal,
-  ): Promise<{ accepted: boolean; status: 'accepted' | 'agent_busy' | 'ignored' | 'duplicate' | 'error'; reason?: string; sessionId?: string }> {
+    opts: { eventCreatedAt?: string } = {},
+  ): Promise<{ accepted: boolean; status: 'accepted' | 'agent_busy' | 'ignored' | 'duplicate' | 'expired' | 'error'; reason?: string; sessionId?: string }> {
     const agentKind = String(payload.agent_kind ?? 'worker').trim().toLowerCase()
     if (agentKind && agentKind !== 'worker') {
       return { accepted: false, status: 'ignored', reason: `non_worker_agent_kind:${agentKind}` }
@@ -237,6 +240,31 @@ export class RoamRunner {
     const profileId = String(payload.profile_id ?? '').trim()
     if (!roamId || !roamToken || !profileId) {
       return { accepted: false, status: 'error', reason: 'missing_roam_wake_fields' }
+    }
+
+    if (this.cancelledRoamIds.has(roamId)) {
+      this.opts.logger?.info?.('[roam] Skipping roam.wake %s for %s: already cancelled', roamId, profileId)
+      return { accepted: false, status: 'expired', reason: 'roam_already_cancelled' }
+    }
+
+    // Backlog replay guard: skip stale/expired `roam.wake` events without launching a zombie session or spending tokens
+    const now = this.nowMs()
+    const rawDeadline = String(payload.deadline_at ?? payload.expires_at ?? '').trim()
+    if (rawDeadline) {
+      const deadlineMs = Date.parse(rawDeadline)
+      if (Number.isFinite(deadlineMs) && deadlineMs <= now - 5_000) {
+        this.opts.logger?.info?.('[roam] Skipping expired roam.wake %s for %s (deadline_at=%s)', roamId, profileId, rawDeadline)
+        return { accepted: false, status: 'expired', reason: 'roam_wake_deadline_passed' }
+      }
+    } else if (opts.eventCreatedAt) {
+      const createdMs = Date.parse(opts.eventCreatedAt)
+      const rawTimeoutMin = typeof payload.timeout_minutes === 'number' && Number.isFinite(payload.timeout_minutes)
+        ? Math.max(1, Math.min(60, Math.trunc(payload.timeout_minutes)))
+        : 20
+      if (Number.isFinite(createdMs) && createdMs + (rawTimeoutMin + 5) * 60_000 <= now) {
+        this.opts.logger?.info?.('[roam] Skipping stale roam.wake %s for %s (created_at=%s)', roamId, profileId, opts.eventCreatedAt)
+        return { accepted: false, status: 'expired', reason: 'roam_wake_event_stale' }
+      }
     }
 
     const existing = this.activeByRoamId.get(roamId)
@@ -407,6 +435,13 @@ export class RoamRunner {
     }
     const roamId = String(payload.roam_id ?? '').trim()
     const profileId = String(payload.profile_id ?? '').trim()
+    if (roamId) {
+      this.cancelledRoamIds.add(roamId)
+      if (this.cancelledRoamIds.size > 200) {
+        const first = this.cancelledRoamIds.values().next().value
+        if (first) this.cancelledRoamIds.delete(first)
+      }
+    }
     const session = (roamId ? this.activeByRoamId.get(roamId) : undefined)
       ?? (profileId ? this.activeByProfileId.get(profileId) : undefined)
     if (!session) {

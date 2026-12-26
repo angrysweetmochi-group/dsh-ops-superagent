@@ -625,6 +625,14 @@ export interface ControlEventEnvelope {
   activationState?: string
   aliasConflict?: boolean
   streamKeyKid?: string
+  /** Effective cursor `after_id` echoed by T on `connected` frames. */
+  afterId?: number
+  /** Original client-requested `after_id` echoed by T when server-side cursor clamping occurs. */
+  requestedAfterId?: number
+  /** Current `MAX(id)` in T's `org_event_inbox` for this `env_scope` (when reported on `connected`). */
+  maxEventId?: number
+  /** True when T clamped an out-of-bounds `after_id > max_event_id` back to a safe cursor on this stream. */
+  cursorReset?: boolean
   data: Record<string, unknown>
 }
 
@@ -1053,6 +1061,10 @@ export function extractControlEvent(frame: ParsedSseFrame): ControlEventEnvelope
   const machineKey = rawMachineKey === null ? null : (String(rawMachineKey ?? '').trim() || undefined)
   const activationState = String(inner.activation_state ?? payload.activation_state ?? rawMachineAuth?.activation_state ?? '').trim().toLowerCase() || undefined
   const streamKeyKid = String(inner.stream_key_kid ?? payload.stream_key_kid ?? '').trim() || undefined
+  const afterId = optionalInt(inner.after_id ?? payload.after_id)
+  const requestedAfterId = optionalInt(inner.requested_after_id ?? payload.requested_after_id)
+  const maxEventId = optionalInt(inner.max_event_id ?? payload.max_event_id)
+  const cursorReset = (inner.cursor_reset === true || payload.cursor_reset === true) ? true : undefined
 
   return {
     seqId,
@@ -1095,6 +1107,10 @@ export function extractControlEvent(frame: ParsedSseFrame): ControlEventEnvelope
     ...(activationState ? { activationState } : {}),
     ...(prevHoldConflict ? { aliasConflict: true } : {}),
     ...(streamKeyKid ? { streamKeyKid } : {}),
+    ...(afterId !== undefined ? { afterId } : {}),
+    ...(requestedAfterId !== undefined ? { requestedAfterId } : {}),
+    ...(maxEventId !== undefined ? { maxEventId } : {}),
+    ...(cursorReset ? { cursorReset: true } : {}),
     data: mergedData,
   }
 }

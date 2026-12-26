@@ -38,7 +38,12 @@ import {
   type RoamWakePayload,
 } from '../src/ops/roam.ts'
 import { sanitizePoolMemoryText, WorkerPoolManager } from '../src/ops/worker-pool.ts'
-import { OpsWorkOrderController, type OpsSourceConfig } from '../src/sources/ops.ts'
+import {
+  OpsWorkOrderController,
+  resolveConnectedCursorAction,
+  runControllerSseAttempt,
+  type OpsSourceConfig,
+} from '../src/sources/ops.ts'
 
 function sendJson(res: ServerResponse, status: number, payload: unknown): void {
   res.statusCode = status
@@ -1214,5 +1219,472 @@ describe('CM-016 AI Collective Memory: Persistent Reusable Worker Pool & Read-On
     const nextDispatch = await h.controller.ensureDispatchedWorkOrder('WO-REUSE-AFTER-ADOPT-2', '新工单复用测试', 'init')
     expect(nextDispatch.poolWorkerId).toBe('wpool_01')
     expect(h.workerPool.listProfiles().map(p => p.poolWorkerId)).toEqual(['wpool_01'])
+  })
+
+  it('never inherits legacy KV.ops.lastEventId=520 on T controller SSE, immediately aborts & reconnects on out-of-bounds cursor or hub switch, and honors server cursor_reset', async () => {
+    // 1. Unit assertions on resolveConnectedCursorAction covering all cursor-reset scenarios
+    expect(resolveConnectedCursorAction({
+      sentCursor: 520,
+      storedCursor: 520,
+      prevHubId: 'agent-center:prod',
+      trackHubSwitch: true,
+      ev: { hubInstanceId: 'agent-center:prod', afterId: 0, requestedAfterId: 520, maxEventId: 405, cursorReset: true },
+    })).toEqual({
+      persistCursor: 0,
+      immediateReconnect: false,
+      reconcileHubSwitch: false,
+      reason: 'server_cursor_reset',
+    })
+
+    expect(resolveConnectedCursorAction({
+      sentCursor: 520,
+      storedCursor: 520,
+      prevHubId: 'agent-center:prod',
+      trackHubSwitch: true,
+      ev: { hubInstanceId: 'agent-center:prod', afterId: 520, maxEventId: 405 },
+    })).toEqual({
+      persistCursor: 0,
+      immediateReconnect: true,
+      reconcileHubSwitch: false,
+      reason: 'cursor_exceeds_max_event_id',
+    })
+
+    expect(resolveConnectedCursorAction({
+      sentCursor: 120,
+      storedCursor: 120,
+      prevHubId: 'legacy-m-hub',
+      trackHubSwitch: true,
+      ev: { hubInstanceId: 'agent-center:prod', afterId: 120 },
+    })).toEqual({
+      persistCursor: 0,
+      immediateReconnect: true,
+      reconcileHubSwitch: true,
+      reason: 'hub_instance_changed',
+    })
+
+    expect(resolveConnectedCursorAction({
+      sentCursor: 120,
+      storedCursor: 120,
+      prevHubId: undefined,
+      trackHubSwitch: true,
+      ev: { hubInstanceId: 'agent-center:prod', afterId: 120 },
+    })).toEqual({
+      persistCursor: 0,
+      immediateReconnect: true,
+      reconcileHubSwitch: false,
+      reason: 'initial_hub_instance_reset',
+    })
+
+    // 2. Real loopback HTTP SSE server test:
+    //    - Case A: Legacy `KV.ops.lastEventId=520` exists, `controllerEventCursorByEnv('demo')` is unset -> MUST connect with after_id=0!
+    //    - Case B: Out-of-bounds `controllerEventCursorByEnv('demo')=520` vs `max_event_id=405` -> immediately aborts & reconnects at after_id=0!
+    //    - Case C: Server sends `cursor_reset: true, after_id: 0` -> updates KV to 0 without aborting & streams roam.wake immediately!
+    const dir = mkdtempSync(join(tmpdir(), 'dsh-sse-cursor-'))
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }))
+    const sseRequests: Array<{ afterId: string; lastEventIdHeader: string }> = []
+    const ackedEventIds: string[] = []
+    let sseMode: 'normal_after_zero' | 'oob_no_clamp' | 'server_clamped' = 'normal_after_zero'
+    let oobAttempts = 0
+
+    const sseServer = createServer((req: IncomingMessage, res: ServerResponse) => {
+      const u = new URL(req.url ?? '/', 'http://127.0.0.1')
+      if (u.pathname.endsWith('/events/stream')) {
+        const afterId = u.searchParams.get('after_id') ?? ''
+        const lastEventIdHeader = String(req.headers['last-event-id'] ?? '')
+        sseRequests.push({ afterId, lastEventIdHeader })
+        res.writeHead(200, {
+          'Content-Type': 'text/event-stream; charset=utf-8',
+          'Cache-Control': 'no-cache',
+          Connection: 'keep-alive',
+        })
+        if (sseMode === 'normal_after_zero') {
+          res.write(`event: connected\ndata: ${JSON.stringify({ env_scope: 'demo', hub_instance_id: 'agent-center:demo', after_id: Number(afterId), max_event_id: 405 })}\n\n`)
+          if (Number(afterId) < 404) {
+            res.write(`id: 404\nevent: roam.wake\ndata: ${JSON.stringify({
+              id: 404,
+              event_id: 'roam_wake:roam_live_404',
+              type: 'roam.wake',
+              env_scope: 'demo',
+              payload: {
+                roam_id: 'roam_live_404',
+                roam_token: 'rhtk_live_404',
+                profile_id: 'wpool_30',
+                agent_kind: 'worker',
+                deadline_at: new Date(Date.now() + 20 * 60_000).toISOString(),
+              },
+            })}\n\n`)
+          }
+          res.end()
+          return
+        }
+        if (sseMode === 'oob_no_clamp') {
+          oobAttempts++
+          res.write(`event: connected\ndata: ${JSON.stringify({ env_scope: 'demo', hub_instance_id: 'agent-center:demo', after_id: Number(afterId), max_event_id: 405 })}\n\n`)
+          if (Number(afterId) === 0) {
+            res.write(`id: 405\nevent: roam.wake\ndata: ${JSON.stringify({
+              id: 405,
+              event_id: 'roam_wake:roam_recovered_405',
+              type: 'roam.wake',
+              env_scope: 'demo',
+              payload: {
+                roam_id: 'roam_recovered_405',
+                roam_token: 'rhtk_recovered_405',
+                profile_id: 'wpool_30',
+                agent_kind: 'worker',
+                deadline_at: new Date(Date.now() + 20 * 60_000).toISOString(),
+              },
+            })}\n\n`)
+            res.end()
+          }
+          // Intentionally keep 1st (after_id=520) stream open so test proves D aborts it immediately without waiting!
+          return
+        }
+        if (sseMode === 'server_clamped') {
+          res.write(`event: connected\ndata: ${JSON.stringify({
+            env_scope: 'demo',
+            hub_instance_id: 'agent-center:demo',
+            after_id: 0,
+            requested_after_id: Number(afterId),
+            max_event_id: 405,
+            cursor_reset: true,
+          })}\n\n`)
+          res.write(`id: 406\nevent: roam.cancel\ndata: ${JSON.stringify({
+            id: 406,
+            event_id: 'roam_cancel:roam_clamped_406',
+            type: 'roam.cancel',
+            env_scope: 'demo',
+            payload: { roam_id: 'roam_nonexistent_406', profile_id: 'wpool_30', agent_kind: 'worker', reason: 'timeout' },
+          })}\n\n`)
+          res.end()
+          return
+        }
+      }
+      const chunks: Buffer[] = []
+      req.on('data', c => chunks.push(c))
+      req.on('end', () => {
+        let body: Record<string, unknown> = {}
+        try { body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown> } catch { /* ignore */ }
+        if (u.pathname.endsWith('/events') && body.action === 'ack') {
+          ackedEventIds.push(String(body.event_id ?? ''))
+          return sendJson(res, 200, { ok: true, acked: 1 })
+        }
+        if (u.pathname.endsWith('/org/worker-pool/sync') || u.pathname.endsWith('/roam/status')) {
+          return sendJson(res, 200, { ok: true, profiles: [] })
+        }
+        return sendJson(res, 200, { ok: true })
+      })
+    })
+    await new Promise<void>(r => sseServer.listen(0, '127.0.0.1', () => r()))
+    cleanups.push(() => new Promise<void>(r => sseServer.close(() => r())))
+    const ssePort = (sseServer.address() as { port: number }).port
+    const sseBaseUrl = `http://127.0.0.1:${ssePort}/personal-assistant/center/v1`
+
+    const store = new Store(join(dir, 'sse.sqlite'))
+    cleanups.push(() => store.close())
+    const client = new OpsApiClient({
+      baseUrl: sseBaseUrl,
+      token: 'ctl_sse_test_tok',
+      envScope: 'demo',
+      analysisHost: 'D-SSE-TEST',
+      timeoutMs: 5000,
+    })
+    const leases = new WorkerLeaseManager(store, () => client)
+    const archiver = new ContextArchiver(
+      { agents: { get: () => undefined }, sessionController: { inspect: async () => ({ events: [] }) } } as never,
+      leases,
+    )
+    const engine = new Engine({
+      repo: store,
+      scope: { scope: () => ({ listened: true, observed: true }) },
+      policy: () => ({
+        version: 'v1',
+        paused: false,
+        evalTimeoutMs: 60_000,
+        gate: () => ({ admissible: false, reason: 'direct_only' }),
+        revalidate: () => false,
+        admitsInferred: () => false,
+      }),
+      assessor: { request: () => {}, release: () => {} },
+      executor: { start: () => {}, deliver: () => {}, stop: () => {} },
+      outbox: { send: () => ({ id: 'm1', status: 'queued', reused: false }), withdraw: () => {}, status: () => undefined },
+    })
+    const workerPool = new WorkerPoolManager({
+      store,
+      stateDir: dir,
+      hostId: () => 'D-SSE-TEST',
+      masterClient: () => client,
+    })
+    workerPool.saveProfile({
+      poolWorkerId: 'wpool_30',
+      defaultCode: 'Worker #30',
+      displayName: 'Worker #30',
+      poolState: 'idle',
+      totalOrdersServed: 1,
+      totalRoamsCompleted: 0,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    })
+    const wokenRoams: string[] = []
+    const roamRunner = new RoamRunner({
+      stateDir: dir,
+      workerPool,
+      masterClient: () => client,
+      ensureRoamSession: async sid => { wokenRoams.push(sid) },
+      promptRoamSession: async () => {},
+      cancelRoamSession: async () => {},
+    })
+    const controller = new OpsWorkOrderController({
+      store,
+      engine,
+      leases,
+      archiver,
+      workerPool,
+      roamRunner,
+      stateDir: dir,
+      masterClient: () => client,
+      config: () => ({
+        baseUrl: sseBaseUrl,
+        botToken: 'ctl_sse_test_tok',
+        envScope: 'demo',
+        analysisHost: 'D-SSE-TEST',
+        autoClaimPool: false,
+        pollSeconds: 15,
+        controlPollSeconds: 5,
+        cleanupWorkspaceOnClose: false,
+        notifyArchiveDm: false,
+        archiveNotifyRecipient: '',
+      }),
+      isTurnRunning: () => false,
+      haltWorkerTurn: async () => {},
+      killResidualJobs: async () => {},
+    })
+
+    // Case A: Exact production bug reproduction! `KV.ops.lastEventId = 520`, `controllerEventCursorByEnv('demo')` unset, `lastHubInstanceId = 'agent-center:demo'`
+    store.set(KV.ops.lastEventId, 520)
+    store.set(KV.ops.lastHubInstanceId, 'agent-center:demo')
+    const resA = await runControllerSseAttempt({
+      state: store,
+      envScope: 'demo',
+      client,
+      opsController: controller,
+      signal: new AbortController().signal,
+    })
+    expect(resA.immediateReconnect).toBe(false)
+    expect(sseRequests[0]).toEqual({ afterId: '0', lastEventIdHeader: '' })
+    expect(wokenRoams).toContain('roam-roam_live_404')
+    expect(store.get(KV.ops.controllerEventCursorByEnv('demo'))).toBe(404)
+    expect(ackedEventIds).toContain('roam_wake:roam_live_404')
+    await roamRunner.stopAll('test_cleanup')
+
+    // Case B: Out-of-bounds `controllerEventCursorByEnv('demo') = 520` when server reports `max_event_id = 405` without clamping -> aborts immediately & reconnects with after_id=0!
+    sseMode = 'oob_no_clamp'
+    store.set(KV.ops.controllerEventCursorByEnv('demo'), 520)
+    const t0 = Date.now()
+    const resB1 = await runControllerSseAttempt({
+      state: store,
+      envScope: 'demo',
+      client,
+      opsController: controller,
+      signal: new AbortController().signal,
+    })
+    expect(Date.now() - t0).toBeLessThan(3_000)
+    expect(resB1.immediateReconnect).toBe(true)
+    expect(resB1.reason).toBe('cursor_exceeds_max_event_id')
+    expect(store.get(KV.ops.controllerEventCursorByEnv('demo'))).toBe(0)
+    expect(store.get(KV.ops.lastEventId)).toBe(0)
+
+    const resB2 = await runControllerSseAttempt({
+      state: store,
+      envScope: 'demo',
+      client,
+      opsController: controller,
+      signal: new AbortController().signal,
+    })
+    expect(resB2.immediateReconnect).toBe(false)
+    expect(oobAttempts).toBe(2)
+    expect(sseRequests.at(-1)).toEqual({ afterId: '0', lastEventIdHeader: '' })
+    expect(wokenRoams).toContain('roam-roam_recovered_405')
+    expect(store.get(KV.ops.controllerEventCursorByEnv('demo'))).toBe(405)
+    await roamRunner.stopAll('test_cleanup')
+
+    // Case C: Server-side `cursor_reset: true, after_id: 0` syncs local KV to 0 & processes stream on same connection without aborting!
+    sseMode = 'server_clamped'
+    store.set(KV.ops.controllerEventCursorByEnv('demo'), 999)
+    const resC = await runControllerSseAttempt({
+      state: store,
+      envScope: 'demo',
+      client,
+      opsController: controller,
+      signal: new AbortController().signal,
+    })
+    expect(resC.immediateReconnect).toBe(false)
+    expect(store.get(KV.ops.controllerEventCursorByEnv('demo'))).toBe(406)
+    expect(ackedEventIds).toContain('roam_cancel:roam_clamped_406')
+  })
+
+  it('safely drains historical controller backlog (stale/404 agent.invited, 409 archive, completed worker.stopped, expired roam.wake, orphan roam.cancel) without poison-pilling cursor or reviving dead orders', async () => {
+    const ackedIds: string[] = []
+    const h = await createTestHarness({
+      handler: (call, res) => {
+        if (call.path.endsWith('/events') && call.body.action === 'ack') {
+          ackedIds.push(String(call.body.event_id ?? ''))
+          sendJson(res, 200, { ok: true, acked: 1 })
+          return true
+        }
+        if (call.path.includes('/WO-GONE-404/dispatch-worker')) {
+          sendJson(res, 404, { ok: false, code: 'not_found', message: '工单已删除或不存在' })
+          return true
+        }
+        if (call.path.includes('/WO-ARC-409/dispatch-worker')) {
+          sendJson(res, 409, { ok: false, code: 'already_archived', message: '归档任务已完成' })
+          return true
+        }
+        return false
+      },
+    })
+
+    // Seed idle wpool_30 for fresh wake at the end of backlog
+    h.workerPool.saveProfile({
+      poolWorkerId: 'wpool_30',
+      defaultCode: 'Worker #30',
+      displayName: 'Worker #30',
+      poolState: 'idle',
+      totalOrdersServed: 1,
+      totalRoamsCompleted: 0,
+      createdAt: '2026-12-20T00:00:00.000Z',
+      updatedAt: '2026-12-20T00:00:00.000Z',
+    })
+
+    // Seed an already-closed order (WO-CLOSED-OLD) & an already-completed lease (WO-COMP-OLD)
+    const closedLease = seedLegacyLease(h.leases, {
+      woId: 'WO-CLOSED-OLD',
+      status: 'completed',
+      updatedAt: '2026-12-24T12:00:00.000Z',
+    })
+    h.leases.updateControlStateByKey(closedLease.instanceKey!, { orderClosed: true })
+
+    const backlogEvents = [
+      // 1. Stale agent.invited older than local closed order -> skipped without reviving
+      {
+        seqId: 90,
+        event: 'agent.invited',
+        eventId: 'evt_90_stale_invite',
+        hubInstanceId: 'agent-center:demo',
+        envScope: 'demo',
+        runId: '',
+        workOrderId: 'WO-CLOSED-OLD',
+        commandId: '',
+        action: '',
+        createdAt: '2026-12-20T08:00:00.000Z',
+        data: { work_order_id: 'WO-CLOSED-OLD', issue_title: '历史已结案工单' },
+      },
+      // 2. Historical agent.invited returning 404 from T -> caught cleanly, MUST NOT poison-pill!
+      {
+        seqId: 120,
+        event: 'agent.invited',
+        eventId: 'evt_120_gone_404',
+        hubInstanceId: 'agent-center:demo',
+        envScope: 'demo',
+        runId: '',
+        workOrderId: 'WO-GONE-404',
+        commandId: '',
+        action: '',
+        createdAt: '2026-12-21T08:00:00.000Z',
+        data: { work_order_id: 'WO-GONE-404', issue_title: '已删除工单' },
+      },
+      // 3. Historical archive.knowledge_summary_required returning 409 -> caught cleanly!
+      {
+        seqId: 200,
+        event: 'archive.knowledge_summary_required',
+        eventId: 'evt_200_arc_409',
+        hubInstanceId: 'agent-center:demo',
+        envScope: 'demo',
+        runId: '',
+        workOrderId: 'WO-ARC-409',
+        commandId: '',
+        action: '',
+        data: { work_order_id: 'WO-ARC-409', job_id: 'job_arc_409', env_scope: 'demo' },
+      },
+      // 4. Historical worker.stopped on an already-completed lease -> keeps status='completed'!
+      {
+        seqId: 300,
+        event: 'worker.stopped',
+        eventId: 'evt_300_stopped',
+        hubInstanceId: 'agent-center:demo',
+        envScope: 'demo',
+        runId: closedLease.runId,
+        workOrderId: 'WO-CLOSED-OLD',
+        commandId: '',
+        action: '',
+        data: { work_order_id: 'WO-CLOSED-OLD', run_id: closedLease.runId },
+      },
+      // 5. Expired roam.wake (deadline_at already in the past) -> skipped cleanly, zero zombie session!
+      {
+        seqId: 404,
+        event: 'roam.wake',
+        eventId: 'evt_404_expired_roam',
+        hubInstanceId: 'agent-center:demo',
+        envScope: 'demo',
+        runId: '',
+        workOrderId: '',
+        commandId: '',
+        action: '',
+        data: {
+          roam_id: 'roam_expired_404',
+          roam_token: 'rhtk_expired_404',
+          profile_id: 'wpool_30',
+          agent_kind: 'worker',
+          deadline_at: new Date(Date.now() - 60_000).toISOString(),
+        },
+      },
+      // 6. Orphan roam.cancel -> idempotent no-op, never throws!
+      {
+        seqId: 405,
+        event: 'roam.cancel',
+        eventId: 'evt_405_orphan_cancel',
+        hubInstanceId: 'agent-center:demo',
+        envScope: 'demo',
+        runId: '',
+        workOrderId: '',
+        commandId: '',
+        action: '',
+        data: { roam_id: 'roam_expired_404', profile_id: 'wpool_30', agent_kind: 'worker', reason: 'timeout' },
+      },
+      // 7. Brand-new live roam.wake right after backlog -> MUST succeed immediately!
+      {
+        seqId: 406,
+        event: 'roam.wake',
+        eventId: 'evt_406_fresh_roam',
+        hubInstanceId: 'agent-center:demo',
+        envScope: 'demo',
+        runId: '',
+        workOrderId: '',
+        commandId: '',
+        action: '',
+        data: {
+          roam_id: 'roam_fresh_406',
+          roam_token: 'rhtk_fresh_406',
+          profile_id: 'wpool_30',
+          agent_kind: 'worker',
+          deadline_at: new Date(Date.now() + 20 * 60_000).toISOString(),
+        },
+      },
+    ]
+
+    for (const ev of backlogEvents) {
+      const res = await h.controller.handleDirectedOrgEvent(null, ev)
+      expect(res.handled).toBe(true)
+      expect(res.acked).toBe(true)
+    }
+
+    // All 7 events ACKed cleanly and cursor reached 406!
+    expect(ackedIds).toEqual(backlogEvents.map(e => e.eventId))
+    expect(h.store.get(KV.ops.controllerEventCursorByEnv('demo'))).toBe(406)
+    // Closed order was NEVER resurrected and kept status='completed'
+    expect(h.leases.getByInstanceKey(closedLease.instanceKey!)?.status).toBe('completed')
+    expect(h.calls.some(c => c.path.includes('WO-CLOSED-OLD/dispatch-worker'))).toBe(false)
+    // Expired roam.wake did NOT launch; fresh roam_fresh_406 DID launch!
+    expect(h.ensuredRoamSessions.map(s => s.sessionId)).toEqual(['roam-roam_fresh_406'])
+    expect(h.roamRunner.getActiveSession('roam_fresh_406')).toBeDefined()
   })
 })
