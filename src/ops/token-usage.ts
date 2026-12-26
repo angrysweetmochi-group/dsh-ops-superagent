@@ -20,6 +20,10 @@ export const MAX_TOKEN_USAGE_BATCH_EVENTS = 100
 export const MAX_TOKEN_USAGE_OUTBOX_PER_INSTANCE = 500
 export const TOKEN_USAGE_OUTBOX_TTL_MS = 24 * 60 * 60_000
 export const DEDICATED_ENDPOINT_404_COOLDOWN_MS = 5 * 60_000
+export const ROAM_TOKEN_USAGE_OUTBOX_PREFIX = 'roam:'
+
+/** Returns the durable SQLite outbox key (`roam:<roamId>`) for a roaming session's token usage events. */
+export const roamTokenUsageOutboxKey = (roamId: string): string => `${ROAM_TOKEN_USAGE_OUTBOX_PREFIX}${roamId.trim()}`
 
 const MAX_IDEMPOTENCY_KEY_LEN = 200
 const MAX_TRACKED_STEP_STARTS = 32
@@ -404,6 +408,57 @@ export function buildOpsTokenUsageEvent(
   }
 }
 
+export interface RoamTokenUsageMeta {
+  readonly roamId: string
+  readonly profileId?: string
+  readonly actorId?: string
+  readonly displayName?: string
+}
+
+/**
+ * Builds a contract-compliant `OpsTokenUsageEvent` for an isolated `roam-<roamId>` session (`CM-016`):
+ * - Strictly attributes usage to `work_order_id = "ROAM:<roamId>"`, `run_id = roamId`, `task_ref = roamId`,
+ *   `agent_kind = "worker"`, `source = "dsh_roam"`, and `agent_actor_id = "worker_pool:<profileId>"` (or `actorId`),
+ *   so standby work-order Workers NEVER leak roaming consumption into their bound `WO-*` work order.
+ * - Strictly omits `roam_token`, credentials, lease IDs, trigger actors, and any message content.
+ */
+export function buildRoamTokenUsageEvent(
+  sample: SessionTokenUsageSample,
+  meta: RoamTokenUsageMeta,
+): OpsTokenUsageEvent | undefined {
+  const roamId = cleanShortString(meta.roamId, 120)
+  if (!roamId) return undefined
+  const profileId = cleanShortString(meta.profileId, 120)
+  const rawActor = cleanShortString(meta.actorId, 160)
+  const rawActorLower = rawActor?.toLowerCase() ?? ''
+  const isWorkOrderScopedActor = rawActorLower.startsWith('worker:') || rawActorLower.startsWith('sim:worker:')
+  const agentActorId = (!isWorkOrderScopedActor && rawActor)
+    ? rawActor
+    : (profileId ? cleanShortString(`worker_pool:${profileId}`, 160) : undefined)
+  const agentName = cleanShortString(meta.displayName, 120)
+  return {
+    idempotency_key: sample.idempotencyKey,
+    work_order_id: cleanShortString(`ROAM:${roamId}`, 125)!,
+    run_id: roamId,
+    task_ref: roamId,
+    ...(agentActorId ? { agent_actor_id: agentActorId } : {}),
+    ...(agentName ? { agent_name: agentName } : {}),
+    agent_kind: 'worker',
+    ...(sample.provider ? { provider: sample.provider } : {}),
+    ...(sample.model ? { model: sample.model } : {}),
+    inputTokens: sample.inputTokens,
+    outputTokens: sample.outputTokens,
+    ...(sample.cacheReadTokens !== undefined ? { cacheReadTokens: sample.cacheReadTokens } : {}),
+    ...(sample.cacheWriteTokens !== undefined ? { cacheWriteTokens: sample.cacheWriteTokens } : {}),
+    ...(sample.reasoningTokens !== undefined ? { reasoningTokens: sample.reasoningTokens } : {}),
+    totalTokens: sample.totalTokens,
+    request_count: 1,
+    ...(sample.latencyMs !== undefined ? { latency_ms: sample.latencyMs } : {}),
+    recorded_at: sample.recordedAt,
+    source: 'dsh_roam',
+  }
+}
+
 export interface TokenUsageReporterHost {
   readonly store: Pick<Store, 'get' | 'set' | 'delete' | 'keys'>
   getLeaseByInstanceKey(instanceKey: string): PersistedWorkerLease | undefined
@@ -593,8 +648,9 @@ export class TokenUsageReporter {
       return { sent: 0, remaining: pending.length, status: 'unsupported_fallback' }
     }
 
-    const lease = this.host.getLeaseByInstanceKey(instanceKey)
-    const workerClient = lease?.workerToken ? this.host.workerClientForInstance(instanceKey) : undefined
+    const isRoamOutbox = instanceKey.startsWith(ROAM_TOKEN_USAGE_OUTBOX_PREFIX)
+    const lease = isRoamOutbox ? undefined : this.host.getLeaseByInstanceKey(instanceKey)
+    const workerClient = !isRoamOutbox && lease?.workerToken ? this.host.workerClientForInstance(instanceKey) : undefined
     const masterClient = this.host.masterClient()
     if (!workerClient && !masterClient) {
       return { sent: 0, remaining: pending.length, status: 'deferred', error: 'no_t_client_configured' }

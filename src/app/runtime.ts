@@ -271,6 +271,9 @@ export class Runtime extends Service implements SourceHost {
         archiveRoamSession: async sessionId => {
           await this.sessions.archiveRoamSession(sessionId)
         },
+        onRoamFinished: async roamId => {
+          await this.opsController?.flushRoamTokenUsage(roamId, AbortSignal.timeout(5_000)).catch(() => {})
+        },
         logger: ctx.logger,
       })
 
@@ -403,6 +406,20 @@ export class Runtime extends Service implements SourceHost {
         },
         onRoamLiveStreamEvent: (roamId, _sessionId, eventType, data) => {
           liveStream.recordRoamSessionEvent(roamId, eventType, data)
+        },
+        onRoamSessionBound: (roamId, sessionId, snapshotEvents) => {
+          this.opsController?.seedRoamTokenUsageSession(roamId, sessionId, snapshotEvents)
+        },
+        onRoamSessionEvent: (roamId, sessionId, event) => {
+          const meta = roamRunner.getTokenUsageMeta(roamId)
+          this.opsController?.recordRoamSessionEvent(roamId, sessionId, event, meta)
+        },
+        onRoamAgentIdle: roamId => {
+          void this.opsController?.flushRoamTokenUsage(roamId, AbortSignal.timeout(5_000)).catch(() => {})
+        },
+        onRoamSessionDisposed: (roamId, sessionId) => {
+          this.opsController?.clearRoamTokenUsageSession(sessionId)
+          void this.opsController?.flushRoamTokenUsage(roamId, AbortSignal.timeout(5_000)).catch(() => {})
         },
         onRoamAgentError: (roamId, _sessionId, error) => {
           liveStream.recordRoamNotice(roamId, {
@@ -715,12 +732,12 @@ export class Runtime extends Service implements SourceHost {
       await Promise.allSettled([passes, this.effects.drain(), ...agents.map(agent => agent.whenIdle())])
       await this.executor.shutdown()
       this.executor.dispose()
+      await this.roamRunner.stopAll('runtime_shutdown').catch(() => {})
       this.opsController.clearTokenUsageTimers()
       this.transfers.abortAllTransfers('runtime_shutdown')
       await this.opsController.flushAllPendingTokenUsage(AbortSignal.timeout(3_000)).catch(() => {})
       this.desktopEscMonitor.dispose()
       this.desktopSlot.forceReleaseAll()
-      await this.roamRunner.stopAll('runtime_shutdown').catch(() => {})
       await this.workerPool.syncWithServer(AbortSignal.timeout(2_000), { markOffline: true }).catch(() => {})
       await this.liveStream.stop().catch(() => {})
       await this.f2Local.dispose()

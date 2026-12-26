@@ -21,6 +21,7 @@ import { join, relative, resolve } from 'node:path'
 import { sanitizeFolderSegment } from '../infra/environment.ts'
 import { OpsApiError, type AgentMcpCatalogRelease, type OpsApiClient } from './client.ts'
 import type { DshLiveStreamService } from './live-stream.ts'
+import type { RoamTokenUsageMeta } from './token-usage.ts'
 import { sanitizePoolMemoryText, type WorkerPoolManager } from './worker-pool.ts'
 
 export const ROAM_PROTOCOL = 'ai-collective-memory/1.0'
@@ -200,6 +201,8 @@ export interface RoamRunnerOptions {
   readonly cancelRoamSession: (sessionId: string, reason: string) => Promise<void>
   /** Optionally archives/cleans up the finished `roam-<roamId>` session once idle. */
   readonly archiveRoamSession?: (sessionId: string) => Promise<void>
+  /** Optional hook fired whenever a roaming turn ends (posted, cancelled, timed out, or shutdown), e.g. to flush token usage. */
+  readonly onRoamFinished?: (roamId: string, info: { completed: boolean; reason: string }) => void | Promise<void>
   /** Optional local safety-timeout grace beyond `deadline_at` (defaults to 210s / 3.5 min). */
   readonly safetyGraceMs?: number
   readonly nowMs?: () => number
@@ -265,10 +268,39 @@ function selectRoamCatalogRelease(
 export class RoamRunner {
   private readonly activeByRoamId = new Map<string, ActiveRoamSession>()
   private readonly activeByProfileId = new Map<string, ActiveRoamSession>()
+  private readonly recentTokenMeta = new Map<string, RoamTokenUsageMeta>()
   private readonly handledRemindKeys = new Set<string>()
   private readonly cancelledRoamIds = new Set<string>()
 
   constructor(private readonly opts: RoamRunnerOptions) {}
+
+  private rememberTokenMeta(session: ActiveRoamSession): void {
+    this.recentTokenMeta.set(session.roamId, {
+      roamId: session.roamId,
+      profileId: session.profileId,
+      actorId: session.actorId,
+      displayName: session.displayName,
+    })
+    while (this.recentTokenMeta.size > 64) {
+      const oldest = this.recentTokenMeta.keys().next().value
+      if (oldest === undefined) break
+      this.recentTokenMeta.delete(oldest)
+    }
+  }
+
+  /** Returns attribution metadata (`profileId`, `actorId`, `displayName`) for live or recently closed `roamId`. */
+  getTokenUsageMeta(roamId: string): RoamTokenUsageMeta | undefined {
+    const live = this.activeByRoamId.get(roamId)
+    if (live) {
+      return {
+        roamId: live.roamId,
+        profileId: live.profileId,
+        actorId: live.actorId,
+        displayName: live.displayName,
+      }
+    }
+    return this.recentTokenMeta.get(roamId)
+  }
 
   private nowMs(): number {
     return this.opts.nowMs ? this.opts.nowMs() : Date.now()
@@ -438,6 +470,7 @@ export class RoamRunner {
       session.customName = remoteCustomName
       session.displayName = remoteDisplayName || remoteCustomName
       session.needsNaming = false
+      this.rememberTokenMeta(session)
       this.opts.workerPool.applyCustomName(session.profileId, remoteCustomName, session.displayName)
     } else if (profileObj && typeof profileObj.can_set_name === 'boolean') {
       session.needsNaming = profileObj.can_set_name
@@ -606,6 +639,7 @@ export class RoamRunner {
 
     this.activeByRoamId.set(roamId, session)
     this.activeByProfileId.set(profileId, session)
+    this.rememberTokenMeta(session)
 
     const sid = roamSessionId(roamId)
     try {
@@ -674,7 +708,10 @@ export class RoamRunner {
     const ctxTopic = parseTopic(ctxResp.current_topic)
     if (ctxTopic) session.currentTopic = ctxTopic
     const ctxDisplayName = String(ctxResp.display_name ?? '').trim()
-    if (ctxDisplayName && !session.customName) session.displayName = ctxDisplayName
+    if (ctxDisplayName && !session.customName) {
+      session.displayName = ctxDisplayName
+      this.rememberTokenMeta(session)
+    }
     if (typeof ctxResp.needs_naming === 'boolean' && !session.customName) {
       session.needsNaming = ctxResp.needs_naming
     }
@@ -1018,6 +1055,7 @@ export class RoamRunner {
   ): Promise<void> {
     const session = this.activeByRoamId.get(roamId)
     if (!session || session.closed) return
+    this.rememberTokenMeta(session)
     session.closed = true
     if (session.safetyTimer) {
       clearTimeout(session.safetyTimer)
@@ -1061,6 +1099,12 @@ export class RoamRunner {
     const sid = roamSessionId(roamId)
     if (opts.cancelAgent) {
       await this.opts.cancelRoamSession(sid, opts.reason).catch(() => {})
+    }
+    if (this.opts.onRoamFinished) {
+      await Promise.resolve(this.opts.onRoamFinished(roamId, {
+        completed: opts.completed,
+        reason: opts.reason,
+      })).catch(() => {})
     }
 
     this.opts.workerPool.finishRoaming({

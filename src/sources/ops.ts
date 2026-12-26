@@ -54,11 +54,14 @@ import type { RoamCancelPayload, RoamRemindPayload, RoamRunner, RoamWakePayload 
 import type { WorkerPoolManager } from '../ops/worker-pool.ts'
 import {
   buildOpsTokenUsageEvent,
+  buildRoamTokenUsageEvent,
   extractTriggerAttributionFromMessage,
   normalizeTriggerAttribution,
+  roamTokenUsageOutboxKey,
   SessionTokenUsageTracker,
   TokenUsageReporter,
   type OpsTokenUsageEvent,
+  type RoamTokenUsageMeta,
   type SessionUsageEventLike,
   type TokenUsageFlushResult,
   type TriggerAttribution,
@@ -1267,6 +1270,58 @@ export class OpsWorkOrderController {
     this.tokenUsageTracker.clear(sessionId)
   }
 
+  /** Seeds per-session provider/model metadata & seq watermark when a `roam-<roamId>` session is bound. */
+  seedRoamTokenUsageSession(_roamId: string, sessionId: string, snapshotEvents: readonly SessionUsageEventLike[]): void {
+    this.tokenUsageTracker.seedFromSnapshot(sessionId, snapshotEvents)
+  }
+
+  /** Clears per-session in-memory token tracking state when a `roam-<roamId>` session is disposed. */
+  clearRoamTokenUsageSession(sessionId: string): void {
+    this.tokenUsageTracker.clear(sessionId)
+  }
+
+  /**
+   * Observes a live DSH `session/event` from an isolated `roam-<roamId>` session (`CM-016`), enqueues any
+   * positive LLM `TokenUsage` durably under `roam:<roamId>` (`work_order_id = "ROAM:<roamId>"`, `source = "dsh_roam"`),
+   * and schedules a short coalesced flush strictly via Controller Token (`POST /org/token-usage`).
+   * Never reads or mutates any work-order lease or `lastTriggerActor*` attribution.
+   */
+  recordRoamSessionEvent(
+    roamId: string,
+    sessionId: string,
+    event: SessionUsageEventLike,
+    meta?: Omit<RoamTokenUsageMeta, 'roamId'>,
+  ): OpsTokenUsageEvent | undefined {
+    const cleanRoamId = roamId.trim()
+    if (!cleanRoamId) return undefined
+    const sample = this.tokenUsageTracker.observe(sessionId, event, { subagent: false })
+    if (!sample) return undefined
+    const usageEvent = buildRoamTokenUsageEvent(sample, {
+      roamId: cleanRoamId,
+      profileId: meta?.profileId,
+      actorId: meta?.actorId,
+      displayName: meta?.displayName,
+    })
+    if (!usageEvent) return undefined
+    const outboxKey = roamTokenUsageOutboxKey(cleanRoamId)
+    const added = this.tokenUsageReporter.enqueue(outboxKey, usageEvent)
+    if (added) {
+      this.scheduleTokenUsageFlush(outboxKey, 1_500)
+    }
+    return usageEvent
+  }
+
+  /** Flushes all buffered LLM token usage events for one roaming session (`roam:<roamId>` via Controller Token). */
+  async flushRoamTokenUsage(
+    roamId: string,
+    signal?: AbortSignal,
+    opts: { forceProbe?: boolean } = {},
+  ): Promise<TokenUsageFlushResult> {
+    const cleanRoamId = roamId.trim()
+    if (!cleanRoamId) return { sent: 0, remaining: 0, status: 'empty' }
+    return this.flushTokenUsageForInstance(roamTokenUsageOutboxKey(cleanRoamId), signal, opts)
+  }
+
   /** Cancels any pending debounced token-usage flush timers (e.g. during graceful shutdown). */
   clearTokenUsageTimers(): void {
     for (const timer of this.tokenFlushTimers.values()) clearTimeout(timer)
@@ -1324,12 +1379,12 @@ export class OpsWorkOrderController {
     return usageEvent
   }
 
-  private scheduleTokenUsageFlush(instanceKey: string): void {
+  private scheduleTokenUsageFlush(instanceKey: string, delayMs = 250): void {
     if (this.tokenFlushTimers.has(instanceKey)) return
     const timer = setTimeout(() => {
       this.tokenFlushTimers.delete(instanceKey)
       void this.tokenUsageReporter.flushInstance(instanceKey).catch(() => {})
-    }, 250)
+    }, delayMs)
     timer.unref?.()
     this.tokenFlushTimers.set(instanceKey, timer)
   }

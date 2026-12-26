@@ -122,6 +122,14 @@ export interface SessionsHost {
     eventType: string,
     data: Record<string, unknown> | undefined,
   ) => void
+  /** Optional observer called when a roaming session (`roam-<roamId>`) is bound, seeding historical metadata without re-emitting usage. */
+  onRoamSessionBound?: (roamId: string, sessionId: string, snapshotEvents: readonly SessionUsageEventLike[]) => void
+  /** Optional observer called for roaming session events relevant to LLM token usage accounting (`ROAM:<roamId>`). */
+  onRoamSessionEvent?: (roamId: string, sessionId: string, event: SessionUsageEventLike) => void
+  /** Optional observer called when a roaming session transitions to `idle` so trailing token usage flushes promptly. */
+  onRoamAgentIdle?: (roamId: string) => void | Promise<void>
+  /** Optional observer called when a decorated roaming session (`roam-<roamId>`) is disposed. */
+  onRoamSessionDisposed?: (roamId: string, sessionId: string) => void
   /** Optional observer for roaming agent runtime errors routed strictly to `roam:{roam_id}` (CM-016 supplement). */
   onRoamAgentError?: (roamId: string, sessionId: string, error: unknown) => void
 }
@@ -235,9 +243,11 @@ export class Sessions {
       if (binding?.subagent && binding.parentTicketId) {
         this.host.onWorkerSubagentState?.(binding.parentTicketId, agent.id, 'disposed')
       }
-      const ticketId = ticketOfSession(agent.id)
+      const roamId = roamIdOfSession(agent.id)
+      const ticketId = roamId ? undefined : ticketOfSession(agent.id)
       if (ticketId) this.releaseDesktopWorkstation(ticketId, 'environment', agent)
-      this.host.onWorkerSessionDisposed?.(agent.id)
+      if (roamId) this.host.onRoamSessionDisposed?.(roamId, agent.id)
+      else this.host.onWorkerSessionDisposed?.(agent.id)
       this.release(agent)
       this.retryHealth.clear(agent.id); this.updateModelHealth()
     })
@@ -283,6 +293,14 @@ export class Sessions {
       if (roamId) {
         if (evType === 'turn/start' || evType === 'turn/end' || evType === 'tool/call' || evType === 'tool/result' || evType === 'assistant/message' || evType === 'llm/retry') {
           this.host.onRoamLiveStreamEvent?.(roamId, session.id, evType, data)
+        }
+        if (evType === 'assistant/message' || evType === 'step/start' || evType === 'request/context' || evType === 'request/header') {
+          this.host.onRoamSessionEvent?.(roamId, session.id, {
+            type: evType,
+            seq: event.seq,
+            time: event.time,
+            data: event.data,
+          })
         }
         return
       }
@@ -331,6 +349,11 @@ export class Sessions {
       }
       if (status === 'idle' && !this.host.closing()) {
         this.retryHealth.clear(agent.id); this.updateModelHealth()
+        const roamId = roamIdOfSession(agent.id)
+        if (roamId && binding) {
+          void Promise.resolve(this.host.onRoamAgentIdle?.(roamId)).catch(() => {})
+          return
+        }
         const ticketId = ticketOfSession(agent.id)
         if (ticketId && binding && !binding.subagent) {
           this.releaseDesktopWorkstation(ticketId, 'inputs', agent)
@@ -640,6 +663,8 @@ export class Sessions {
     const host = this.host
     const binding: SessionBinding = { disposers: [] }
     this.bindings.set(agent, binding)
+    const snapshot = typeof agent.session.snapshotEvents === 'function' ? agent.session.snapshotEvents() : []
+    host.onRoamSessionBound?.(roamId, agent.id, snapshot)
     binding.disposers.push(agent.ctx.systemPrompt.section({
       name: 'dsh-superagent-roam-policy',
       order: 9999,

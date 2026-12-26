@@ -8,18 +8,23 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { Store } from '../src/app/store.ts'
+import { Sessions } from '../src/app/sessions.ts'
 import { KV, type PersistedWorkerLease } from '../src/kv.ts'
 import { OpsApiClient } from '../src/ops/client.ts'
 import { WorkerLeaseManager, leaseKeyOf } from '../src/ops/leases.ts'
+import { RoamRunner, roamSessionId } from '../src/ops/roam.ts'
 import {
   buildDeterministicTokenUsageIdempotencyKey,
   buildOpsTokenUsageEvent,
+  buildRoamTokenUsageEvent,
   DEDICATED_ENDPOINT_404_COOLDOWN_MS,
   normalizeTriggerAttribution,
+  roamTokenUsageOutboxKey,
   SessionTokenUsageTracker,
   TokenUsageReporter,
   type OpsTokenUsageEvent,
 } from '../src/ops/token-usage.ts'
+import { WorkerPoolManager } from '../src/ops/worker-pool.ts'
 import { OpsWorkOrderController, type OpsSourceConfig } from '../src/sources/ops.ts'
 
 const tempDirs: string[] = []
@@ -639,6 +644,636 @@ describe('TokenUsageReporter & OpsWorkOrderController D -> T reporting', () => {
     const res = await reporter.flushInstance(newKey)
     expect(res).toEqual({ sent: 125, remaining: 0, status: 'flushed' })
     expect(batchSizes).toEqual([100, 25])
+    store.close()
+  })
+})
+
+describe('CM-016 Roaming (roam-<roamId>) Token Usage Accounting & Isolation', () => {
+  it('captures multi-step roam-<roamId> events via Sessions, reports to ROAM:<roamId> via Controller token, and never cross-bills standby WO-* or leaks roam_token', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'dsh-roam-token-'))
+    tempDirs.push(dir)
+    const store = new Store(join(dir, 'orchestrator.sqlite'))
+
+    const tokenCalls: Array<{ method: string; url: string; auth: string; rawBody: string; body: Record<string, unknown> }> = []
+    const roamId = 'roam_20261226060119_e649e733'
+    const secretRoamToken = 'rtok_super_secret_must_never_leak_9981'
+    const secretBodyText = 'PRIVATE_BULLETIN_BODY_TEXT_NEVER_SEND_IN_TELEMETRY'
+
+    const fetchMock: typeof fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      const headers = new Headers(init?.headers)
+      const rawBody = String(init?.body ?? '{}')
+      const body = JSON.parse(rawBody) as Record<string, unknown>
+      if (url.endsWith('/org/token-usage')) {
+        tokenCalls.push({
+          method: String(init?.method ?? 'GET'),
+          url,
+          auth: headers.get('authorization') ?? '',
+          rawBody,
+          body,
+        })
+        return new Response(
+          JSON.stringify({ ok: true, data: { recorded: Array.isArray(body.events) ? body.events.length : 0, duplicates: 0, skipped: 0 } }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        )
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'content-type': 'application/json' } })
+    }
+
+    const masterClient = new OpsApiClient({
+      baseUrl: 'https://t-center.local/personal-assistant/center/v1',
+      token: 'ctrl_tok_master_roam',
+      envScope: 'prod',
+      analysisHost: 'test-host',
+      fetchImpl: fetchMock,
+    })
+    const leases = new WorkerLeaseManager(store, () => masterClient)
+    // Standby Worker bound to WO-20261226-009 sharing the same persistent pool profile `wpool_29`
+    const standbyLease = leases.save(makeLease({
+      woId: 'WO-20261226-009',
+      ticketId: 'tkt-wo-009',
+      workerSuffix: 'W1',
+      workerActorId: 'worker:WO-20261226-009:W1',
+      workerDisplayName: '拾薪 #W1',
+      poolWorkerId: 'wpool_29',
+      instanceId: 'inst_wo009_w1',
+      instanceKey: 'prod|WO-20261226-009|worker:WO-20261226-009:W1|inst_wo009_w1',
+      workerToken: 'worker_tok_wo009_secret',
+      activeTaskState: 'idle',
+      lastTriggerActorId: 'human:eng_standby_009',
+      lastTriggerActorName: '王工',
+      lastTriggerActorType: 'human',
+      lastTriggerMessageId: 'msg_wo009_001',
+    }))
+
+    const fixedNowMs = Date.UTC(2026, 11, 26, 6, 5, 0)
+    const ctrl = new OpsWorkOrderController({
+      store,
+      engine: {
+        deliverDirect: () => undefined,
+        dispatchDirect: () => ({ id: 'tkt', inputs: [] } as never),
+        stopTicket: () => undefined,
+        wakeForSummary: () => undefined,
+      } as never,
+      leases,
+      archiver: { archive: async () => ({}), cleanupWorkspace: async () => true } as never,
+      masterClient: () => masterClient,
+      config: () => ({
+        baseUrl: 'https://t-center.local/personal-assistant/center/v1',
+        botToken: 'ctrl_tok_master_roam',
+        envScope: 'prod',
+        analysisHost: 'test-host',
+        autoClaimPool: true,
+        pollSeconds: 15,
+        controlPollSeconds: 5,
+        cleanupWorkspaceOnClose: true,
+      }),
+      isTurnRunning: () => false,
+      haltWorkerTurn: async () => {},
+      killResidualJobs: async () => {},
+      nowMs: () => fixedNowMs,
+    })
+
+    // Fake Cordis event bus driving real `Sessions.install()` and `decorateRoamSession()`
+    const listeners = new Map<string, Array<(...args: unknown[]) => unknown>>()
+    const agentsMap = new Map<string, unknown>()
+    const fakeCtx = {
+      on: (event: string, fn: (...args: unknown[]) => unknown) => {
+        const list = listeners.get(event) ?? []
+        list.push(fn)
+        listeners.set(event, list)
+        return () => {}
+      },
+      inject: () => ({ dispose: async () => {}, await: async () => {} }),
+      agents: {
+        get: (id: string) => agentsMap.get(id),
+        list: () => [...agentsMap.values()],
+      },
+      sessionController: {
+        resolveAgent: async (id: string) => ({ agent: agentsMap.get(id) }),
+      },
+      logger: { info: () => {}, warn: () => {} },
+    }
+    const emit = async (event: string, ...args: unknown[]) => {
+      for (const fn of listeners.get(event) ?? []) {
+        await fn(...args)
+      }
+    }
+
+    let workerEventCalls = 0
+    let roamDisposedCalls = 0
+    let roamIdleCalls = 0
+    const sessions = new Sessions({
+      context: fakeCtx as never,
+      store,
+      prompts: {
+        current: () => ({ revision: 1, config: { skills: {} } } as never),
+        version: () => ({ revision: 1, config: { skills: {} } } as never),
+        compose: () => 'work-prompt',
+        skills: () => [],
+      },
+      effects: { enqueue: () => {}, handle: () => {}, idle: async () => {}, pending: () => false },
+      health: { set: () => {} } as never,
+      masterId: 'orchestrator-master',
+      lifetime: new AbortController().signal,
+      closing: () => false,
+      environment: () => [],
+      tools: () => [],
+      hasActiveRoam: rid => rid === roamId,
+      roamPrompt: () => 'roam-prompt',
+      roamTools: () => [],
+      roamAllowedTools: () => new Set<string>(),
+      onWorkerSessionEvent: () => { workerEventCalls++ },
+      onRoamSessionBound: (rid, sid, snap) => ctrl.seedRoamTokenUsageSession(rid, sid, snap),
+      onRoamSessionEvent: (rid, sid, ev) => {
+        ctrl.recordRoamSessionEvent(rid, sid, ev, {
+          profileId: 'wpool_29',
+          actorId: 'worker_pool:wpool_29',
+          displayName: '拾薪',
+        })
+      },
+      onRoamAgentIdle: async rid => {
+        roamIdleCalls++
+        await ctrl.flushRoamTokenUsage(rid)
+      },
+      onRoamSessionDisposed: (rid, sid) => {
+        roamDisposedCalls++
+        ctrl.clearRoamTokenUsageSession(sid)
+        void ctrl.flushRoamTokenUsage(rid)
+      },
+    })
+    sessions.install()
+
+    const sid = roamSessionId(roamId)
+    const fakeSession = {
+      id: sid,
+      header: { id: sid, agentPreset: 'standard' },
+      snapshotEvents: () => [
+        {
+          type: 'request/header',
+          seq: 0,
+          time: fixedNowMs - 10_000,
+          data: { header: { config: { provider: 'deepseek', model: 'deepseek-reasoner' } } },
+        },
+      ],
+    }
+    const fakeAgent = {
+      id: sid,
+      status: 'running',
+      session: fakeSession,
+      ctx: {
+        systemPrompt: { section: () => () => {} },
+        inject: () => ({ dispose: async () => {}, await: async () => {} }),
+        tools: {
+          getAll: () => [],
+          get: () => undefined,
+          restrict: () => () => {},
+          guard: () => () => {},
+          register: () => () => {},
+        },
+        on: () => () => {},
+      },
+    }
+    agentsMap.set(sid, fakeAgent)
+    await emit('agent/created', { agent: fakeAgent })
+
+    // Emit request/context, step/start, and 2 assistant/message steps on `roam-<roamId>`
+    await emit('session/event', fakeSession, {
+      type: 'request/context',
+      seq: 1,
+      time: fixedNowMs - 8_000,
+      data: { provider: 'deepseek', model: 'deepseek-reasoner' },
+    })
+    await emit('session/event', fakeSession, {
+      type: 'step/start',
+      seq: 2,
+      time: fixedNowMs - 7_000,
+      data: { turn: 0, step: 0 },
+    })
+    await emit('session/event', fakeSession, {
+      type: 'assistant/message',
+      seq: 3,
+      time: fixedNowMs - 5_200,
+      data: {
+        turn: 0,
+        step: 0,
+        message: {
+          role: 'assistant',
+          content: [{ type: 'text', text: `${secretBodyText} ${secretRoamToken}` }],
+          source: { kind: 'model', provider: 'deepseek', model: 'deepseek-reasoner' },
+        },
+        usage: {
+          inputTokens: 3200,
+          outputTokens: 480,
+          cacheReadTokens: 1024,
+          cacheWriteTokens: 0,
+          reasoningTokens: 210,
+          totalTokens: 3680,
+        },
+      },
+    })
+    await emit('session/event', fakeSession, {
+      type: 'step/start',
+      seq: 4,
+      time: fixedNowMs - 4_000,
+      data: { turn: 0, step: 1 },
+    })
+    await emit('session/event', fakeSession, {
+      type: 'assistant/message',
+      seq: 5,
+      time: fixedNowMs - 2_900,
+      data: {
+        turn: 0,
+        step: 1,
+        message: {
+          role: 'assistant',
+          content: [{ type: 'text', text: secretBodyText }],
+        },
+        usage: {
+          inputTokens: 4100,
+          outputTokens: 620,
+          cacheReadTokens: 2048,
+          reasoningTokens: 180,
+          totalTokens: 4720,
+        },
+      },
+    })
+
+    // Confirm zero worker callback invocation & zero WO-20261226-009 outbox pollution
+    expect(workerEventCalls).toBe(0)
+    expect(ctrl.tokenUsageReporter.pendingCount(leaseKeyOf(standbyLease))).toBe(0)
+    expect(ctrl.tokenUsageReporter.pendingCount(roamTokenUsageOutboxKey(roamId))).toBe(2)
+
+    // Going idle immediately flushes roam token usage via Controller token
+    await emit('agent/status', { agent: fakeAgent, status: 'idle' })
+    await new Promise(resolve => setTimeout(resolve, 20))
+
+    expect(roamIdleCalls).toBe(1)
+    expect(tokenCalls).toHaveLength(1)
+    const sent = tokenCalls[0]!
+    expect(sent.method).toBe('POST')
+    expect(sent.url).toBe('https://t-center.local/personal-assistant/center/v1/org/token-usage')
+    // Strictly Controller Bearer Token (NEVER worker_tok_wo009_secret) & NO top-level work_order_id override
+    expect(sent.auth).toBe('Bearer ctrl_tok_master_roam')
+    expect(sent.body.work_order_id).toBeUndefined()
+
+    const events = sent.body.events as OpsTokenUsageEvent[]
+    expect(events).toHaveLength(2)
+    expect(events[0]).toMatchObject({
+      idempotency_key: `dsh:roam-${roamId}:3`,
+      work_order_id: `ROAM:${roamId}`,
+      run_id: roamId,
+      task_ref: roamId,
+      agent_actor_id: 'worker_pool:wpool_29',
+      agent_name: '拾薪',
+      agent_kind: 'worker',
+      source: 'dsh_roam',
+      provider: 'deepseek',
+      model: 'deepseek-reasoner',
+      inputTokens: 3200,
+      outputTokens: 480,
+      cacheReadTokens: 1024,
+      cacheWriteTokens: 0,
+      reasoningTokens: 210,
+      totalTokens: 3680,
+      request_count: 1,
+      latency_ms: 1800,
+    })
+    expect(events[1]).toMatchObject({
+      idempotency_key: `dsh:roam-${roamId}:5`,
+      work_order_id: `ROAM:${roamId}`,
+      run_id: roamId,
+      task_ref: roamId,
+      agent_actor_id: 'worker_pool:wpool_29',
+      agent_name: '拾薪',
+      agent_kind: 'worker',
+      source: 'dsh_roam',
+      provider: 'deepseek',
+      model: 'deepseek-reasoner',
+      inputTokens: 4100,
+      outputTokens: 620,
+      cacheReadTokens: 2048,
+      reasoningTokens: 180,
+      totalTokens: 4720,
+      request_count: 1,
+      latency_ms: 1100,
+    })
+    // Strictly ZERO work-order cross-attribution, lease_id, trigger_actor, roam_token, or message text
+    expect(events[0]!.lease_id).toBeUndefined()
+    expect(events[0]!.trigger_actor_id).toBeUndefined()
+    expect(sent.rawBody).not.toContain('WO-20261226-009')
+    expect(sent.rawBody).not.toContain('worker_tok_wo009_secret')
+    expect(sent.rawBody).not.toContain(secretRoamToken)
+    expect(sent.rawBody).not.toContain(secretBodyText)
+    expect(sent.rawBody).not.toContain('eng_standby_009')
+
+    // Standby lease metadata remains completely untouched
+    const reloadedLease = leases.getByInstanceKey(leaseKeyOf(standbyLease))
+    expect(reloadedLease?.lastTriggerActorId).toBe('human:eng_standby_009')
+    expect(reloadedLease?.lastTriggerMessageId).toBe('msg_wo009_001')
+
+    // Defensive check: buildRoamTokenUsageEvent refuses work-order-scoped actorId and falls back to worker_pool:<profileId>
+    const guardedEv = buildRoamTokenUsageEvent({
+      sessionId: sid,
+      seq: 9,
+      subagent: false,
+      idempotencyKey: `dsh:${sid}:9`,
+      inputTokens: 100,
+      outputTokens: 20,
+      totalTokens: 120,
+      recordedAt: new Date(fixedNowMs).toISOString(),
+    }, {
+      roamId,
+      profileId: 'wpool_29',
+      actorId: 'worker:WO-20261226-009:W1',
+      displayName: '拾薪',
+    })
+    expect(guardedEv?.agent_actor_id).toBe('worker_pool:wpool_29')
+    expect(guardedEv?.work_order_id).toBe(`ROAM:${roamId}`)
+
+    await emit('agent/disposed', { agent: fakeAgent })
+    expect(roamDisposedCalls).toBe(1)
+
+    ctrl.clearTokenUsageTimers()
+    store.close()
+  })
+
+  it('auto-flushes roam token usage on bulletin post, trailing post-bulletin step, cancel, stopAll, and survives 503 restart retry idempotently', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'dsh-roam-flush-'))
+    tempDirs.push(dir)
+    const store = new Store(join(dir, 'orchestrator.sqlite'))
+
+    let tokenStatus = 200
+    const tokenRequests: Array<{ auth: string; topWo?: string; events: OpsTokenUsageEvent[] }> = []
+
+    const fetchMock: typeof fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      const headers = new Headers(init?.headers)
+      const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {}
+      if (url.endsWith('/org/token-usage')) {
+        tokenRequests.push({
+          auth: headers.get('authorization') ?? '',
+          topWo: typeof body.work_order_id === 'string' ? body.work_order_id : undefined,
+          events: (body.events as OpsTokenUsageEvent[]) ?? [],
+        })
+        if (tokenStatus !== 200) {
+          return new Response(JSON.stringify({ code: 'upstream_unavailable', message: 'temporary outage' }), { status: tokenStatus })
+        }
+        return new Response(
+          JSON.stringify({ ok: true, data: { recorded: Array.isArray(body.events) ? body.events.length : 0, duplicates: 0, skipped: 0 } }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        )
+      }
+      if (url.endsWith('/mcp')) {
+        const params = (body.params as Record<string, unknown>) ?? {}
+        const toolName = String(params.name ?? '')
+        const args = (params.arguments as Record<string, unknown>) ?? {}
+        const wrap = (payload: Record<string, unknown>) => new Response(JSON.stringify({
+          jsonrpc: '2.0',
+          id: body.id ?? 1,
+          result: { isError: false, content: [{ type: 'text', text: JSON.stringify(payload) }] },
+        }), { status: 200, headers: { 'content-type': 'application/json' } })
+
+        if (toolName === 'claim_task') {
+          return wrap({ ok: true, roam_release_id: 'rel_roam_01' })
+        }
+        if (toolName === 'get_context') {
+          return wrap({
+            ok: true,
+            display_name: 'Worker #01',
+            needs_naming: true,
+            catalog: {
+              revision: 'cat_r1',
+              items: [{ release_id: 'rel_roam_01', source: 'roam', tools: ['roam_set_name', 'roam_post_bulletin'] }],
+            },
+          })
+        }
+        if (toolName === 'hub_describe') {
+          const t = String(args.tool ?? '')
+          return wrap({
+            ok: true,
+            catalog_revision: 'cat_r1',
+            effect: 'write',
+            description: `roam tool ${t}`,
+            inputSchema: { type: 'object', properties: {} },
+          })
+        }
+        if (toolName === 'hub_execute') {
+          const t = String(args.tool ?? '')
+          if (t === 'roam_set_name') {
+            return wrap({ ok: true, custom_name: '听风', display_name: '听风' })
+          }
+          if (t === 'roam_post_bulletin') {
+            return wrap({ ok: true, post_id: 'post_9001' })
+          }
+        }
+        if (toolName === 'finish_task') {
+          return wrap({ ok: true })
+        }
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'content-type': 'application/json' } })
+    }
+
+    const masterClient = new OpsApiClient({
+      baseUrl: 'https://t-center.local/personal-assistant/center/v1',
+      token: 'ctrl_tok_master_flush',
+      envScope: 'prod',
+      analysisHost: 'test-host',
+      fetchImpl: fetchMock,
+    })
+    const leases = new WorkerLeaseManager(store, () => masterClient)
+    const workerPool = new WorkerPoolManager({
+      store,
+      stateDir: dir,
+      hostId: () => 'test-host',
+      masterClient: () => masterClient,
+      listActiveWorkLeases: () => [],
+    })
+    const fixedNowMs = Date.UTC(2026, 11, 26, 6, 10, 0)
+    const makeController = () => new OpsWorkOrderController({
+      store,
+      engine: {
+        deliverDirect: () => undefined,
+        dispatchDirect: () => ({ id: 'tkt', inputs: [] } as never),
+        stopTicket: () => undefined,
+        wakeForSummary: () => undefined,
+      } as never,
+      leases,
+      archiver: { archive: async () => ({}), cleanupWorkspace: async () => true } as never,
+      masterClient: () => masterClient,
+      config: () => ({
+        baseUrl: 'https://t-center.local/personal-assistant/center/v1',
+        botToken: 'ctrl_tok_master_flush',
+        envScope: 'prod',
+        analysisHost: 'test-host',
+        autoClaimPool: true,
+        pollSeconds: 15,
+        controlPollSeconds: 5,
+        cleanupWorkspaceOnClose: true,
+      }),
+      isTurnRunning: () => false,
+      haltWorkerTurn: async () => {},
+      killResidualJobs: async () => {},
+      nowMs: () => fixedNowMs,
+    })
+
+    const ctrl = makeController()
+    const roamRunner = new RoamRunner({
+      stateDir: dir,
+      workerPool,
+      masterClient: () => masterClient,
+      ensureRoamSession: async () => {},
+      promptRoamSession: async () => {},
+      cancelRoamSession: async () => {},
+      onRoamFinished: async rid => {
+        await ctrl.flushRoamTokenUsage(rid)
+      },
+      nowMs: () => fixedNowMs,
+    })
+
+    // 1. Roam turn 1: rename -> record step -> post bulletin (auto-flushes!) -> trailing wrap-up step still resolves recentTokenMeta
+    const r1 = 'roam_post_auto_01'
+    const wake1 = await roamRunner.handleWake({
+      roam_id: r1,
+      roam_token: 'rtok_secret_r1',
+      profile_id: 'wpool_01',
+      agent_kind: 'worker',
+      needs_naming: true,
+    })
+    expect(wake1.accepted).toBe(true)
+
+    await roamRunner.executeRoamMcpTool(r1, 'roam_set_name', { custom_name: '听风' })
+    ctrl.recordRoamSessionEvent(r1, roamSessionId(r1), {
+      type: 'assistant/message',
+      seq: 2,
+      time: fixedNowMs + 1_000,
+      data: {
+        turn: 0,
+        step: 0,
+        message: { source: { kind: 'model', provider: 'deepseek', model: 'deepseek-chat' } },
+        usage: { inputTokens: 1500, outputTokens: 200 },
+      },
+    }, roamRunner.getTokenUsageMeta(r1))
+
+    // Bulletin post automatically flushes seq=2 with updated custom_name `听风`
+    await roamRunner.executeRoamMcpTool(r1, 'roam_post_bulletin', { content_md: '茶水间打卡！' })
+    expect(tokenRequests).toHaveLength(1)
+    expect(tokenRequests[0]!.auth).toBe('Bearer ctrl_tok_master_flush')
+    expect(tokenRequests[0]!.topWo).toBeUndefined()
+    expect(tokenRequests[0]!.events[0]).toMatchObject({
+      idempotency_key: `dsh:roam-${r1}:2`,
+      work_order_id: `ROAM:${r1}`,
+      agent_actor_id: 'worker_pool:wpool_01',
+      agent_name: '听风',
+      source: 'dsh_roam',
+    })
+
+    // Trailing post-bulletin assistant/message AFTER active session closed still finds metadata via `getTokenUsageMeta`
+    expect(roamRunner.getActiveSession(r1)).toBeUndefined()
+    const trailingEv = ctrl.recordRoamSessionEvent(r1, roamSessionId(r1), {
+      type: 'assistant/message',
+      seq: 4,
+      time: fixedNowMs + 2_000,
+      data: {
+        turn: 0,
+        step: 1,
+        usage: { inputTokens: 400, outputTokens: 80 },
+      },
+    }, roamRunner.getTokenUsageMeta(r1))
+    expect(trailingEv).toMatchObject({
+      idempotency_key: `dsh:roam-${r1}:4`,
+      work_order_id: `ROAM:${r1}`,
+      agent_actor_id: 'worker_pool:wpool_01',
+      agent_name: '听风',
+      source: 'dsh_roam',
+    })
+    await ctrl.flushRoamTokenUsage(r1)
+    expect(tokenRequests).toHaveLength(2)
+    expect(tokenRequests[1]!.events[0]!.idempotency_key).toBe(`dsh:roam-${r1}:4`)
+
+    // 2. Roam turn 2: cancelled during transient 503 outage -> survives restart in SQLite & flushes idempotently on recovery
+    const r2 = 'roam_cancel_retry_02'
+    const wake2 = await roamRunner.handleWake({
+      roam_id: r2,
+      roam_token: 'rtok_secret_r2',
+      profile_id: 'wpool_01',
+      agent_kind: 'worker',
+    })
+    expect(wake2.accepted).toBe(true)
+
+    tokenStatus = 503
+    ctrl.recordRoamSessionEvent(r2, roamSessionId(r2), {
+      type: 'assistant/message',
+      seq: 3,
+      time: fixedNowMs + 3_000,
+      data: {
+        turn: 0,
+        step: 0,
+        message: { source: { kind: 'model', provider: 'deepseek', model: 'deepseek-reasoner' } },
+        usage: { inputTokens: 900, outputTokens: 110 },
+      },
+    }, roamRunner.getTokenUsageMeta(r2))
+
+    // Cancel triggers auto-flush -> 503 defers cleanly without losing outbox
+    await roamRunner.handleCancel({ roam_id: r2, profile_id: 'wpool_01', reason: 'timeout' })
+    expect(ctrl.tokenUsageReporter.pendingCount(roamTokenUsageOutboxKey(r2))).toBe(1)
+    ctrl.clearTokenUsageTimers()
+
+    // Simulate process restart with a fresh controller on the same SQLite store
+    const restartedCtrl = makeController()
+    // Seed snapshot watermark so replaying seq=3 is ignored (idempotent)
+    restartedCtrl.seedRoamTokenUsageSession(r2, roamSessionId(r2), [{
+      type: 'assistant/message',
+      seq: 3,
+      time: fixedNowMs + 3_000,
+      data: { usage: { inputTokens: 900, outputTokens: 110 } },
+    }])
+    expect(restartedCtrl.recordRoamSessionEvent(r2, roamSessionId(r2), {
+      type: 'assistant/message',
+      seq: 3,
+      time: fixedNowMs + 3_000,
+      data: { usage: { inputTokens: 900, outputTokens: 110 } },
+    }, { profileId: 'wpool_01', displayName: '听风' })).toBeUndefined()
+
+    tokenStatus = 200
+    const recovered = await restartedCtrl.flushAllPendingTokenUsage()
+    expect(recovered).toEqual({ sent: 1, remaining: 0 })
+    const lastReq = tokenRequests.at(-1)!
+    expect(lastReq.auth).toBe('Bearer ctrl_tok_master_flush')
+    expect(lastReq.topWo).toBeUndefined()
+    expect(lastReq.events).toHaveLength(1)
+    expect(lastReq.events[0]).toMatchObject({
+      idempotency_key: `dsh:roam-${r2}:3`,
+      work_order_id: `ROAM:${r2}`,
+      agent_actor_id: 'worker_pool:wpool_01',
+      source: 'dsh_roam',
+    })
+
+    // 3. Roam turn 3: stopAll on runtime shutdown auto-flushes buffered tokens
+    const r3 = 'roam_shutdown_03'
+    const wake3 = await roamRunner.handleWake({
+      roam_id: r3,
+      profile_id: 'wpool_01',
+      agent_kind: 'worker',
+    })
+    expect(wake3.accepted).toBe(true)
+    ctrl.recordRoamSessionEvent(r3, roamSessionId(r3), {
+      type: 'assistant/message',
+      seq: 6,
+      time: fixedNowMs + 4_000,
+      data: { turn: 0, step: 0, usage: { inputTokens: 600, outputTokens: 90 } },
+    }, roamRunner.getTokenUsageMeta(r3))
+
+    await roamRunner.stopAll('runtime_shutdown')
+    expect(ctrl.tokenUsageReporter.pendingCount(roamTokenUsageOutboxKey(r3))).toBe(0)
+    expect(tokenRequests.at(-1)!.events[0]).toMatchObject({
+      idempotency_key: `dsh:roam-${r3}:6`,
+      work_order_id: `ROAM:${r3}`,
+      source: 'dsh_roam',
+    })
+
+    restartedCtrl.clearTokenUsageTimers()
+    ctrl.clearTokenUsageTimers()
     store.close()
   })
 })
