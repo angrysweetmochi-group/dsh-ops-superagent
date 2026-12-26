@@ -1358,6 +1358,45 @@ export class WorkerLeaseManager {
   }
 
   /**
+   * Synchronizes (or clears when `customName` is `undefined`) `workerCustomName` and `workerDisplayName`
+   * across all local active/paused leases bound to `poolWorkerId` so server-cleared names never resurrect.
+   */
+  syncPoolWorkerName(poolWorkerId: string, customName: string | undefined, displayName: string): number {
+    const cleanPoolId = String(poolWorkerId ?? '').trim()
+    if (!cleanPoolId) return 0
+    const cleanCustom = String(customName ?? '').trim() || undefined
+    const cleanDisplay = String(displayName ?? '').trim()
+    let updatedCount = 0
+    for (const lease of this.listAll()) {
+      if (lease.workerRole !== 'worker' || lease.poolWorkerId !== cleanPoolId) continue
+      if (lease.status !== 'active' && lease.status !== 'paused') continue
+      const instKey = leaseKeyOf(lease)
+      const nextDisplay = cleanCustom || cleanDisplay || lease.workerDisplayName
+      if (lease.workerCustomName === cleanCustom && lease.workerDisplayName === nextDisplay) continue
+      const updated: PersistedWorkerLease = {
+        ...lease,
+        instanceKey: lease.instanceKey || instKey,
+        workerDisplayName: nextDisplay,
+      }
+      if (cleanCustom) {
+        updated.workerCustomName = cleanCustom
+      } else {
+        delete updated.workerCustomName
+      }
+      this.store.atomic(() => {
+        const inComposite = this.store.get(KV.ops.leaseByKey(instKey))
+        if (inComposite) this.store.set(KV.ops.leaseByKey(instKey), updated)
+        const prevLegacy = this.store.get(KV.ops.leaseByWo(updated.woId))
+        if (prevLegacy && (prevLegacy.instanceKey === instKey || leaseKeyOf(prevLegacy) === instKey)) {
+          this.store.set(KV.ops.leaseByWo(updated.woId), updated)
+        }
+      })
+      updatedCount++
+    }
+    return updatedCount
+  }
+
+  /**
    * Registers a lease directly from an M dispatch/renew payload (e.g. multi-instance W1/W2 or template dispatch).
    */
   registerDispatchedLease(

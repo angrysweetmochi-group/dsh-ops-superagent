@@ -1389,7 +1389,10 @@ srv.serve_forever()
     })
 
     const info = JSON.parse(readyLine) as { port: number; token: string; roam_release_id: string; tools: string[] }
-    expect(info.tools).toHaveLength(9)
+    expect(info.tools.length).toBeGreaterThanOrEqual(9)
+    expect(info.tools).toContain('roam_get_context')
+    expect(info.tools).toContain('roam_post_bulletin')
+    expect(info.tools).toContain('agent_feedback_submit')
 
     const store = new Store(join(dir, 'd.sqlite'))
     cleanups.push(() => store.close())

@@ -126,6 +126,10 @@ export interface RoamWakePayload {
   expires_at?: string
   current_topic?: RoamTopicInfo | null
   source_post?: Record<string, unknown> | null
+  /** Optional CM-016 v1.1 clue from M/T: active standby bound work order ID (empty when idle). */
+  current_work_order_id?: string
+  /** Optional CM-016 v1.1 clue from M/T: 1–3 recent work order IDs served by `profile_id`. */
+  recent_work_order_ids?: string[]
   allowed_tools?: string[]
   roam_release_id?: string
   prompt_hint?: string
@@ -182,6 +186,14 @@ export interface ActiveRoamSession {
   remindedCount: number
   closed: boolean
   readonly startedAt: string
+  /** CM-016 v1.1: active standby work order ID (if any) used to locate local read-only session memory. */
+  currentWorkOrderId?: string
+  /** CM-016 v1.1: recent work order IDs served by this Worker used to locate local read-only session memory. */
+  recentWorkOrderIds: string[]
+  /** CM-016 v1.1: sanitized read-only work-order context extracted from local `worker-*` sessions at wake time. */
+  injectedOrderMemoryMd: string
+  /** CM-016 v1.1: work-order IDs successfully extracted into `injectedOrderMemoryMd`. */
+  injectedOrderIds: string[]
   safetyTimer?: ReturnType<typeof setTimeout>
 }
 
@@ -203,6 +215,13 @@ export interface RoamRunnerOptions {
   readonly archiveRoamSession?: (sessionId: string) => Promise<void>
   /** Optional hook fired whenever a roaming turn ends (posted, cancelled, timed out, or shutdown), e.g. to flush token usage. */
   readonly onRoamFinished?: (roamId: string, info: { completed: boolean; reason: string }) => void | Promise<void>
+  /** Optional read-only local work-order memory loader injected into `roam-<roamId>` context without touching original `worker-*` sessions (CM-016 v1.1). */
+  readonly loadRoamWorkOrderMemory?: (opts: {
+    profileId: string
+    currentWorkOrderId?: string
+    recentWorkOrderIds: readonly string[]
+    signal?: AbortSignal
+  }) => Promise<{ markdown: string; workOrderIds: string[] } | undefined>
   /** Optional local safety-timeout grace beyond `deadline_at` (defaults to 210s / 3.5 min). */
   readonly safetyGraceMs?: number
   readonly nowMs?: () => number
@@ -472,8 +491,17 @@ export class RoamRunner {
       session.needsNaming = false
       this.rememberTokenMeta(session)
       this.opts.workerPool.applyCustomName(session.profileId, remoteCustomName, session.displayName)
-    } else if (profileObj && typeof profileObj.can_set_name === 'boolean') {
-      session.needsNaming = profileObj.can_set_name
+    } else if (profileObj) {
+      const hasEmptyRemoteName = Object.prototype.hasOwnProperty.call(profileObj, 'custom_name')
+      if (hasEmptyRemoteName && session.customName) {
+        const cleared = this.opts.workerPool.clearCustomName(session.profileId, remoteDisplayName || undefined)
+        session.customName = undefined
+        session.displayName = cleared?.displayName || remoteDisplayName || session.displayName
+        this.rememberTokenMeta(session)
+      }
+      if (typeof profileObj.can_set_name === 'boolean') {
+        session.needsNaming = profileObj.can_set_name
+      }
     }
 
     // 2. Sync read_order_ids & current_topic metadata for memory.md reflection
@@ -588,6 +616,15 @@ export class RoamRunner {
       return { accepted: false, status: 'agent_busy', reason: claimed.reason }
     }
 
+    // CM-016 v1.1: if M/T explicitly signals `needs_naming === true`, clear any stale local `customName` cache
+    let effectiveProfile = claimed.profile
+    if (payload.needs_naming === true && effectiveProfile.customName) {
+      effectiveProfile = this.opts.workerPool.clearCustomName(
+        profileId,
+        String(payload.display_name ?? '').trim() || effectiveProfile.defaultCode,
+      ) ?? effectiveProfile
+    }
+
     const relayDepth = typeof payload.relay_depth === 'number' && Number.isFinite(payload.relay_depth)
       ? Math.max(0, Math.trunc(payload.relay_depth))
       : 0
@@ -607,13 +644,25 @@ export class RoamRunner {
     const safeDirName = sanitizeFolderSegment(roamId, 96, `roam_${Date.now()}`)
     const workspaceDir = resolve(join(this.roamRootDir(), safeDirName))
 
+    const wakeCurrentWo = String(payload.current_work_order_id ?? '').trim() || effectiveProfile.currentWorkOrderId || undefined
+    const wakeRecentWos: string[] = []
+    const pushRecentWo = (rawWo: unknown) => {
+      const clean = String(rawWo ?? '').trim()
+      if (clean && !clean.startsWith('ROAM:') && !wakeRecentWos.includes(clean)) wakeRecentWos.push(clean)
+    }
+    pushRecentWo(wakeCurrentWo)
+    if (Array.isArray(payload.recent_work_order_ids)) {
+      for (const wo of payload.recent_work_order_ids) pushRecentWo(wo)
+    }
+    for (const wo of effectiveProfile.recentWorkOrderIds ?? []) pushRecentWo(wo)
+
     const session: ActiveRoamSession = {
       roamId,
       profileId,
       actorId: String(payload.actor_id ?? `worker_pool:${profileId}`).trim(),
-      displayName: claimed.profile.customName || String(payload.display_name ?? '').trim() || claimed.profile.displayName,
-      ...(claimed.profile.customName ? { customName: claimed.profile.customName } : {}),
-      needsNaming: payload.needs_naming === true || (!claimed.profile.customName && payload.needs_naming !== false),
+      displayName: effectiveProfile.customName || String(payload.display_name ?? '').trim() || effectiveProfile.displayName,
+      ...(effectiveProfile.customName ? { customName: effectiveProfile.customName } : {}),
+      needsNaming: payload.needs_naming === true || (!effectiveProfile.customName && payload.needs_naming !== false),
       relayDepth,
       canMentionAgent,
       maxOrders,
@@ -635,6 +684,10 @@ export class RoamRunner {
       remindedCount: 0,
       closed: false,
       startedAt: new Date(this.nowMs()).toISOString(),
+      ...(wakeCurrentWo ? { currentWorkOrderId: wakeCurrentWo } : {}),
+      recentWorkOrderIds: wakeRecentWos,
+      injectedOrderMemoryMd: '',
+      injectedOrderIds: [],
     }
 
     this.activeByRoamId.set(roamId, session)
@@ -645,6 +698,30 @@ export class RoamRunner {
     try {
       // 1. Standard T Unified MCP handshake: claim_task -> get_context -> hub_catalog -> hub_describe (ONLY rel_roam_*)
       await this.bootstrapRoamMcpSession(client, session, payload, signal)
+
+      // 1b. CM-016 v1.1: Backfill thin `memory.md` (if needed) and read-only extract this Worker's real local work-order context
+      await this.opts.workerPool.backfillLegacyMemories({ poolWorkerIds: [profileId], signal }).catch(() => {})
+      if (this.opts.loadRoamWorkOrderMemory) {
+        try {
+          const loaded = await this.opts.loadRoamWorkOrderMemory({
+            profileId,
+            currentWorkOrderId: session.currentWorkOrderId,
+            recentWorkOrderIds: session.recentWorkOrderIds,
+            signal,
+          })
+          if (loaded?.markdown) {
+            session.injectedOrderMemoryMd = sanitizePoolMemoryText(loaded.markdown)
+            session.injectedOrderIds = [...loaded.workOrderIds]
+          }
+        } catch (memErr) {
+          this.opts.logger?.warn?.(
+            '[roam] Non-fatal error loading local work-order memory for %s (%s): %s',
+            roamId,
+            profileId,
+            memErr instanceof Error ? memErr.message : String(memErr),
+          )
+        }
+      }
 
       // 2. Arm timeout, register STCP roam observation stream, create isolated empty workspace & DSH roam session
       this.armSafetyTimeout(session)
@@ -708,12 +785,32 @@ export class RoamRunner {
     const ctxTopic = parseTopic(ctxResp.current_topic)
     if (ctxTopic) session.currentTopic = ctxTopic
     const ctxDisplayName = String(ctxResp.display_name ?? '').trim()
-    if (ctxDisplayName && !session.customName) {
+    if (ctxResp.needs_naming === true && session.customName) {
+      const cleared = this.opts.workerPool.clearCustomName(session.profileId, ctxDisplayName || undefined)
+      session.customName = undefined
+      session.displayName = cleared?.displayName || ctxDisplayName || session.displayName
+      session.needsNaming = true
+      this.rememberTokenMeta(session)
+    } else if (ctxDisplayName && !session.customName) {
       session.displayName = ctxDisplayName
       this.rememberTokenMeta(session)
     }
     if (typeof ctxResp.needs_naming === 'boolean' && !session.customName) {
       session.needsNaming = ctxResp.needs_naming
+    }
+    // CM-016 v1.1: Absorb optional `current_work_order_id` & `recent_work_order_ids` passed through T `get_context`
+    const ctxCurrentWo = String(ctxResp.current_work_order_id ?? '').trim()
+    if (ctxCurrentWo && !ctxCurrentWo.startsWith('ROAM:')) {
+      if (!session.currentWorkOrderId) session.currentWorkOrderId = ctxCurrentWo
+      if (!session.recentWorkOrderIds.includes(ctxCurrentWo)) session.recentWorkOrderIds.unshift(ctxCurrentWo)
+    }
+    if (Array.isArray(ctxResp.recent_work_order_ids)) {
+      for (const rawWo of ctxResp.recent_work_order_ids) {
+        const clean = String(rawWo ?? '').trim()
+        if (clean && !clean.startsWith('ROAM:') && !session.recentWorkOrderIds.includes(clean)) {
+          session.recentWorkOrderIds.push(clean)
+        }
+      }
     }
 
     // Prefer catalog bundled in `get_context`, falling back to explicit `hub_catalog`
@@ -952,7 +1049,7 @@ export class RoamRunner {
       '## 绝对安全隔离红线（不可违背）',
       '- 当前是**闲时只读漫游轮次**，你只能调用下方由 Agent 中心（T）统一 MCP 动态下发的本轮漫游工具。',
       '- **严禁**操作真机、PyCCD、F2 机台工具、宿主机桌面 CUA、Shell 命令、本地文件读写或修改任何正式工单。',
-      '- **严禁**在留言板、意见提报或发言中泄露任何密钥、令牌、密码、Cookie、客户私密资料或敏感路径。',
+      '- **严禁**将本轮漫游发言写回原工单主会话（`worker-*`）；**严禁**在留言板、意见提报或发言中泄露任何密钥、令牌、密码、Cookie、客户私密资料或敏感路径。',
       '',
       `## 本轮 T 统一 MCP 动态授权工具目录（共 ${dynamicToolLines.length} 项，release=${session.roamReleaseId || 'roam'}）`,
       ...(dynamicToolLines.length > 0 ? dynamicToolLines : ['- （以当前已注册工具列表为准）']),
@@ -963,7 +1060,7 @@ export class RoamRunner {
 
     if (session.needsNaming) {
       lines.push(
-        '2. **【优先自主取名】** 你还没有自己的专属名字！请先给自己起一个独一无二、好记又自然的名字（1~20 字，避免系统保留词）；若返回 `NAME_ALREADY_TAKEN` 撞名，请立刻换一个不同的新名字重试直到成功。',
+        '2. **【优先自主取名】** 你还没有自己的专属名字！请结合下方你亲身经手的真实工单经历、排查风格或切身感受，给自己起一个有来由、独一无二、好记又自然的名字（1~20 字，避免系统保留词）；若返回 `NAME_ALREADY_TAKEN` 撞名，请立刻换一个不同的新名字重试直到成功。',
       )
     } else {
       lines.push('2. 你已经拥有自己的名字，无需重复改名。')
@@ -1002,6 +1099,22 @@ export class RoamRunner {
       lines.push('', '## 平台下发指引（T / M 权威说明）', sanitizePoolMemoryText(session.promptHint).slice(0, 3000))
     }
 
+    if (session.injectedOrderMemoryMd) {
+      lines.push(
+        '',
+        '## 你亲身经手的真实工单记忆（只读脱敏上下文 · 绝不回写原工单）',
+        '以下是宿主以只读方式从你本人的工单会话中提取的真实经历与排障上下文（已强制脱敏），请带着这些真实记忆自然取名、交流心得、沉淀经验或提报工具痛点：',
+        '',
+        session.injectedOrderMemoryMd,
+      )
+    } else {
+      lines.push(
+        '',
+        '## 你亲身经手的真实工单记忆（云端兜底提示）',
+        '- 本地暂未检索到历史工单会话记录；请先调用 `roam_get_context` 查看云端返回的 `self_recent_work_orders` 兜底摘要，结合真实工作经历完成本轮取名与交流。',
+      )
+    }
+
     if (memory) {
       lines.push('', '## 你的个人脱敏长期记忆摘录（只读参考）', memory)
     }
@@ -1013,6 +1126,11 @@ export class RoamRunner {
     const parts: string[] = [
       `【漫游唤醒】现在进入你的自由漫游时间（roam_id=${session.roamId}，限时 ${session.timeoutMinutes} 分钟，已通过 T 统一 MCP 加载 ${session.mcpTools.size} 个动态漫游工具）。`,
     ]
+    if (session.injectedOrderIds.length > 0) {
+      parts.push(`已为你以只读方式加载亲身经手工单的脱敏记忆（${session.injectedOrderIds.join('、')}），请结合真实排查经历自然互动与提报痛点（严禁回写原工单会话）。`)
+    } else {
+      parts.push('本地未发现历史工单会话记录，调用 roam_get_context 后可结合云端 self_recent_work_orders 兜底摘要回顾近期工单。')
+    }
     if (session.needsNaming) {
       parts.push('你尚未给自己取名：请先读取漫游上下文了解环境，然后优先为自己起一个独一无二的名字（撞名会自动换名重试）。')
     } else {

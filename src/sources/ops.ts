@@ -604,6 +604,13 @@ export interface OpsControllerHost {
   archiveWorkerSession?: (sessionId: string) => Promise<'archived' | 'already_archived' | 'not_found' | 'active' | 'unsupported'>
   /** Optional hook returning all currently unarchived `worker-*` DSH session IDs. */
   listUnarchivedWorkerSessions?: () => Promise<string[]>
+  /** Optional strictly read-only extractor returning real sanitized troubleshooting reflection for `memory.md` (CM-016 v1.1). */
+  extractOrderReflection?: (opts: {
+    workOrderId: string
+    poolWorkerId?: string
+    ticketId?: string
+    signal?: AbortSignal
+  }) => Promise<string | undefined>
   /** Optional interval (ms) between gentle hourly Worker session archive reconciliations (default 1 hour). */
   archiveReconcileIntervalMs?: number
   /** Optional grace period (ms) before archiving a session missing from pool without an explicit closure marker (default 10 min). */
@@ -759,11 +766,20 @@ export class OpsWorkOrderController {
               : reason === 'closed' || reason === 'order_closed'
                 ? 'closed'
                 : 'revoked'
-            void host.workerPool?.releaseFromWorkOrder({
-              poolWorkerId: lease.poolWorkerId,
-              workOrderId: lease.woId,
-              releaseReason: relReason,
-            }).then(() => host.workerPool?.syncWithServer()).catch(() => {})
+            void (async () => {
+              const extracted = await host.extractOrderReflection?.({
+                workOrderId: lease.woId,
+                poolWorkerId: lease.poolWorkerId,
+                ticketId: lease.ticketId,
+              }).catch(() => undefined)
+              await host.workerPool?.releaseFromWorkOrder({
+                poolWorkerId: lease.poolWorkerId!,
+                workOrderId: lease.woId,
+                releaseReason: relReason,
+                ...(extracted ? { reflection: extracted } : {}),
+              })
+              await host.workerPool?.syncWithServer()
+            })().catch(() => {})
           }
         }
       })
@@ -6584,11 +6600,17 @@ export class OpsWorkOrderController {
             restartCheckSuppressed: true,
           })
           if (lease.workerRole === 'worker' && lease.poolWorkerId && this.host.workerPool) {
+            const extracted = await this.host.extractOrderReflection?.({
+              workOrderId: woId,
+              poolWorkerId: lease.poolWorkerId,
+              ticketId,
+              signal,
+            }).catch(() => undefined)
             await this.host.workerPool.releaseFromWorkOrder({
               poolWorkerId: lease.poolWorkerId,
               workOrderId: woId,
               releaseReason: verdict === 'missing' ? 'closed' : 'archived',
-              reflection: `工单 ${woId} 已结案归档，释放回空闲池等待下一单。`,
+              ...(extracted ? { reflection: extracted } : {}),
               signal,
             }).catch(() => {})
           }
@@ -6651,11 +6673,19 @@ export class OpsWorkOrderController {
       const boundByWo = this.host.workerPool.findByWorkOrder(woId)
       if (boundByWo) poolIdsToRelease.add(boundByWo.poolWorkerId)
       for (const pid of poolIdsToRelease) {
+        let finalReflection = reflectionSummary?.trim() || ''
+        if (!finalReflection) {
+          finalReflection = (await this.host.extractOrderReflection?.({
+            workOrderId: woId,
+            poolWorkerId: pid,
+            ticketId,
+          }).catch(() => undefined)) ?? ''
+        }
         await this.host.workerPool.releaseFromWorkOrder({
           poolWorkerId: pid,
           workOrderId: woId,
           releaseReason: 'archived',
-          reflection: reflectionSummary || `工单 ${woId} 结案归档完成，已释放单工单临时目录与租约。`,
+          ...(finalReflection ? { reflection: finalReflection } : {}),
         }).catch(() => {})
       }
     }

@@ -26,8 +26,14 @@ const MAX_MEMORY_FILE_BYTES = 64 * 1024
 const MAX_MEMORY_ENTRY_CHARS = 1800
 const DEFAULT_PROMPT_MEMORY_CHARS = 3500
 const DEFAULT_SYNC_SUMMARY_CHARS = 1500
+const MAX_RECENT_WORK_ORDER_IDS = 6
 const DEFAULT_LEGACY_IDLE_ADOPT_MAX = 10
 const TERMINAL_LEGACY_LEASE_STATUSES = new Set(['completed', 'stopped', 'revoked', 'expired'])
+
+const BOILERPLATE_REFLECTION_PATTERNS: ReadonlyArray<RegExp> = [
+  /^工单\s+\S+\s+已结案归档，释放回空闲池等待下一单。?$/,
+  /^工单\s+\S+\s+结案归档完成，已释放单工单临时目录与租约。?$/,
+]
 
 export interface WorkerPoolLeaseSummary {
   woId: string
@@ -84,6 +90,14 @@ export interface WorkerPoolManagerOptions {
   readonly listAllWorkLeases?: () => ReadonlyArray<WorkerPoolLeaseSummary>
   /** Persists a newly adopted `poolWorkerId` back onto the local work-order lease (`leases.bindPoolWorkerId`). */
   readonly bindLeasePoolWorkerId?: (instanceKey: string, poolWorkerId: string) => boolean
+  /** Optional read-only reflection extractor used on archive/release and legacy `memory.md` backfill (CM-016 v1.1). */
+  readonly extractOrderReflection?: (opts: {
+    poolWorkerId: string
+    workOrderId: string
+    signal?: AbortSignal
+  }) => Promise<string | undefined>
+  /** Optional callback invoked when a persistent Worker's authoritative `customName` is updated or cleared by M. */
+  readonly onProfileCustomNameChanged?: (poolWorkerId: string, customName: string | undefined, displayName: string) => void
   /** Optional environment map override (defaults to `process.env`) for `OPS_LEGACY_IDLE_ADOPT_MAX`. */
   readonly env?: NodeJS.ProcessEnv
   readonly nowMs?: () => number
@@ -93,13 +107,50 @@ export interface WorkerPoolManagerOptions {
   }
 }
 
-/** Strips all credentials, bearer/JWT/roam/ops tokens, PEM keys, cookies, passwords, and inline base64 images. */
+/** Strips all credentials, bearer/JWT/roam/ops tokens, PEM keys, API keys, cookies, passwords, and inline/raw base64 images. */
 export function sanitizePoolMemoryText(raw: string): string {
   if (!raw) return ''
   let text = redactLiveStreamText(redactSecrets(String(raw)))
-  // Also redact CM-016 roam tokens (`rhtk_...`) and model-lease tokens (`ml_roam_...` / `mltk_...`)
-  text = text.replace(/\b(?:rhtk|mltk)_[A-Za-z0-9._-]{4,}\b/g, '[REDACTED_ROAM_TOKEN]')
+  // Redact CM-016 roam tokens (`rhtk_...`), model-lease tokens (`mltk_...`, `ml_roam_...`), JWTs, API keys, cookies, and raw base64 blobs
+  text = text.replace(/\b(?:rhtk|mltk|ml_roam)_[A-Za-z0-9._-]{4,}\b/g, '[REDACTED_ROAM_TOKEN]')
+  text = text.replace(/\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, '[REDACTED_JWT]')
+  text = text.replace(/\bsk-[A-Za-z0-9_-]{16,}\b/g, '[REDACTED_API_KEY]')
+  text = text.replace(/((?:Set-Cookie|Cookie)\s*:\s*)[^\r\n]+/gi, '$1[REDACTED_COOKIE]')
+  text = text.replace(/data:image\/[a-zA-Z0-9+.-]+;base64,[A-Za-z0-9+/=\s]{32,}/gi, '[IMAGE_BASE64_OMITTED]')
+  text = text.replace(/[A-Za-z0-9+/]{256,}={0,2}/g, '[IMAGE_BASE64_OMITTED]')
   return text.trim()
+}
+
+/** Returns true when `text` is empty or matches legacy fixed boilerplate reflections with no real troubleshooting content. */
+export function isBoilerplateMemoryReflection(text: string | undefined): boolean {
+  const clean = String(text ?? '').trim()
+  if (!clean) return true
+  return BOILERPLATE_REFLECTION_PATTERNS.some(re => re.test(clean))
+}
+
+function mergeRecentWorkOrderIds(
+  existing: readonly string[] | undefined,
+  ...additions: Array<string | readonly string[] | undefined>
+): string[] {
+  const out: string[] = []
+  const seen = new Set<string>()
+  const push = (val: string | undefined) => {
+    const clean = String(val ?? '').trim()
+    if (!clean || clean.startsWith('ROAM:') || seen.has(clean)) return
+    seen.add(clean)
+    out.push(clean)
+  }
+  for (const item of additions) {
+    if (Array.isArray(item)) {
+      for (const id of item) push(id)
+    } else if (typeof item === 'string') {
+      push(item)
+    }
+  }
+  if (Array.isArray(existing)) {
+    for (const id of existing) push(id)
+  }
+  return out.slice(0, MAX_RECENT_WORK_ORDER_IDS)
 }
 
 function normalizePoolWorkerId(raw: unknown): string {
@@ -163,14 +214,19 @@ function isEndpointUnavailable(err: unknown): boolean {
   return err instanceof OpsApiError && (err.status === 404 || err.status === 405 || err.status === 501)
 }
 
-function parseRemoteProfileRecord(raw: unknown): Partial<PersistedPoolWorkerProfile> & { poolWorkerId?: string } | null {
+function parseRemoteProfileRecord(
+  raw: unknown,
+): (Partial<PersistedPoolWorkerProfile> & { poolWorkerId?: string; hasCustomNameField: boolean }) | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
   const rec = raw as Record<string, unknown>
   const id = normalizePoolWorkerId(rec.profile_id ?? rec.pool_worker_id ?? rec.id)
   if (!id) return null
+  const hasCustomNameField = Object.prototype.hasOwnProperty.call(rec, 'custom_name')
   const customName = String(rec.custom_name ?? '').trim() || undefined
   const defaultCode = String(rec.default_code ?? '').trim() || defaultCodeForId(id)
-  const displayName = String(rec.display_name ?? '').trim() || customName || defaultCode
+  const displayName = hasCustomNameField
+    ? (customName || defaultCode)
+    : (String(rec.display_name ?? '').trim() || customName || defaultCode)
   const rawState = String(rec.pool_state ?? rec.status ?? '').trim().toLowerCase()
   const poolState: 'idle' | 'busy' | 'roaming' = rawState === 'busy'
     ? 'busy'
@@ -180,14 +236,19 @@ function parseRemoteProfileRecord(raw: unknown): Partial<PersistedPoolWorkerProf
   const totalOrders = Number(rec.total_orders_served)
   const totalRoams = Number(rec.total_roams_completed)
   const currentWo = String(rec.current_work_order_id ?? '').trim() || undefined
+  const recentWoIds = Array.isArray(rec.recent_work_order_ids)
+    ? rec.recent_work_order_ids.map(x => String(x ?? '').trim()).filter(Boolean)
+    : undefined
   const lastReleasedAt = String(rec.last_released_at ?? '').trim() || undefined
   return {
     poolWorkerId: id,
+    hasCustomNameField,
     defaultCode,
     ...(customName ? { customName } : {}),
     displayName,
     poolState,
     ...(currentWo ? { currentWorkOrderId: currentWo } : {}),
+    ...(recentWoIds && recentWoIds.length > 0 ? { recentWorkOrderIds: recentWoIds } : {}),
     ...(Number.isFinite(totalOrders) && totalOrders >= 0 ? { totalOrdersServed: Math.trunc(totalOrders) } : {}),
     ...(Number.isFinite(totalRoams) && totalRoams >= 0 ? { totalRoamsCompleted: Math.trunc(totalRoams) } : {}),
     ...(lastReleasedAt ? { lastReleasedAt } : {}),
@@ -287,10 +348,10 @@ export class WorkerPoolManager {
     }
     try {
       const existing = readFileSync(filePath, 'utf8')
-      const lines = existing.split(/\r?\n/)
-      if (lines[0]?.startsWith('# ') && lines[0] !== header.split('\n')[0]) {
-        const rest = existing.replace(/^# [^\r\n]*(?:\r?\n- [^\r\n]*)*(?:\r?\n)?/, '')
-        writeTextAtomic(filePath, `${header}\n${rest.replace(/^\r?\n+/, '')}`)
+      const normalizedExisting = existing.replace(/\r\n/g, '\n')
+      if (normalizedExisting.startsWith('# ') && !normalizedExisting.startsWith(header)) {
+        const rest = normalizedExisting.replace(/^# [^\n]*(?:\n- [^\n]*)*(?:\n)?/, '')
+        writeTextAtomic(filePath, `${header}\n${rest.replace(/^\n+/, '')}`)
       }
     } catch {
       // Non-fatal if header update fails
@@ -387,18 +448,174 @@ export class WorkerPoolManager {
     )
   }
 
-  /** Updates a persistent Worker's self-chosen `custom_name` immediately across KV and `memory.md`. */
+  /** Returns true if `<pool_worker_id>/memory.md` already contains at least one non-boilerplate reflection entry. */
+  hasSubstantiveMemory(poolWorkerId: string): boolean {
+    const clean = normalizePoolWorkerId(poolWorkerId)
+    if (!clean) return false
+    const filePath = this.memoryFilePath(clean)
+    if (!existsSync(filePath)) return false
+    try {
+      const raw = readFileSync(filePath, 'utf8').replace(/\r\n/g, '\n')
+      const sections = raw.split(/\n(?=## )/).slice(1)
+      for (const sec of sections) {
+        const body = sec.replace(/^## [^\n]*\n?/, '').trim()
+        if (body && !isBoilerplateMemoryReflection(body)) {
+          return true
+        }
+      }
+      return false
+    } catch {
+      return false
+    }
+  }
+
+  /** Returns true if `<pool_worker_id>/memory.md` already records a substantive entry mentioning `workOrderId`. */
+  hasOrderMemoryEntry(poolWorkerId: string, workOrderId: string): boolean {
+    const clean = normalizePoolWorkerId(poolWorkerId)
+    const wo = String(workOrderId ?? '').trim()
+    if (!clean || !wo) return false
+    const filePath = this.memoryFilePath(clean)
+    if (!existsSync(filePath)) return false
+    try {
+      const raw = readFileSync(filePath, 'utf8').replace(/\r\n/g, '\n')
+      const sections = raw.split(/\n(?=## )/).slice(1)
+      for (const sec of sections) {
+        if (!sec.includes(wo)) continue
+        const body = sec.replace(/^## [^\n]*\n?/, '').trim()
+        if (body && !isBoilerplateMemoryReflection(body)) {
+          return true
+        }
+      }
+      return false
+    } catch {
+      return false
+    }
+  }
+
+  /** Updates a persistent Worker's self-chosen `custom_name` immediately across KV, active leases, and `memory.md`. */
   applyCustomName(poolWorkerId: string, customName: string, displayName?: string): PersistedPoolWorkerProfile | undefined {
     const cleanId = normalizePoolWorkerId(poolWorkerId)
     const cleanName = sanitizePoolMemoryText(customName).slice(0, 40)
     if (!cleanId || !cleanName) return undefined
     const existing = this.getProfile(cleanId) ?? this.createLocalProfile(cleanId)
+    const nextDisplay = sanitizePoolMemoryText(displayName || cleanName) || cleanName
     const updated = this.saveProfile({
       ...existing,
       customName: cleanName,
-      displayName: sanitizePoolMemoryText(displayName || cleanName) || cleanName,
+      displayName: nextDisplay,
     })
+    this.opts.onProfileCustomNameChanged?.(cleanId, cleanName, updated.displayName)
     return updated
+  }
+
+  /** Clears a persistent Worker's local `customName` cache back to `defaultCode` and refreshes `memory.md` header (CM-016 v1.1). */
+  clearCustomName(poolWorkerId: string, fallbackDisplayName?: string): PersistedPoolWorkerProfile | undefined {
+    const cleanId = normalizePoolWorkerId(poolWorkerId)
+    if (!cleanId) return undefined
+    const existing = this.getProfile(cleanId)
+    if (!existing) return undefined
+    const defaultCode = existing.defaultCode?.trim() || defaultCodeForId(cleanId)
+    const nextDisplay = sanitizePoolMemoryText(fallbackDisplayName || defaultCode) || defaultCode
+    const nextProfile: PersistedPoolWorkerProfile = {
+      ...existing,
+      defaultCode,
+      displayName: nextDisplay,
+    }
+    delete nextProfile.customName
+    const updated = this.saveProfile(nextProfile)
+    this.opts.onProfileCustomNameChanged?.(cleanId, undefined, updated.displayName)
+    return updated
+  }
+
+  /**
+   * Idempotently backfills real sanitized work-order experience into `memory.md` for persistent Workers whose
+   * `memory.md` is currently empty (4-line header only) or holds only legacy fixed boilerplate (CM-016 v1.1).
+   */
+  async backfillLegacyMemories(opts: {
+    poolWorkerIds?: readonly string[]
+    maxWorkers?: number
+    signal?: AbortSignal
+  } = {}): Promise<{ checked: number; backfilled: string[]; skipped: number }> {
+    if (!this.opts.extractOrderReflection) {
+      return { checked: 0, backfilled: [], skipped: 0 }
+    }
+    const targetFilter = opts.poolWorkerIds
+      ? new Set(opts.poolWorkerIds.map(normalizePoolWorkerId).filter(Boolean))
+      : undefined
+    const allLeases = this.opts.listAllWorkLeases?.() ?? this.opts.listActiveWorkLeases?.() ?? []
+    const leasesByPoolId = new Map<string, WorkerPoolLeaseSummary[]>()
+    for (const lease of allLeases) {
+      const pid = normalizePoolWorkerId(lease.poolWorkerId)
+      if (!pid || !lease.woId) continue
+      const list = leasesByPoolId.get(pid) ?? []
+      list.push(lease)
+      leasesByPoolId.set(pid, list)
+    }
+
+    const profiles = this.listProfiles().filter(p => !targetFilter || targetFilter.has(p.poolWorkerId))
+    const limit = typeof opts.maxWorkers === 'number' && opts.maxWorkers > 0 ? Math.trunc(opts.maxWorkers) : profiles.length
+    let checked = 0
+    let skipped = 0
+    const backfilled: string[] = []
+
+    for (const profile of profiles.slice(0, limit)) {
+      if (opts.signal?.aborted) break
+      checked++
+      if (this.hasSubstantiveMemory(profile.poolWorkerId)) {
+        skipped++
+        continue
+      }
+      const boundLeases = (leasesByPoolId.get(profile.poolWorkerId) ?? [])
+        .slice()
+        .sort((a, b) => compareIsoDesc(a.updatedAt, b.updatedAt))
+      const candidateWoIds = mergeRecentWorkOrderIds(
+        profile.recentWorkOrderIds,
+        profile.currentWorkOrderId,
+        boundLeases.map(l => l.woId),
+      )
+      if (candidateWoIds.length === 0) {
+        skipped++
+        continue
+      }
+      let wroteAny = false
+      for (const woId of candidateWoIds.slice(0, 2)) {
+        if (opts.signal?.aborted) break
+        if (this.hasOrderMemoryEntry(profile.poolWorkerId, woId)) continue
+        try {
+          const extracted = await this.opts.extractOrderReflection({
+            poolWorkerId: profile.poolWorkerId,
+            workOrderId: woId,
+            signal: opts.signal,
+          })
+          const cleanReflection = extracted ? sanitizePoolMemoryText(extracted) : ''
+          if (cleanReflection && !isBoilerplateMemoryReflection(cleanReflection)) {
+            const isCurrent = profile.currentWorkOrderId === woId
+            this.appendOrderReflection(profile.poolWorkerId, {
+              workOrderId: woId,
+              releaseReason: isCurrent ? 'in_progress_backfill' : 'legacy_backfill',
+              reflection: cleanReflection,
+            })
+            wroteAny = true
+            break
+          }
+        } catch {
+          // Non-fatal per-order backfill error
+        }
+      }
+      if (wroteAny) {
+        const refreshed = this.getProfile(profile.poolWorkerId)
+        if (refreshed) {
+          this.saveProfile({
+            ...refreshed,
+            recentWorkOrderIds: candidateWoIds,
+          })
+        }
+        backfilled.push(profile.poolWorkerId)
+      } else {
+        skipped++
+      }
+    }
+    return { checked, backfilled, skipped }
   }
 
   private createLocalProfile(poolWorkerId: string, init: Partial<PersistedPoolWorkerProfile> = {}): PersistedPoolWorkerProfile {
@@ -414,6 +631,9 @@ export class WorkerPoolManager {
       ...(init.currentWorkOrderId ? { currentWorkOrderId: init.currentWorkOrderId } : {}),
       ...(init.currentInstanceKey ? { currentInstanceKey: init.currentInstanceKey } : {}),
       ...(init.currentRoamId ? { currentRoamId: init.currentRoamId } : {}),
+      ...(init.recentWorkOrderIds && init.recentWorkOrderIds.length > 0
+        ? { recentWorkOrderIds: mergeRecentWorkOrderIds(init.recentWorkOrderIds, init.currentWorkOrderId) }
+        : (init.currentWorkOrderId ? { recentWorkOrderIds: [init.currentWorkOrderId] } : {})),
       totalOrdersServed: init.totalOrdersServed ?? 0,
       totalRoamsCompleted: init.totalRoamsCompleted ?? 0,
       ...(init.lastReleasedAt ? { lastReleasedAt: init.lastReleasedAt } : {}),
@@ -515,6 +735,7 @@ export class WorkerPoolManager {
           currentWorkOrderId: lease.woId,
           ...(lease.instanceKey ? { currentInstanceKey: lease.instanceKey } : {}),
           currentRoamId: undefined,
+          recentWorkOrderIds: mergeRecentWorkOrderIds(matched.recentWorkOrderIds, lease.woId),
           totalOrdersServed: Math.max(1, matched.totalOrdersServed ?? 0),
         })
       } else {
@@ -522,6 +743,7 @@ export class WorkerPoolManager {
           poolState: 'busy',
           currentWorkOrderId: lease.woId,
           ...(lease.instanceKey ? { currentInstanceKey: lease.instanceKey } : {}),
+          recentWorkOrderIds: [lease.woId],
           totalOrdersServed: 1,
         })
       }
@@ -595,6 +817,7 @@ export class WorkerPoolManager {
       }
       this.createLocalProfile(poolWorkerId, {
         poolState: 'idle',
+        recentWorkOrderIds: lease.woId ? [lease.woId] : undefined,
         totalOrdersServed: 1,
         lastReleasedAt: lease.updatedAt || now,
       })
@@ -787,15 +1010,33 @@ export class WorkerPoolManager {
               : 'idle'
         const keepBoundOrder = resolvedState === 'busy'
           || (resolvedState === 'roaming' && Boolean(liveLease || existing?.currentWorkOrderId))
+        const resolvedDefaultCode = parsed.defaultCode ?? existing?.defaultCode ?? defaultCodeForId(pid)
+        // CM-016 v1.1 critical fix: when M authoritatively returns `custom_name: ""` (or null),
+        // clear stale local `customName` & reset `displayName = defaultCode` instead of resurrecting deleted names!
+        const resolvedCustomName = parsed.hasCustomNameField
+          ? parsed.customName
+          : existing?.customName
+        const resolvedDisplayName = resolvedCustomName
+          || (parsed.hasCustomNameField
+            ? (parsed.displayName || resolvedDefaultCode)
+            : (parsed.displayName ?? existing?.displayName ?? resolvedDefaultCode))
+        const boundWoId = keepBoundOrder ? (liveLease?.woId ?? existing?.currentWorkOrderId ?? parsed.currentWorkOrderId) : undefined
+        const mergedRecentWos = mergeRecentWorkOrderIds(
+          existing?.recentWorkOrderIds,
+          boundWoId,
+          parsed.currentWorkOrderId,
+          parsed.recentWorkOrderIds,
+        )
         const saved = this.saveProfile({
           poolWorkerId: pid,
-          defaultCode: parsed.defaultCode ?? existing?.defaultCode ?? defaultCodeForId(pid),
-          customName: parsed.customName ?? existing?.customName,
-          displayName: parsed.customName ?? existing?.customName ?? parsed.displayName ?? existing?.displayName ?? defaultCodeForId(pid),
+          defaultCode: resolvedDefaultCode,
+          ...(resolvedCustomName ? { customName: resolvedCustomName } : {}),
+          displayName: resolvedDisplayName,
           poolState: resolvedState,
-          currentWorkOrderId: keepBoundOrder ? (liveLease?.woId ?? existing?.currentWorkOrderId ?? parsed.currentWorkOrderId) : undefined,
+          currentWorkOrderId: boundWoId,
           currentInstanceKey: keepBoundOrder ? (liveLease?.instanceKey ?? existing?.currentInstanceKey) : undefined,
           currentRoamId: resolvedState === 'roaming' ? existing?.currentRoamId : undefined,
+          ...(mergedRecentWos.length > 0 ? { recentWorkOrderIds: mergedRecentWos } : {}),
           totalOrdersServed: Math.max(parsed.totalOrdersServed ?? 0, existing?.totalOrdersServed ?? 0),
           totalRoamsCompleted: Math.max(parsed.totalRoamsCompleted ?? 0, existing?.totalRoamsCompleted ?? 0),
           lastReleasedAt: parsed.lastReleasedAt ?? existing?.lastReleasedAt,
@@ -803,6 +1044,9 @@ export class WorkerPoolManager {
           createdAt: existing?.createdAt ?? now,
           updatedAt: now,
         })
+        if (existing?.customName !== saved.customName) {
+          this.opts.onProfileCustomNameChanged?.(pid, saved.customName, saved.displayName)
+        }
         if (remoteSummary && remoteSummary.trim()) {
           this.ensureMemoryFile(saved, remoteSummary)
         }
@@ -846,14 +1090,22 @@ export class WorkerPoolManager {
           const existing = this.getProfile(parsed.poolWorkerId)
           const remoteSummary = typeof remoteObj.memory_summary_md === 'string' ? remoteObj.memory_summary_md : undefined
           const now = this.nowIso()
+          const resolvedDefaultCode = parsed.defaultCode ?? existing?.defaultCode ?? defaultCodeForId(parsed.poolWorkerId)
+          const resolvedCustomName = parsed.hasCustomNameField ? parsed.customName : existing?.customName
+          const resolvedDisplayName = resolvedCustomName
+            || (parsed.hasCustomNameField
+              ? (parsed.displayName || resolvedDefaultCode)
+              : (parsed.displayName ?? existing?.displayName ?? resolvedDefaultCode))
+          const mergedRecentWos = mergeRecentWorkOrderIds(existing?.recentWorkOrderIds, woId, parsed.recentWorkOrderIds)
           const saved = this.saveProfile({
             poolWorkerId: parsed.poolWorkerId,
-            defaultCode: parsed.defaultCode ?? existing?.defaultCode ?? defaultCodeForId(parsed.poolWorkerId),
-            customName: parsed.customName ?? existing?.customName,
-            displayName: parsed.customName ?? existing?.customName ?? parsed.displayName ?? defaultCodeForId(parsed.poolWorkerId),
+            defaultCode: resolvedDefaultCode,
+            ...(resolvedCustomName ? { customName: resolvedCustomName } : {}),
+            displayName: resolvedDisplayName,
             poolState: 'busy',
             currentWorkOrderId: woId,
             currentRoamId: undefined,
+            ...(mergedRecentWos.length > 0 ? { recentWorkOrderIds: mergedRecentWos } : {}),
             totalOrdersServed: Math.max(parsed.totalOrdersServed ?? 0, existing?.totalOrdersServed ?? 0),
             totalRoamsCompleted: Math.max(parsed.totalRoamsCompleted ?? 0, existing?.totalRoamsCompleted ?? 0),
             lastReleasedAt: parsed.lastReleasedAt ?? existing?.lastReleasedAt,
@@ -861,6 +1113,9 @@ export class WorkerPoolManager {
             createdAt: existing?.createdAt ?? now,
             updatedAt: now,
           })
+          if (existing?.customName !== saved.customName) {
+            this.opts.onProfileCustomNameChanged?.(parsed.poolWorkerId, saved.customName, saved.displayName)
+          }
           if (remoteSummary) this.ensureMemoryFile(saved, remoteSummary)
           const reused = typeof resp.reused === 'boolean' ? resp.reused : Boolean(existing)
           return { reused, source: 'remote', profile: saved }
@@ -891,6 +1146,7 @@ export class WorkerPoolManager {
           poolState: 'busy',
           currentWorkOrderId: woId,
           currentRoamId: undefined,
+          recentWorkOrderIds: mergeRecentWorkOrderIds(pref.recentWorkOrderIds, woId),
         })
         return { reused: true, source: 'local', profile: updated }
       }
@@ -911,6 +1167,7 @@ export class WorkerPoolManager {
         poolState: 'busy',
         currentWorkOrderId: woId,
         currentRoamId: undefined,
+        recentWorkOrderIds: mergeRecentWorkOrderIds(chosen.recentWorkOrderIds, woId),
       })
       return { reused: true, source: 'local', profile: updated }
     }
@@ -947,30 +1204,51 @@ export class WorkerPoolManager {
       currentWorkOrderId: opts.workOrderId,
       currentInstanceKey: opts.instanceKey ?? existing.currentInstanceKey,
       currentRoamId: undefined,
+      recentWorkOrderIds: mergeRecentWorkOrderIds(existing.recentWorkOrderIds, opts.workOrderId),
     })
   }
 
   /**
    * Releases a persistent Worker back to the idle pool after work-order archival/closure/revocation.
-   * NEVER deletes the persistent identity or its `memory.md`; appends sanitized reflection if provided.
+   * NEVER deletes the persistent identity or its `memory.md`; prefers real sanitized troubleshooting
+   * reflections extracted from local `worker-*` sessions over fixed boilerplate (CM-016 v1.1).
    */
   async releaseFromWorkOrder(opts: ReleasePoolWorkerOptions): Promise<PersistedPoolWorkerProfile | undefined> {
     const cleanId = normalizePoolWorkerId(opts.poolWorkerId)
     if (!cleanId) return undefined
     const existing = this.getProfile(cleanId) ?? this.createLocalProfile(cleanId)
-    // Idempotent guard: if already released from this work order and no new reflection is supplied, avoid duplicate release calls.
+
+    const alreadyRecordedOrder = this.hasOrderMemoryEntry(cleanId, opts.workOrderId)
+    let rawReflection = opts.reflection?.trim() ?? ''
+    if (isBoilerplateMemoryReflection(rawReflection) && this.opts.extractOrderReflection && !alreadyRecordedOrder) {
+      try {
+        const extracted = await this.opts.extractOrderReflection({
+          poolWorkerId: cleanId,
+          workOrderId: opts.workOrderId,
+          signal: opts.signal,
+        })
+        if (extracted && !isBoilerplateMemoryReflection(extracted)) {
+          rawReflection = extracted.trim()
+        }
+      } catch {
+        // Non-fatal; keep fallback reflection if extraction fails
+      }
+    }
+
+    // Idempotent guard: if already released from this work order and either this order's substantive reflection
+    // was already persisted or no substantive new reflection is supplied, avoid duplicate release calls.
     if (
       existing.poolState === 'idle'
       && !existing.currentWorkOrderId
-      && !(opts.reflection && opts.reflection.trim())
+      && (alreadyRecordedOrder || isBoilerplateMemoryReflection(rawReflection))
     ) {
       return existing
     }
 
     let reflectionSummary = ''
-    if (opts.reflection && opts.reflection.trim()) {
-      reflectionSummary = sanitizePoolMemoryText(opts.reflection).slice(0, MAX_MEMORY_ENTRY_CHARS)
-      if (reflectionSummary) {
+    if (rawReflection) {
+      reflectionSummary = sanitizePoolMemoryText(rawReflection).slice(0, MAX_MEMORY_ENTRY_CHARS)
+      if (reflectionSummary && !alreadyRecordedOrder) {
         this.appendOrderReflection(cleanId, {
           workOrderId: opts.workOrderId,
           releaseReason: opts.releaseReason,
@@ -981,14 +1259,19 @@ export class WorkerPoolManager {
 
     const wasBusyForOrder = existing.poolState === 'busy' && (!existing.currentWorkOrderId || existing.currentWorkOrderId === opts.workOrderId)
     const now = this.nowIso()
+    const mergedRecentWos = mergeRecentWorkOrderIds(existing.recentWorkOrderIds, opts.workOrderId)
     let updated = this.saveProfile({
       ...existing,
       poolState: existing.poolState === 'roaming' ? 'roaming' : 'idle',
       currentWorkOrderId: undefined,
       currentInstanceKey: undefined,
+      ...(mergedRecentWos.length > 0 ? { recentWorkOrderIds: mergedRecentWos } : {}),
       totalOrdersServed: wasBusyForOrder ? existing.totalOrdersServed + 1 : existing.totalOrdersServed,
       lastReleasedAt: now,
     })
+
+    const syncMemoryMd = (!isBoilerplateMemoryReflection(reflectionSummary) ? reflectionSummary : '')
+      || this.readMemorySummary(cleanId, DEFAULT_SYNC_SUMMARY_CHARS)
 
     const client = this.opts.masterClient()
     if (client) {
@@ -998,7 +1281,7 @@ export class WorkerPoolManager {
             pool_worker_id: cleanId,
             work_order_id: opts.workOrderId,
             release_reason: opts.releaseReason,
-            ...(reflectionSummary ? { memory_summary_md: reflectionSummary } : {}),
+            ...(syncMemoryMd ? { memory_summary_md: syncMemoryMd } : {}),
           },
           opts.signal,
         )

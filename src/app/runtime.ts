@@ -11,6 +11,7 @@ import type {} from '@deepseek-ai/dsh-tools'
 import type {} from '@deepseek-ai/dsh-skill'
 import type {} from '@deepseek-ai/dsh-subprocess'
 import { mkdirSync } from 'node:fs'
+import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { lockSync } from 'proper-lockfile'
 import { Engine, key, type EngineForSettings, type ReceiveResult, type Ticket, type Trigger } from '../core/index.ts'
@@ -46,12 +47,13 @@ import { WorkerMcpSessionManager } from '../ops/worker-mcp.ts'
 import { LocalF2Router, resolveTrustedF2LocalEntry } from '../ops/f2-local.ts'
 import { DshLiveStreamService, makeWorkerStreamKey, type ResolvedWorkerStreamTarget } from '../ops/live-stream.ts'
 import { RoamRunner } from '../ops/roam.ts'
+import { WorkerMemoryExtractor } from '../ops/worker-memory.ts'
 import { WorkerPoolManager } from '../ops/worker-pool.ts'
 import { Sessions } from './sessions.ts'
 import { roamSessionTools } from './tools/roam.ts'
 import { DesktopEscMonitor } from './desktop-esc-monitor.ts'
 import { DesktopWorkstationLock } from './desktop-slot.ts'
-import { loadModelCatalog } from './model-catalog.ts'
+import { loadModelCatalog, readSessionEvents } from './model-catalog.ts'
 import { Settings } from './settings.ts'
 import { sourceContextOf, type SourceContextDeps } from './source-context.ts'
 import type { ResourceHost } from './resources.ts'
@@ -236,6 +238,13 @@ export class Runtime extends Service implements SourceHost {
         workOrderConnected: Boolean(l.instanceKey && this.opsController?.isWorkerSseConnected(l.instanceKey)),
         updatedAt: l.updatedAt,
       })
+      const workerMemory = new WorkerMemoryExtractor({
+        readSessionEvents: (sessionId, signal) => readSessionEvents(ctx, sessionId as SessionId, signal),
+        listLeases: () => leases.listAll(resolveEnvScope()),
+        getTicket: ticketId => store.tickets.get(ticketId),
+        getProfile: poolWorkerId => this.workerPool?.getProfile(poolWorkerId),
+        extraJsonlDirs: () => [join(machine.stateDir, 'sessions'), join(homedir(), '.dsh', 'sessions')],
+      })
       const workerPool = this.workerPool = new WorkerPoolManager({
         store,
         stateDir: machine.stateDir,
@@ -249,6 +258,14 @@ export class Runtime extends Service implements SourceHost {
           .listAll(resolveEnvScope())
           .map(toPoolLeaseSummary),
         bindLeasePoolWorkerId: (instanceKey, poolWorkerId) => leases.bindPoolWorkerId(instanceKey, poolWorkerId),
+        extractOrderReflection: ({ poolWorkerId, workOrderId, signal }) => workerMemory.extractOrderReflection({
+          poolWorkerId,
+          workOrderId,
+          signal,
+        }),
+        onProfileCustomNameChanged: (poolWorkerId, customName, displayName) => {
+          leases.syncPoolWorkerName(poolWorkerId, customName, displayName)
+        },
         logger: ctx.logger,
       })
 
@@ -271,6 +288,13 @@ export class Runtime extends Service implements SourceHost {
         archiveRoamSession: async sessionId => {
           await this.sessions.archiveRoamSession(sessionId)
         },
+        loadRoamWorkOrderMemory: ({ profileId, currentWorkOrderId, recentWorkOrderIds, signal }) =>
+          workerMemory.buildRoamWorkOrderMemory({
+            profileId,
+            currentWorkOrderId,
+            recentWorkOrderIds,
+            signal,
+          }),
         onRoamFinished: async roamId => {
           await this.opsController?.flushRoamTokenUsage(roamId, AbortSignal.timeout(5_000)).catch(() => {})
         },
@@ -519,6 +543,7 @@ export class Runtime extends Service implements SourceHost {
         },
         archiveWorkerSession: sessionId => this.sessions.archiveWorkerSession(sessionId),
         listUnarchivedWorkerSessions: () => this.sessions.listUnarchivedWorkerSessionIds(),
+        extractOrderReflection: opts => workerMemory.extractOrderReflection(opts),
         onWorkerSessionsArchived: info => {
           this.sessions.notify('worker_session_archived', {
             source: info.source,
@@ -680,6 +705,17 @@ export class Runtime extends Service implements SourceHost {
       }
     } catch (error) {
       this.ctx.logger.warn('dsh-ops-superagent: adoptLegacyWorkers failed: %s', String(error))
+    }
+    try {
+      const backfilled = await this.workerPool.backfillLegacyMemories({ signal: AbortSignal.timeout(8_000) })
+      if (backfilled.backfilled.length > 0) {
+        this.ctx.logger.info(
+          'dsh-ops-superagent: backfilled real sanitized work-order memory into memory.md for %d persistent Worker(s)',
+          backfilled.backfilled.length,
+        )
+      }
+    } catch (error) {
+      this.ctx.logger.warn('dsh-ops-superagent: backfillLegacyMemories failed: %s', String(error))
     }
     void this.workerPool.syncWithServer(this.lifetime).catch(() => {})
     await this.sessions.ensure(this.masterId, this.machine.stateDir, 'dsh-ops-superagent 主控会话', 'orchestrator')

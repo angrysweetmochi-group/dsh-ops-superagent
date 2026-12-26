@@ -6,13 +6,14 @@ import type {} from '@deepseek-ai/dsh-user-questions'
 import type { ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
 import type { MessageId } from '@deepseek-ai/dsh-llm'
 import { scopeParentOf } from '@deepseek-ai/dsh-scope'
-import type { SessionId } from '@deepseek-ai/dsh-session'
+import type { SessionEvent, SessionId } from '@deepseek-ai/dsh-session'
 import { dirname } from 'node:path'
 import { z } from 'zod'
 import { key, liveTicket, type Ticket } from '../core/index.ts'
 import { mandateInstructions, ticketOfSession, workerSessionId } from '../executor/dsh.ts'
 import type { HealthEntry } from '../infra/health.ts'
 import { AgentDelivery, messageId } from './delivery.ts'
+import { readSessionEvents } from './model-catalog.ts'
 import {
   COMPUTER_USE_TOOL_NAMES,
   DesktopWorkstationLock,
@@ -415,6 +416,10 @@ export class Sessions {
     }
     await ctx.sessionController.rename({ sessionId: id as SessionId, title })
     return result.agent
+  }
+  /** Strictly read-only reader for a local DSH session's events (live or persisted/archived; never mutates the session). */
+  readSessionEventsReadOnly(sessionId: string, signal?: AbortSignal): Promise<readonly SessionEvent[]> {
+    return readSessionEvents(this.ctx, sessionId as SessionId, signal)
   }
   /** Immediately cancels a running `roam-<roamId>` DSH session without affecting any work-order Worker session. */
   async cancelRoamSession(sessionId: string): Promise<void> {

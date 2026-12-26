@@ -269,6 +269,8 @@ export interface PersistedPoolWorkerProfile {
   currentWorkOrderId?: string
   currentInstanceKey?: string
   currentRoamId?: string
+  /** Most recent work-order IDs served by this persistent Worker (newest first, bounded to 6) for CM-016 v1.1 memory recall. */
+  recentWorkOrderIds?: string[]
   totalOrdersServed: number
   totalRoamsCompleted: number
   lastReleasedAt?: string
