@@ -971,20 +971,42 @@ describe('CM-016 AI Collective Memory: Persistent Reusable Worker Pool & Read-On
     expect(guardFn!({ name: 'roam_future_custom_tool', arguments: {} })).toBeUndefined()
     // 6. DesktopWorkstationLock untouched
     expect(desktopSlot.holder()).toBeUndefined()
-    // 7. System prompt dynamically lists T tools + web_search + headless browser guidance + prompt_hint, NEVER leaks roam_token
+    // 7. System prompt dynamically lists T tools + full-roam-phase web_search & headless browser guidance + prompt_hint, NEVER leaks roam_token
+    expect(capturedPromptText).toContain('整个漫游阶段全程开放')
+    expect(capturedPromptText).toContain('不限于取名阶段')
     expect(capturedPromptText).toContain('web_search')
     expect(capturedPromptText).toContain('mcp__playwright-mcp__*')
     expect(capturedPromptText).toContain('不可信外部数据')
     expect(capturedPromptText).toContain('今日茶水间')
     expect(capturedPromptText).toContain('agent_feedback_submit')
     expect(capturedPromptText).toContain('roam_future_custom_tool')
+    expect(capturedPromptText).toContain('智能体意见提报箱')
+    expect(capturedPromptText).not.toContain('以下 5 个')
+    expect(capturedPromptText).not.toContain('rhtk_sandbox_token_01')
     // 8. Once roam ends, web_search & headless browser are ALSO immediately blocked by post-close guard
     await h.roamRunner.handleCancel({ roam_id: 'roam_sandbox_01', reason: 'done' })
     expect(guardFn!({ name: 'web_search', arguments: {} })).toContain('已结束')
     expect(guardFn!({ name: 'mcp__playwright-mcp__browser_navigate', arguments: {} })).toContain('已结束')
-    expect(capturedPromptText).toContain('智能体意见提报箱')
-    expect(capturedPromptText).not.toContain('以下 5 个')
-    expect(capturedPromptText).not.toContain('rhtk_sandbox_token_01')
+
+    // 9. Already-named Worker (`needs_naming: false`) ALSO gets full-roam-phase web_search & headless browser access!
+    h.workerPool.applyCustomName('wpool_01', '清岚')
+    const wakeNamed = await h.roamRunner.handleWake({
+      roam_id: 'roam_sandbox_named_02',
+      profile_id: 'wpool_01',
+      agent_kind: 'worker',
+      needs_naming: false,
+      relay_depth: 0,
+    })
+    expect(wakeNamed.accepted).toBe(true)
+    await sessions.ensure(roamSessionId('roam_sandbox_named_02'), join(h.dir, 'roam', 'roam_sandbox_named_02'), '已取名漫游测试', 'roam')
+    expect(deniedToolNames).not.toContain('web_search')
+    expect(deniedToolNames).not.toContain('mcp__playwright-mcp__browser_navigate')
+    expect(guardFn!({ name: 'web_search', arguments: {} })).toBeUndefined()
+    expect(guardFn!({ name: 'mcp__playwright-mcp__browser_navigate', arguments: {} })).toBeUndefined()
+    expect(capturedPromptText).toContain('整个漫游阶段全程开放')
+    expect(capturedPromptText).toContain('本轮漫游全程同样开放联网搜索')
+    expect(h.promptedRoamMessages.at(-1)?.text).toContain('整个漫游阶段全程开放内置联网搜索')
+    await h.roamRunner.handleCancel({ roam_id: 'roam_sandbox_named_02', reason: 'done' })
   })
 
   it('executes full 9-tool T unified MCP roaming turn (including feedback box, 409 naming retry, <=3 orders cap, zero-token execute, memory.md writeback & finish_task)', async () => {
