@@ -1056,6 +1056,7 @@ export class WorkerMcpSessionManager {
       // Workers NEVER inherit personal forms or private Dot
       if (item.source === 'forms') continue
       // kb_summary mode is strictly read-only closure summary: NO machine, market, or trial extensions
+      // CM-016: allow read-only `ops_ai_schedules_list` while strictly stripping write `ops_ai_schedule_create/update/delete`.
       if (lease.workerRole === 'kb_summary') {
         if (!isOrderCatalogSource(item.source)) continue
         const safeTools = item.tools.filter(
@@ -1065,7 +1066,8 @@ export class WorkerMcpSessionManager {
             || t === 'ops_submit_knowledge_summary'
             || t === 'ops_archive_context'
             || t === 'ops_archive_worker_context'
-            || t === 'ops_get_worker_context',
+            || t === 'ops_get_worker_context'
+            || t === 'ops_ai_schedules_list',
         )
         if (!safeTools.length) continue
         out.push({ ...item, tools: safeTools })

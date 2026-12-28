@@ -235,8 +235,20 @@ export function describeWorkerToolActivityPlain(
   ) {
     return { label: '核对目标机台状态和可用检查项', stage: 'working' }
   }
+  if (name === 'ops_ai_schedules_list') {
+    return { label: '查看本工单定时提醒任务', stage: 'working' }
+  }
+  if (name === 'ops_ai_schedule_create' || name === 'ops_ai_schedule_update') {
+    return { label: '设置或更新本工单定时提醒任务', stage: 'working' }
+  }
+  if (name === 'ops_ai_schedule_delete') {
+    return { label: '清理本工单定时提醒任务', stage: 'working' }
+  }
   if (name === 'ops_hub_execute' || name === 'f2_machine_call_tool') {
     const innerTool = String(rec?.tool ?? '').trim().toLowerCase()
+    if (innerTool === 'ops_ai_schedules_list') return { label: '查看本工单定时提醒任务', stage: 'working' }
+    if (innerTool === 'ops_ai_schedule_create' || innerTool === 'ops_ai_schedule_update') return { label: '设置或更新本工单定时提醒任务', stage: 'working' }
+    if (innerTool === 'ops_ai_schedule_delete') return { label: '清理本工单定时提醒任务', stage: 'working' }
     if (innerTool === 'browser.capture') return { label: '采集目标机台网页截图', stage: 'waiting_tool' }
     if (innerTool.startsWith('browser.')) return { label: '通过目标机台无头浏览器核查网页', stage: 'waiting_tool' }
     if (innerTool === 'cua.start') return { label: '等待目标机台现场确认高级桌面协助', stage: 'waiting_tool' }
