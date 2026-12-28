@@ -1305,7 +1305,8 @@ export class WorkerMcpSessionManager {
    * - `approved`: verifies remote/local `(size, sha256)` against the frozen snapshot, then automatically uploads
    *   with the SAME `proposal_id` and original upload options — deduplicated per `(instanceKey, proposalId)` with ZERO model wake.
    * - Only marks `succeeded` after receiving a real attached `batch_id` (from `completeChunkUpload`, `consumed_batch_id`, or `work_order_files`).
-   * - Missing from recent-50 list: preserves `pending_approval` / `unknown` without guessing approved or rejected.
+   * - Missing from recent-50 list: preserves `pending_approval` / `unknown` without guessing approved or rejected,
+   *   except auto-converging untouched >24h zombie `pending_approval`/`uploading` proposals to `expired` (`stale_local_proposal_expired`).
    */
   async reconcilePendingLocalUploadProposals(
     instanceKey: string,
@@ -1409,6 +1410,8 @@ export class WorkerMcpSessionManager {
 
         const remote = byId.get(current.proposalId)
         const nowIso = new Date().toISOString()
+        const updatedMs = Date.parse(current.updatedAt ?? '')
+        const ZOMBIE_LOCAL_PROPOSAL_TTL_MS = 24 * 60 * 60_000
         if (!remote) {
           // Proposal absent from recent-50 list: NEVER guess approved/rejected!
           // If `unknown` after an interrupted upload, check attached work-order batches before staying `unknown`.
@@ -1426,6 +1429,21 @@ export class WorkerMcpSessionManager {
               this.leases.saveLocalUploadProposal(instanceKey, doneRec)
               return doneRec
             }
+          }
+          // Auto-converge zombie proposals absent from T and untouched for >24h so they never poison future idle reconciliation.
+          if (
+            (current.status === 'pending_approval' || current.status === 'uploading')
+            && Number.isFinite(updatedMs)
+            && Date.now() - updatedMs >= ZOMBIE_LOCAL_PROPOSAL_TTL_MS
+          ) {
+            const expiredRec: PersistedLocalUploadProposal = {
+              ...current,
+              status: 'expired',
+              reason: 'stale_local_proposal_expired',
+              updatedAt: nowIso,
+            }
+            this.leases.saveLocalUploadProposal(instanceKey, expiredRec)
+            return expiredRec
           }
           return current
         }

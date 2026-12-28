@@ -268,6 +268,13 @@ export class DshExecutor implements Executor {
     const agent = this.host.context.agents.get(workerSessionId(ticketId) as SessionId)
     return agent !== undefined && agent.status !== 'idle'
   }
+  /** True while `ticketId` has an assignment waiting in transient-error retry backoff (`resumeAfter`). */
+  isResumingTurn(ticketId: string): boolean {
+    const ticket = this.host.store.tickets.get(ticketId)
+    if (!ticket) return false
+    const assignment = runningAssignment(ticket)
+    return Boolean(assignment && this.resuming.has(assignment.id))
+  }
   /** Immediately cancels an active turn, kills background jobs & subagents, and releases the worker slot (used by `agent.pause` / `agent.stop`). */
   async haltWorkerTurn(ticketId: string, reason: string): Promise<void> {
     const sessionId = workerSessionId(ticketId) as SessionId

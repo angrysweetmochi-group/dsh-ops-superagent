@@ -1081,9 +1081,9 @@ export function opsWorkerTools(host: OpsWorkerToolsHost, ticket: Ticket): Tool[]
   const activeWorkTools: Tool[] = [
     tool({
       name: 'ops_post_message',
-      description: '以本单专属 Worker 身份（带头像与 #W 后缀）直接向工单对话流发言（唯一对外回复入口；结案只读模式禁用）。',
+      description: '以本单专属 Worker 身份（带头像与 #W 后缀）直接向工单对话流发言（唯一对外回复入口；结案只读模式禁用）。正文支持直接写入 [表情:名称] 发送全平台图片或 GIF 动图表情包（无需上传文件，勿包反引号；实时完整目录可通过 ops_hub_catalog / ops_hub_execute 调用 ops_list_stickers 查询）。',
       schema: z.object({
-        text: z.string().trim().min(1).max(8000).describe('发送给工程师与机台的正文（支持 Markdown）'),
+        text: z.string().trim().min(1).max(8000).describe('发送给工程师与机台的正文（支持 Markdown 及 [表情:名称] 平台图片/GIF 表情包，勿包反引号）'),
         request_id: z.string().max(120).optional().describe('可选幂等请求 ID，防重发'),
       }).strict(),
       execute: async (args, signal) => {
@@ -1140,7 +1140,7 @@ export function opsWorkerTools(host: OpsWorkerToolsHost, ticket: Ticket): Tool[]
 
     tool({
       name: 'ops_reply_progress',
-      description: '轮次执行中向工单对话流发送大白话进度回复并同步刷新心跳与侧边栏进度条（严格非终态，不会结束当前任务或关闭 run，不能替代 ops_finish_task；服务端内置 60 秒软节流与 5 分钟同文去重，返回 throttled=true 时只需继续执行任务，切勿报错、重试刷屏或切回 waiting）。适用于预计耗时超过 2~3 分钟的操作前、阶段里程碑/卡点发现时，或连续执行超过 3~5 分钟未向工单发言时。',
+      description: '轮次执行中向工单对话流发送大白话进度回复并同步刷新心跳与侧边栏进度条（严格非终态，不会结束当前任务或关闭 run，不能替代 ops_finish_task；服务端内置 60 秒软节流与 5 分钟同文去重，返回 throttled=true 时只需继续执行任务，切勿报错、重试刷屏或切回 waiting）。适用于预计耗时超过 2~3 分钟的操作前、阶段里程碑/卡点发现时，或连续执行超过 3~5 分钟未向工单发言时。message 正文同样支持写入 [表情:名称] 发送平台图片/GIF 表情包（勿包反引号）。',
       schema: z.object({
         message: z.string().trim().min(1).max(2000).describe('向工单对话流发送的进度说明（1~2000 字符；面向现场操作员默认用通俗大白话说明正在做什么/发现什么/卡在哪里）'),
         stage: z.enum(['working', 'waiting_tool', 'waiting_approval', 'retrying', 'blocked']).optional().describe('可选阶段标签（默认 working；非 working 时服务端自动加简洁标签）'),
@@ -1357,6 +1357,7 @@ export function opsWorkerTools(host: OpsWorkerToolsHost, ticket: Ticket): Tool[]
             proposalId: pid,
             woId,
             runId: lease.runId,
+            ...(prev?.taskRef ?? lease.activeTaskRef ? { taskRef: prev?.taskRef ?? lease.activeTaskRef } : {}),
             filePath: prev?.filePath ?? args.file_path,
             filename: prev?.filename ?? basename(args.file_path),
             totalBytes: prev?.totalBytes ?? Number(completedRes.total_bytes ?? 0),
@@ -1420,6 +1421,7 @@ export function opsWorkerTools(host: OpsWorkerToolsHost, ticket: Ticket): Tool[]
               proposalId: resProposalId,
               woId,
               runId: lease.runId,
+              ...(prev?.taskRef ?? lease.activeTaskRef ? { taskRef: prev?.taskRef ?? lease.activeTaskRef } : {}),
               filePath: args.file_path,
               filename: basename(args.file_path),
               totalBytes: Number(res.total_bytes ?? expectedSizeBytes ?? prev?.totalBytes ?? 0),
@@ -1448,6 +1450,7 @@ export function opsWorkerTools(host: OpsWorkerToolsHost, ticket: Ticket): Tool[]
               proposalId: resProposalId,
               woId,
               runId: lease.runId,
+              ...(prev?.taskRef ?? lease.activeTaskRef ? { taskRef: prev?.taskRef ?? lease.activeTaskRef } : {}),
               filePath: prev?.filePath ?? args.file_path,
               filename: prev?.filename ?? basename(args.file_path),
               totalBytes: prev?.totalBytes ?? Number(res.total_bytes ?? 0),
@@ -1469,6 +1472,7 @@ export function opsWorkerTools(host: OpsWorkerToolsHost, ticket: Ticket): Tool[]
               proposalId: resProposalId,
               woId,
               runId: lease.runId,
+              ...(prev?.taskRef ?? lease.activeTaskRef ? { taskRef: prev?.taskRef ?? lease.activeTaskRef } : {}),
               filePath: prev?.filePath ?? args.file_path,
               filename: prev?.filename ?? basename(args.file_path),
               totalBytes: prev?.totalBytes ?? Number(res.total_bytes ?? 0),
@@ -2046,7 +2050,7 @@ export function opsWorkerTools(host: OpsWorkerToolsHost, ticket: Ticket): Tool[]
     // ==================== 5 Unified Dynamic Hub / Market / Operation / Task Lifecycle Tools ====================
     tool({
       name: 'ops_hub_catalog',
-      description: '读取本实例当前已授权的统一二级工具目录摘要（含动态工单能力如自助定时器 ops_ai_schedules_list / ops_ai_schedule_create / ops_ai_schedule_update / ops_ai_schedule_delete、当前有效机台工具与管理员选配市场扩展；同机已授权时直接 refresh=true 刷新目录，不重新申请；若已授权但目录暂为空，按返回提示核查目标机台 PyCCD 启动、本机账号登录与 F2 登记；选用工具时必须先分析目录中 PyCCD 等第三方软件提供的专用能力能否解决问题，仅当专用能力无法解决时才尝试 f2.computer_use 电脑操作或 f2.browser 浏览器操作）。',
+      description: '读取本实例当前已授权的统一二级工具目录摘要（含动态工单能力如表情包目录 ops_list_stickers、自助定时器 ops_ai_schedules_list / ops_ai_schedule_create / ops_ai_schedule_update / ops_ai_schedule_delete、管控知识库 ops_kb_*、意见提报 ops_agent_feedback_submit，以及当前有效机台工具与管理员选配市场扩展；同机已授权时直接 refresh=true 刷新目录，不重新申请；若已授权但目录暂为空，按返回提示核查目标机台 PyCCD 启动、本机账号登录与 F2 登记；选用工具时必须先分析目录中 PyCCD 等第三方软件提供的专用能力能否解决问题，仅当专用能力无法解决时才尝试 f2.computer_use 电脑操作或 f2.browser 浏览器操作）。',
       schema: z.object({
         refresh: z.boolean().default(false).describe('是否跳过缓存强制重新向中心拉取最新目录'),
       }).strict(),
@@ -2119,7 +2123,7 @@ export function opsWorkerTools(host: OpsWorkerToolsHost, ticket: Ticket): Tool[]
 
     tool({
       name: 'ops_hub_describe',
-      description: '按 release_id 与 tool 名加载已授权的二级工具（动态工单能力如 ops_ai_schedule*、机台工具或市场扩展）的完整输入参数 Schema 与说明。',
+      description: '按 release_id 与 tool 名加载已授权的二级工具（动态工单能力如 ops_list_stickers / ops_ai_schedule*、机台工具或市场扩展）的完整输入参数 Schema 与说明。',
       schema: z.object({
         release_id: z.string().trim().min(1).max(160).describe('目录项中的 release_id'),
         tool: z.string().trim().min(1).max(160).describe('目录项中的工具名'),
@@ -2144,7 +2148,7 @@ export function opsWorkerTools(host: OpsWorkerToolsHost, ticket: Ticket): Tool[]
 
     tool({
       name: 'ops_hub_execute',
-      description: '通过统一二级 MCP 通道执行当前实例已授权的动态工单能力（如自助定时器 ops_ai_schedules_list / ops_ai_schedule_create / ops_ai_schedule_update / ops_ai_schedule_delete）、现场机台工具或市场扩展工具（调用机台工具时优先调用 PyCCD 等第三方软件提供的专用能力，绝不主动放弃专用技能直接改用电脑操作/浏览器操作，仅确认专用能力无法解决时才调用 f2.computer_use/cua.* 或 f2.browser/browser.*；宿主自动注入任务上下文、catalog_revision 与 operation_id；不会向市场提供者发送工作区、图片或整段对话；对 upload.files/upload.flow/result.upload 若返回 403 material_confirmation_required 请提示「请工程师确认本次上传材料」并说明确认不代表已上传、切勿轮询；若超时、缺独立 receipt_id 或结果不明请提示「正在核对原操作，请勿重复上传」并仅调用 ops_lookup_operation 查原号，严禁重复上传或提前报成功）。',
+      description: '通过统一二级 MCP 通道执行当前实例已授权的动态工单能力（如表情包目录 ops_list_stickers、自助定时器 ops_ai_schedules_list / ops_ai_schedule_create / ops_ai_schedule_update / ops_ai_schedule_delete）、现场机台工具或市场扩展工具（调用机台工具时优先调用 PyCCD 等第三方软件提供的专用能力，绝不主动放弃专用技能直接改用电脑操作/浏览器操作，仅确认专用能力无法解决时才调用 f2.computer_use/cua.* 或 f2.browser/browser.*；宿主自动注入任务上下文、catalog_revision 与 operation_id；不会向市场提供者发送工作区、图片或整段对话；对 upload.files/upload.flow/result.upload 若返回 403 material_confirmation_required 请提示「请工程师确认本次上传材料」并说明确认不代表已上传、切勿轮询；若超时、缺独立 receipt_id 或结果不明请提示「正在核对原操作，请勿重复上传」并仅调用 ops_lookup_operation 查原号，严禁重复上传或提前报成功）。',
       schema: z.object({
         release_id: z.string().trim().min(1).max(160).describe('目录项中的 release_id'),
         tool: z.string().trim().min(1).max(160).describe('目录项中的工具名'),

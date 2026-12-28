@@ -1384,7 +1384,7 @@ describe('F2-1216-03-D — Legacy Migration, Async Binding Recovery & Renewal In
       mtimeMs: 111,
       postToChat: true,
       status: 'pending_approval',
-      updatedAt: '2026-12-15T12:00:00Z',
+      updatedAt: new Date().toISOString(),
     })
 
     // Seed Path A2: old b666e3d renewed `pending:` lease (instanceId already written, key still 'pending:...')

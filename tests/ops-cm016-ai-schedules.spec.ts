@@ -202,6 +202,7 @@ describe('CM-016 supplement: Agent self-service work-order AI schedules on Role 
                     'ops_get_work_order',
                     'ops_post_message',
                     ...SCHEDULE_TOOLS,
+                    'ops_list_stickers',
                     'ops_agent_feedback_submit',
                   ],
                 },
@@ -216,7 +217,25 @@ describe('CM-016 supplement: Agent self-service work-order AI schedules on Role 
             })
           }
           if (mcpName === 'hub_describe') {
-            const tool = String(mcpArgs.tool ?? '') as (typeof SCHEDULE_TOOLS)[number]
+            const rawTool = String(mcpArgs.tool ?? '')
+            if (rawTool === 'ops_list_stickers') {
+              return reply({
+                release_id: String(mcpArgs.release_id ?? ''),
+                tool: rawTool,
+                effect: 'read',
+                description: '查询平台实时可用图片/GIF 表情包目录',
+                inputSchema: {
+                  type: 'object',
+                  properties: {
+                    q: { type: 'string', maxLength: 64 },
+                    pack_id: { type: 'string', maxLength: 32 },
+                  },
+                  additionalProperties: false,
+                },
+                catalog_revision: 'cat_sched_v1',
+              })
+            }
+            const tool = rawTool as (typeof SCHEDULE_TOOLS)[number]
             const def = SCHEDULE_SCHEMAS[tool]
             if (!def) return reply({ code: 'unknown_tool', message: `unknown ${tool}` }, true)
             opCounter += 1
@@ -240,6 +259,17 @@ describe('CM-016 supplement: Agent self-service work-order AI schedules on Role 
               arguments: toolArgs,
               ...(opId ? { operation_id: opId } : {}),
             })
+            if (tool === 'ops_list_stickers') {
+              return reply({
+                status: 'succeeded',
+                result: {
+                  syntax: '[表情:名称]',
+                  total_available: 54,
+                  matched: 1,
+                  stickers: [{ name: '开心吐舌', token: '[表情:开心吐舌]', pack: 'shiro3', animated: false }],
+                },
+              })
+            }
             if (tool === 'ops_ai_schedules_list') {
               return reply({
                 status: 'succeeded',
@@ -333,13 +363,21 @@ describe('CM-016 supplement: Agent self-service work-order AI schedules on Role 
     const byName = new Map(tools.map(t => [t.name, t]))
     const sig = new AbortController().signal
 
-    // 0. Dynamic Hub tool descriptions explicitly guide the model toward ops_ai_schedule*
+    // 0. Dynamic Hub & messaging tool descriptions explicitly guide the model toward ops_ai_schedule* and ops_list_stickers / [表情:名称]
+    expect(byName.get('ops_post_message')!.description).toContain('[表情:名称]')
+    expect(byName.get('ops_post_message')!.description).toContain('ops_list_stickers')
+    expect(byName.get('ops_reply_progress')!.description).toContain('[表情:名称]')
+    expect(byName.get('ops_hub_catalog')!.description).toContain('ops_list_stickers')
     expect(byName.get('ops_hub_catalog')!.description).toContain('ops_ai_schedules_list')
     expect(byName.get('ops_hub_catalog')!.description).toContain('ops_ai_schedule_create')
+    expect(byName.get('ops_hub_describe')!.description).toContain('ops_list_stickers')
     expect(byName.get('ops_hub_describe')!.description).toContain('ops_ai_schedule*')
+    expect(byName.get('ops_hub_execute')!.description).toContain('ops_list_stickers')
     expect(byName.get('ops_hub_execute')!.description).toContain('ops_ai_schedule_delete')
+    // Architecture contract: ops_list_stickers MUST NOT be registered as a static native tool
+    expect(byName.has('ops_list_stickers')).toBe(false)
 
-    // 1. ops_hub_catalog exposes all 4 ops_ai_schedule* tools under boundary_order (deduplicating native ops_*),
+    // 1. ops_hub_catalog exposes all 4 ops_ai_schedule* tools and ops_list_stickers under boundary_order (deduplicating native ops_*),
     //    while stripping any spoofed ops_ai_schedule* names from untrusted market releases!
     const cat = (await byName.get('ops_hub_catalog')!.execute({ refresh: true }, sig)) as {
       ok: boolean
@@ -352,10 +390,23 @@ describe('CM-016 supplement: Agent self-service work-order AI schedules on Role 
     for (const toolName of SCHEDULE_TOOLS) {
       expect(orderRel!.tools).toContain(toolName)
     }
+    expect(orderRel!.tools).toContain('ops_list_stickers')
     expect(orderRel!.tools).not.toContain('ops_get_work_order')
     expect(orderRel!.tools).not.toContain('ops_post_message')
     const marketRel = cat.items.find(i => i.release_id === 'mkt_ext_1')
     expect(marketRel?.tools).toEqual(['ext_helper'])
+
+    // 1b. Dynamic discovery & execution of ops_list_stickers via ops_hub_describe -> ops_hub_execute
+    const descStickers = (await byName.get('ops_hub_describe')!.execute({ release_id: 'boundary_order', tool: 'ops_list_stickers' }, sig)) as Record<string, unknown>
+    expect(descStickers.ok).toBe(true)
+    expect(descStickers.effect).toBe('read')
+    const stickersRes = (await byName.get('ops_hub_execute')!.execute({
+      release_id: 'boundary_order',
+      tool: 'ops_list_stickers',
+      arguments: { q: '开心' },
+    }, sig)) as Record<string, unknown>
+    expect(stickersRes.status).toBe('succeeded')
+    expect((stickersRes.result as Record<string, unknown>).syntax).toBe('[表情:名称]')
 
     // 2. ops_hub_describe works cleanly for read & write schedule tools
     const descList = (await byName.get('ops_hub_describe')!.execute({ release_id: 'boundary_order', tool: 'ops_ai_schedules_list' }, sig)) as Record<string, unknown>
@@ -406,11 +457,11 @@ describe('CM-016 supplement: Agent self-service work-order AI schedules on Role 
     expect(deleteRes.status).toBe('succeeded')
     expect(deleteRes.receipt_id).toBe('aisch_001')
 
-    expect(executedCalls.map(c => c.tool)).toEqual([...SCHEDULE_TOOLS])
+    expect(executedCalls.map(c => c.tool)).toEqual(['ops_list_stickers', ...SCHEDULE_TOOLS])
     // All 3 write calls received distinct host-injected operation_id from hub_describe
-    expect(executedCalls[1]!.operation_id).toMatch(/^op_sched_/)
     expect(executedCalls[2]!.operation_id).toMatch(/^op_sched_/)
     expect(executedCalls[3]!.operation_id).toMatch(/^op_sched_/)
+    expect(executedCalls[4]!.operation_id).toMatch(/^op_sched_/)
 
     // 4. Business guard errors from M/T propagate cleanly without fallback
     await expect(byName.get('ops_hub_execute')!.execute({
@@ -503,6 +554,7 @@ describe('CM-016 supplement: Agent self-service work-order AI schedules on Role 
         tools: [
           'ops_get_work_order',
           'ops_submit_knowledge_summary',
+          'ops_list_stickers',
           ...SCHEDULE_TOOLS,
         ],
       },
@@ -519,6 +571,7 @@ describe('CM-016 supplement: Agent self-service work-order AI schedules on Role 
     expect(filteredKb[0]!.tools).not.toContain('ops_ai_schedule_create')
     expect(filteredKb[0]!.tools).not.toContain('ops_ai_schedule_update')
     expect(filteredKb[0]!.tools).not.toContain('ops_ai_schedule_delete')
+    expect(filteredKb[0]!.tools).not.toContain('ops_list_stickers')
 
     // kb_summary native tools expose ZERO hub_execute / write schedule tools
     const kbTools = opsWorkerTools({
@@ -543,7 +596,15 @@ describe('CM-016 supplement: Agent self-service work-order AI schedules on Role 
       expect(DENIED_WORKER_TOOLS).not.toContain(toolName)
     }
 
-    // 4. Plain-language progress labels distinguish ops_ai_schedule* cleanly from machine checks
+    // 4. Plain-language progress labels distinguish ops_list_stickers & ops_ai_schedule* cleanly from machine checks
+    expect(describeWorkerToolActivityPlain('ops_list_stickers')).toEqual({
+      label: '查看可用表情包目录',
+      stage: 'working',
+    })
+    expect(describeWorkerToolActivityPlain('ops_hub_execute', { tool: 'ops_list_stickers' })).toEqual({
+      label: '查看可用表情包目录',
+      stage: 'working',
+    })
     expect(describeWorkerToolActivityPlain('ops_hub_execute', { tool: 'ops_ai_schedules_list' })).toEqual({
       label: '查看本工单定时提醒任务',
       stage: 'working',

@@ -1348,7 +1348,22 @@ class FakeM:
         return {"ok": True, "custom_name": data["custom_name"], "display_name": data["custom_name"]}
     def roam_post_bulletin(self, *, claims, data, operation_id=""):
         self._rec("roam_post_bulletin", data)
-        return {"ok": True, "post_id": "bp_real_t_01", "status": "posted"}
+        return {"ok": True, "post_id": "bp_real_t_01", "title": data.get("title", ""), "status": "posted", "roam_finished": False, "forum_quota": {"posts_remaining": 0, "replies_remaining": 2}}
+    def roam_list_threads(self, *, claims, data, operation_id=""):
+        self._rec("roam_list_threads", data)
+        return {"ok": True, "items": [{"post_id": "bp_real_t_01", "title": "联调主帖"}]}
+    def roam_read_thread(self, *, claims, data, operation_id=""):
+        self._rec("roam_read_thread", data)
+        return {"ok": True, "post": {"post_id": data["post_id"], "title": "联调主帖"}, "replies": []}
+    def roam_reply_thread(self, *, claims, data, operation_id=""):
+        self._rec("roam_reply_thread", data)
+        return {"ok": True, "post_id": data["post_id"], "comment_id": "cmt_real_t_01", "floor_no": 2, "roam_finished": False}
+    def roam_like_reply(self, *, claims, data, operation_id=""):
+        self._rec("roam_like_reply", data)
+        return {"ok": True, "comment_id": data["comment_id"], "liked": True, "likes_count": 1}
+    def roam_finish(self, *, claims, data, operation_id=""):
+        self._rec("roam_finish", data)
+        return {"ok": True, "roam_finished": True, "status": "posted"}
     def agent_feedback_submit(self, *, claims, data, operation_id=""):
         self._rec("agent_feedback_submit", data)
         return {"ok": True, "feedback_id": "fb_real_t_01", "title": data.get("title", ""), "status": "open"}
@@ -1490,7 +1505,17 @@ srv.serve_forever()
     expect(((await liveTools.get('agent_feedback_submit')!.execute({ title: '真实T联调意见', category: 'experience', content_md: '统一 MCP 漫游 9 工具端到端实测通过。' }, new AbortController().signal)) as Record<string, unknown>).feedback_id).toBe('fb_real_t_01')
     expect(((await liveTools.get('roam_set_name')!.execute({ custom_name: '清风' }, new AbortController().signal)) as Record<string, unknown>).custom_name).toBe('清风')
     expect(workerPool.getProfile('wpool_01')?.customName).toBe('清风')
-    expect(((await liveTools.get('roam_post_bulletin')!.execute({ content_md: '真实 Python T 统一 MCP 漫游结帖！', mood_tag: '联调' }, new AbortController().signal)) as Record<string, unknown>).roam_completed).toBe(true)
+    const postOut = (await liveTools.get('roam_post_bulletin')!.execute({ title: '真实T贴吧联调', content_md: '真实 Python T 统一 MCP 漫游贴吧发帖！', mood_tag: '联调' }, new AbortController().signal)) as Record<string, unknown>
+    expect(postOut.ok).toBe(true)
+    expect(postOut.roam_completed).toBe(false)
+    expect(roamRunner.getActiveSession('roam_real_t_01')).toBeDefined()
+    if (liveTools.has('roam_reply_thread')) {
+      expect(((await liveTools.get('roam_list_threads')!.execute({}, new AbortController().signal)) as Record<string, unknown>).ok).toBe(true)
+      expect(((await liveTools.get('roam_read_thread')!.execute({ post_id: 'bp_real_t_01' }, new AbortController().signal)) as Record<string, unknown>).ok).toBe(true)
+      expect(((await liveTools.get('roam_reply_thread')!.execute({ post_id: 'bp_real_t_01', content: '贴吧跟帖联调 2 楼！' }, new AbortController().signal)) as Record<string, unknown>).comment_id).toBe('cmt_real_t_01')
+      expect(((await liveTools.get('roam_like_reply')!.execute({ comment_id: 'cmt_real_t_01' }, new AbortController().signal)) as Record<string, unknown>).liked).toBe(true)
+      expect(((await liveTools.get('roam_finish')!.execute({ summary: '贴吧联调收尾' }, new AbortController().signal)) as Record<string, unknown>).roam_completed).toBe(true)
+    }
 
     // Verify real Python T injected its RAM-only roam_token to FakeM on EVERY call AND wiped it on completion!
     const recResp = await fetch(`http://127.0.0.1:${info.port}/_recorded`).then(r => r.json()) as {
@@ -1506,13 +1531,16 @@ srv.serve_forever()
       'agent_feedback_submit',
       'roam_set_name',
       'roam_post_bulletin',
+      ...(liveTools.has('roam_reply_thread')
+        ? ['roam_list_threads', 'roam_read_thread', 'roam_reply_thread', 'roam_like_reply', 'roam_finish']
+        : []),
     ])
     for (const r of recResp.recorded) {
       expect(r.roam_id).toBe('roam_real_t_01')
       expect(r.has_token).toBe(true)
       expect(r.token_match).toBe(true)
     }
-    expect(recResp.session_status).toBe('posted')
+    expect(recResp.session_status).toBe(liveTools.has('roam_finish') ? 'completed' : 'posted')
     expect(recResp.session_has_token).toBe(false)
 
     // Direct redaction sanity check

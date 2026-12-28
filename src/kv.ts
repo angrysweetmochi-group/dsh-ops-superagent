@@ -190,6 +190,7 @@ export interface PersistedLocalUploadProposal {
   proposalId: string
   woId: string
   runId: string
+  taskRef?: string
   filePath: string
   filename: string
   totalBytes: number

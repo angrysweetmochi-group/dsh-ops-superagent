@@ -298,6 +298,9 @@ export class Runtime extends Service implements SourceHost {
         onRoamFinished: async roamId => {
           await this.opsController?.flushRoamTokenUsage(roamId, AbortSignal.timeout(5_000)).catch(() => {})
         },
+        reconcileBeforeRoamWake: async (profileId, signal) => {
+          await this.opsController?.reconcileStaleClaimedForProfile(profileId, signal)
+        },
         logger: ctx.logger,
       })
 
@@ -390,7 +393,18 @@ export class Runtime extends Service implements SourceHost {
         },
         onWorkerAgentIdle: ticketId => {
           liveStream.flushWorker(ticketId)
-          void this.opsController?.flushPendingPostTurnCleanup(ticketId).catch(() => {})
+          void (async () => {
+            await this.opsController?.flushPendingPostTurnCleanup(ticketId).catch(() => {})
+            // Fallback idle seal: DshExecutor only calls `onWorkerIdle` when `runningAssignment(ticket)` exists;
+            // if an old ticket lost its running assignment, ensure any orphaned `claimed` task is still sealed on idle
+            // (skipping while a turn is running or waiting in transient-error retry backoff).
+            if (!runtime.executor?.isTurnRunning(ticketId) && !runtime.executor?.isResumingTurn(ticketId)) {
+              const lease = leases.getByTicket(ticketId)
+              if (lease && lease.workerRole === 'worker' && lease.status === 'active' && lease.activeTaskState === 'claimed' && lease.activeTaskRef) {
+                await this.opsController?.handleWorkerIdle(ticketId, this.lifetime).catch(() => {})
+              }
+            }
+          })()
         },
         onWorkerAssistantStream: (ticketId, _sessionId, frame, meta) => {
           liveStream.recordAssistantStreamFrame(
@@ -439,7 +453,10 @@ export class Runtime extends Service implements SourceHost {
           this.opsController?.recordRoamSessionEvent(roamId, sessionId, event, meta)
         },
         onRoamAgentIdle: roamId => {
-          void this.opsController?.flushRoamTokenUsage(roamId, AbortSignal.timeout(5_000)).catch(() => {})
+          void (async () => {
+            await roamRunner.handleTurnIdle(roamId, AbortSignal.timeout(5_000)).catch(() => {})
+            await this.opsController?.flushRoamTokenUsage(roamId, AbortSignal.timeout(5_000)).catch(() => {})
+          })()
         },
         onRoamSessionDisposed: (roamId, sessionId) => {
           this.opsController?.clearRoamTokenUsageSession(sessionId)

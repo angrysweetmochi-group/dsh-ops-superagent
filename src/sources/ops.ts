@@ -235,6 +235,9 @@ export function describeWorkerToolActivityPlain(
   ) {
     return { label: '核对目标机台状态和可用检查项', stage: 'working' }
   }
+  if (name === 'ops_list_stickers') {
+    return { label: '查看可用表情包目录', stage: 'working' }
+  }
   if (name === 'ops_ai_schedules_list') {
     return { label: '查看本工单定时提醒任务', stage: 'working' }
   }
@@ -246,6 +249,7 @@ export function describeWorkerToolActivityPlain(
   }
   if (name === 'ops_hub_execute' || name === 'f2_machine_call_tool') {
     const innerTool = String(rec?.tool ?? '').trim().toLowerCase()
+    if (innerTool === 'ops_list_stickers') return { label: '查看可用表情包目录', stage: 'working' }
     if (innerTool === 'ops_ai_schedules_list') return { label: '查看本工单定时提醒任务', stage: 'working' }
     if (innerTool === 'ops_ai_schedule_create' || innerTool === 'ops_ai_schedule_update') return { label: '设置或更新本工单定时提醒任务', stage: 'working' }
     if (innerTool === 'ops_ai_schedule_delete') return { label: '清理本工单定时提醒任务', stage: 'working' }
@@ -682,6 +686,17 @@ export interface OpsOutageReport {
   affectedTasks: OpsAffectedTaskSummary[]
 }
 
+/** Grace period after lease update before periodic standby heartbeat probes Center T for stale `claimed` tasks. */
+const STALE_CLAIMED_HEARTBEAT_GRACE_MS = 25_000
+/** Minimum throttle interval between periodic `mcpGetTask` self-heal probes for the same `(instanceKey, taskRef)`. */
+const STALE_CLAIMED_SYNC_MIN_INTERVAL_MS = 60_000
+/** Maximum exponential backoff interval after repeated transient self-heal probe errors. */
+const STALE_CLAIMED_SYNC_MAX_BACKOFF_MS = 300_000
+/** Maximum age before an untouched local upload proposal stops blocking idle claimed-task reconciliation. */
+const STALE_LOCAL_PROPOSAL_TTL_MS = 24 * 60 * 60_000
+/** Maximum idle age for a non-in-flight `uploading` local proposal before it stops blocking idle claimed-task reconciliation. */
+const STALE_UPLOADING_PROPOSAL_IDLE_MS = 10 * 60_000
+
 /**
  * Pure, unit-testable orchestrator controller for the `ops` work-order Source (100% routed via Agent Center T).
  * Strictly isolates locks, queues, cursors, holds, grants, and catalogs per Worker instance (`instanceKey`).
@@ -699,6 +714,7 @@ export class OpsWorkOrderController {
   private readonly inflightDispatches = new Set<string>()
   private readonly instanceLocks = new Map<string, Promise<unknown>>()
   private readonly busyRetryState = new Map<string, { timer?: ReturnType<typeof setTimeout>; attempts: number }>()
+  private readonly staleClaimedSyncState = new Map<string, { lastCheckedAtMs: number; consecutiveFails: number; nextAllowedAtMs: number }>()
   private readonly tokenFlushTimers = new Map<string, ReturnType<typeof setTimeout>>()
   private readonly turnProgress = new Map<string, ActiveTurnProgressState>()
   private masterCatchupInFlight?: Promise<MasterCatchupResult>
@@ -1135,12 +1151,39 @@ export class OpsWorkOrderController {
     const lease = this.host.leases.getByInstanceKey(instanceKey)
     // Case C & preconditions: only active bound v1.1 workers with an idle turn and a claimed task
     if (!lease || lease.workerRole !== 'worker' || lease.protocolMode !== 'v1.1' || !isLeaseBindingReady(lease)) {
+      if (lease && lease.activeTaskState === 'claimed' && lease.activeTaskRef) {
+        this.host.logger?.info(
+          '[ops-v11] reconcileIdleClaimedTask not_applicable on %s (role=%s, protocol=%s, bindingReady=%s, task=%s)',
+          instanceKey,
+          lease.workerRole,
+          lease.protocolMode ?? 'legacy',
+          String(isLeaseBindingReady(lease)),
+          lease.activeTaskRef,
+        )
+      }
       return 'not_applicable'
     }
     if (lease.status !== 'active' || lease.adminOverrideStopped || lease.removedFromOrder) {
+      if (lease.activeTaskState === 'claimed' && lease.activeTaskRef) {
+        this.host.logger?.info(
+          '[ops-v11] reconcileIdleClaimedTask not_applicable on %s (status=%s, adminStopped=%s, removed=%s, task=%s)',
+          instanceKey,
+          lease.status,
+          String(Boolean(lease.adminOverrideStopped)),
+          String(Boolean(lease.removedFromOrder)),
+          lease.activeTaskRef,
+        )
+      }
       return 'not_applicable'
     }
     if (lease.ticketId && this.host.isTurnRunning(lease.ticketId)) {
+      if (lease.activeTaskState === 'claimed' && lease.activeTaskRef) {
+        this.host.logger?.info(
+          '[ops-v11] reconcileIdleClaimedTask not_applicable on %s (isTurnRunning=true, task=%s)',
+          instanceKey,
+          lease.activeTaskRef,
+        )
+      }
       return 'not_applicable'
     }
     const eligibleState = lease.activeTaskState === 'claimed'
@@ -1207,15 +1250,30 @@ export class OpsWorkOrderController {
     }
 
     // Case B: Active large-file `upload_proposal` or in-progress machine operation -> NEVER close as `done`!
+    // Strictly isolate local proposals by `taskRef` (when present) and ignore stale/zombie records (>24h or orphaned uploading >10m).
+    const nowMs = this.host.nowMs ? this.host.nowMs() : Date.now()
     const localProposals = Object.values(this.host.store.get(KV.ops.localUploadProposalsByInstance(instanceKey)) ?? {})
-    const hasActiveUploadProposal = localProposals.some(
-      p => (!p.runId || !lease.runId || p.runId === lease.runId)
-        && (p.status === 'pending_approval' || p.status === 'uploading'),
-    )
-    const hasPendingOpUploadProposal = ops.some(
+    const blockingLocalProposals = localProposals.filter(p => {
+      if (p.runId && lease.runId && p.runId !== lease.runId) return false
+      if (p.status !== 'pending_approval' && p.status !== 'uploading') return false
+      if (p.taskRef && p.taskRef !== taskRef) return false
+      const updatedMs = Date.parse(p.updatedAt ?? '')
+      if (Number.isFinite(updatedMs) && nowMs - updatedMs >= STALE_LOCAL_PROPOSAL_TTL_MS) return false
+      if (
+        p.status === 'uploading'
+        && !this.transfers.isProposalUploading(instanceKey, p.proposalId)
+        && !this.workerMcp.isLocalProposalInFlight(instanceKey, p.proposalId)
+        && Number.isFinite(updatedMs)
+        && nowMs - updatedMs >= STALE_UPLOADING_PROPOSAL_IDLE_MS
+      ) {
+        return false
+      }
+      return true
+    })
+    const blockingOpUploadProposals = ops.filter(
       op => op.taskRef === taskRef && isPollableUploadApproval(op),
     )
-    const hasInProgressMachineOp = ops.some(
+    const blockingMachineOps = ops.filter(
       op => op.taskRef === taskRef
         && op.source === 'machine'
         && op.stopPolling === false
@@ -1223,12 +1281,15 @@ export class OpsWorkOrderController {
         && op.status !== 'succeeded'
         && op.status !== 'failed',
     )
-    if (hasActiveUploadProposal || hasPendingOpUploadProposal || hasInProgressMachineOp) {
+    if (blockingLocalProposals.length > 0 || blockingOpUploadProposals.length > 0 || blockingMachineOps.length > 0) {
       this.host.logger?.info(
-        '[ops-v11] Keeping claimed task %s@%d open on idle for %s (pending upload_proposal or in-progress machine op)',
+        '[ops-v11] Keeping claimed task %s@%d open on idle for %s (skipped_busy_wait: localProposals=[%s], opProposals=[%s], machineOps=[%s])',
         taskRef,
         taskRevision,
         instanceKey,
+        blockingLocalProposals.map(p => `${p.proposalId}:${p.status}`).join(','),
+        blockingOpUploadProposals.map(o => `${o.operationId}:${o.status}`).join(','),
+        blockingMachineOps.map(o => `${o.operationId}:${o.tool}:${o.status}`).join(','),
       )
       return 'skipped_busy_wait'
     }
@@ -1261,6 +1322,256 @@ export class OpsWorkOrderController {
     }
   }
 
+  /**
+   * Queries Center T (`mcpGetTask`) for a locally `claimed` task and mirrors authoritative non-claimed / terminal
+   * state (or 400/404/410/409 terminal conflicts) back into local lease & inbox state.
+   */
+  private async syncClaimedTaskFromCenterUnlocked(
+    instanceKey: string,
+    lease: PersistedWorkerLease,
+    signal?: AbortSignal,
+  ): Promise<{
+    lease: PersistedWorkerLease
+    healed: boolean
+    stillClaimedRemotely: boolean
+    remoteState?: string
+    transientError?: boolean
+  }> {
+    const prevActiveTaskRef = lease.activeTaskRef
+    const prevActiveTaskRev = lease.activeTaskRevision ?? 1
+    if (!prevActiveTaskRef || !lease.workerToken) {
+      return { lease, healed: false, stillClaimedRemotely: false }
+    }
+    try {
+      const prevInfo = await this.host.leases.clientForInstance(instanceKey).mcpGetTask(
+        lease.woId,
+        lease.runId,
+        { task_ref: prevActiveTaskRef, revision: prevActiveTaskRev },
+        signal,
+      )
+      const remoteState = String(prevInfo.state ?? '').trim().toLowerCase()
+      if (remoteState && remoteState !== 'claimed') {
+        const isRemoteDone = remoteState === 'done' || remoteState === 'completed' || remoteState === 'finished'
+        const isRemoteTerminalOther = remoteState === 'failed'
+          || remoteState === 'cancelled'
+          || remoteState === 'canceled'
+          || remoteState === 'expired'
+          || remoteState === 'absorbed'
+        const mappedLeaseState: NonNullable<PersistedWorkerLease['activeTaskState']> = remoteState === 'waiting_approval'
+          ? 'waiting_approval'
+          : isRemoteDone
+            ? 'done'
+            : remoteState === 'failed'
+              ? 'failed'
+              : 'idle'
+        const updated = this.host.leases.updateControlStateByKey(instanceKey, {
+          activeTaskState: mappedLeaseState,
+          ...(isRemoteDone || isRemoteTerminalOther
+            ? {
+              activeTaskRef: undefined,
+              activeTaskRevision: undefined,
+              pendingApprovalRequestId: undefined,
+              pendingApprovalTaskRef: undefined,
+            }
+            : {}),
+        }) ?? lease
+        if (isRemoteDone || isRemoteTerminalOther) {
+          this.workerMcp.updateInboxTask(
+            instanceKey,
+            prevActiveTaskRef,
+            prevActiveTaskRev,
+            {
+              state: isRemoteDone
+                ? 'done'
+                : remoteState === 'absorbed'
+                  ? 'absorbed'
+                  : remoteState === 'failed'
+                    ? 'failed'
+                    : 'expired',
+            },
+          )
+        }
+        this.staleClaimedSyncState.delete(`${instanceKey}|${prevActiveTaskRef}`)
+        this.host.logger?.info(
+          '[ops-v11] Healed stale local claimed task %s@%d on %s from Center T authoritative state=%s -> local=%s',
+          prevActiveTaskRef,
+          prevActiveTaskRev,
+          instanceKey,
+          remoteState,
+          mappedLeaseState,
+        )
+        return { lease: updated, healed: true, stillClaimedRemotely: false, remoteState }
+      }
+      return { lease, healed: false, stillClaimedRemotely: true, remoteState: remoteState || 'claimed' }
+    } catch (prevErr) {
+      if (
+        prevErr instanceof OpsApiError
+        && (
+          prevErr.status === 400
+          || prevErr.status === 404
+          || prevErr.status === 410
+          || (prevErr.status === 409 && (prevErr.code === 'version_conflict' || prevErr.code === 'stale_run' || prevErr.code === 'task_expired'))
+        )
+      ) {
+        const updated = this.host.leases.updateControlStateByKey(instanceKey, {
+          activeTaskState: 'idle',
+          activeTaskRef: undefined,
+          activeTaskRevision: undefined,
+          pendingApprovalRequestId: undefined,
+          pendingApprovalTaskRef: undefined,
+        }) ?? lease
+        this.workerMcp.updateInboxTask(instanceKey, prevActiveTaskRef, prevActiveTaskRev, { state: 'expired' })
+        this.staleClaimedSyncState.delete(`${instanceKey}|${prevActiveTaskRef}`)
+        this.host.logger?.info(
+          '[ops-v11] Cleared stale local claimed task %s@%d on %s after Center T returned HTTP %d (%s)',
+          prevActiveTaskRef,
+          prevActiveTaskRev,
+          instanceKey,
+          prevErr.status,
+          prevErr.code,
+        )
+        return { lease: updated, healed: true, stillClaimedRemotely: false, remoteState: `http_${prevErr.status}` }
+      }
+      this.host.logger?.warn(
+        '[ops-v11] Failed to probe stale local claimed task %s@%d on %s via mcpGetTask: %s',
+        prevActiveTaskRef,
+        prevActiveTaskRev,
+        instanceKey,
+        prevErr instanceof Error ? prevErr.message : String(prevErr),
+      )
+      return { lease, healed: false, stillClaimedRemotely: true, transientError: true }
+    }
+  }
+
+  /**
+   * Self-heals an idle Worker lease whose local `activeTaskState` is stuck on `'claimed'`:
+   * 1. Attempts local `reconcileIdleClaimedTaskUnlocked` first (sealing via `finishTask` if still claim-owned);
+   * 2. Falls back to throttled Center T `mcpGetTask` sync (with 25s heartbeat grace & 60s -> 300s backoff on errors)
+   *    so tasks silently closed by T's standby reconciler immediately converge locally.
+   */
+  async reconcileStaleClaimedTask(
+    instanceKey: string,
+    opts: { bypassGrace?: boolean; bypassThrottle?: boolean; queryCenterOnly?: boolean; signal?: AbortSignal } = {},
+  ): Promise<'not_applicable' | 'throttled' | 'healed_via_finish_task' | 'healed_via_get_task' | 'still_claimed_remotely' | 'transient_error'> {
+    return this.withInstanceLock(instanceKey, async () => {
+      const lease = this.host.leases.getByInstanceKey(instanceKey)
+      if (
+        !lease
+        || lease.workerRole !== 'worker'
+        || lease.status !== 'active'
+        || lease.adminOverrideStopped
+        || lease.removedFromOrder
+        || lease.protocolMode !== 'v1.1'
+        || !isLeaseBindingReady(lease)
+        || !lease.workerToken
+        || lease.activeTaskState !== 'claimed'
+        || !lease.activeTaskRef
+      ) {
+        return 'not_applicable'
+      }
+      if (lease.ticketId && this.host.isTurnRunning(lease.ticketId)) {
+        return 'not_applicable'
+      }
+
+      const nowMs = this.host.nowMs ? this.host.nowMs() : Date.now()
+      const taskRef = lease.activeTaskRef
+      if (!opts.bypassGrace) {
+        const updatedMs = Date.parse(lease.updatedAt ?? '')
+        if (Number.isFinite(updatedMs) && nowMs - updatedMs < STALE_CLAIMED_HEARTBEAT_GRACE_MS) {
+          return 'throttled'
+        }
+      }
+
+      const syncKey = `${instanceKey}|${taskRef}`
+      const prevThrottle = this.staleClaimedSyncState.get(syncKey)
+      if (!opts.bypassThrottle && prevThrottle && nowMs < prevThrottle.nextAllowedAtMs) {
+        return 'throttled'
+      }
+
+      if (!opts.queryCenterOnly) {
+        const localRes = await this.reconcileIdleClaimedTaskUnlocked(instanceKey, { signal: opts.signal })
+        if (localRes === 'finished_done' || localRes === 'finished_waiting_approval') {
+          this.staleClaimedSyncState.delete(syncKey)
+          return 'healed_via_finish_task'
+        }
+      }
+
+      const latest = this.host.leases.getByInstanceKey(instanceKey)
+      if (!latest || latest.activeTaskState !== 'claimed' || !latest.activeTaskRef) {
+        this.staleClaimedSyncState.delete(syncKey)
+        return 'healed_via_finish_task'
+      }
+      if (latest.ticketId && this.host.isTurnRunning(latest.ticketId)) {
+        return 'not_applicable'
+      }
+
+      const synced = await this.syncClaimedTaskFromCenterUnlocked(instanceKey, latest, opts.signal)
+      if (synced.healed) {
+        return 'healed_via_get_task'
+      }
+      if (synced.transientError) {
+        const fails = (prevThrottle?.consecutiveFails ?? 0) + 1
+        const backoffMs = Math.min(
+          STALE_CLAIMED_SYNC_MAX_BACKOFF_MS,
+          STALE_CLAIMED_SYNC_MIN_INTERVAL_MS * (2 ** Math.min(fails - 1, 3)),
+        )
+        this.recordStaleClaimedThrottle(syncKey, {
+          lastCheckedAtMs: nowMs,
+          consecutiveFails: fails,
+          nextAllowedAtMs: nowMs + backoffMs,
+        })
+        return 'transient_error'
+      }
+      this.recordStaleClaimedThrottle(syncKey, {
+        lastCheckedAtMs: nowMs,
+        consecutiveFails: 0,
+        nextAllowedAtMs: nowMs + STALE_CLAIMED_SYNC_MIN_INTERVAL_MS,
+      })
+      return 'still_claimed_remotely'
+    })
+  }
+
+  /**
+   * Immediate pre-check triggered before `workerPool.tryStartRoaming` on `roam.wake`:
+   * verifies any idle bound work-order lease belonging to `profileId` whose local `activeTaskState === 'claimed'`
+   * against Center T (read-only `mcpGetTask`, bounded by `signal`) so completed tasks never falsely return `worker_busy_on_order`,
+   * while tasks still genuinely `claimed` on T remain safely protected.
+   */
+  async reconcileStaleClaimedForProfile(profileId: string, signal?: AbortSignal): Promise<void> {
+    const cleanProfileId = String(profileId ?? '').trim()
+    if (!cleanProfileId) return
+    const profile = this.host.workerPool?.getProfile(cleanProfileId)
+    const activeLeases = this.host.leases.listActive(this.envScope()).filter(lease => {
+      if (lease.workerRole !== 'worker' || lease.status !== 'active') return false
+      if (lease.activeTaskState !== 'claimed' || !lease.activeTaskRef) return false
+      if (lease.ticketId && this.host.isTurnRunning(lease.ticketId)) return false
+      const pid = String(lease.poolWorkerId ?? '').trim()
+      if (pid === cleanProfileId) return true
+      if (profile?.currentInstanceKey && leaseKeyOf(lease) === profile.currentInstanceKey) return true
+      return false
+    })
+    for (const lease of activeLeases) {
+      await this.reconcileStaleClaimedTask(leaseKeyOf(lease), {
+        bypassGrace: true,
+        bypassThrottle: true,
+        queryCenterOnly: true,
+        signal,
+      }).catch(() => {})
+    }
+  }
+
+  private recordStaleClaimedThrottle(
+    syncKey: string,
+    state: { lastCheckedAtMs: number; consecutiveFails: number; nextAllowedAtMs: number },
+  ): void {
+    this.staleClaimedSyncState.set(syncKey, state)
+    while (this.staleClaimedSyncState.size > 256) {
+      const oldest = this.staleClaimedSyncState.keys().next().value
+      if (oldest === undefined) break
+      this.staleClaimedSyncState.delete(oldest)
+    }
+  }
+
   /** Keeps controller & MCP in-memory per-instance state synced when a placeholder/legacy key is re-indexed to a bound key. */
   private rekeyControllerState(oldKey: string, newKey: string): void {
     if (!oldKey || !newKey || oldKey === newKey) return
@@ -1275,6 +1586,14 @@ export class OpsWorkOrderController {
       if (k.startsWith(oldPrefix)) {
         this.deliveredMentionKeys.add(`${newKey}:${k.slice(oldPrefix.length)}`)
         this.deliveredMentionKeys.delete(k)
+      }
+    }
+    const oldSyncPrefix = `${oldKey}|`
+    for (const [k, v] of [...this.staleClaimedSyncState.entries()]) {
+      if (k.startsWith(oldSyncPrefix)) {
+        const nextK = `${newKey}|${k.slice(oldSyncPrefix.length)}`
+        if (!this.staleClaimedSyncState.has(nextK)) this.staleClaimedSyncState.set(nextK, v)
+        this.staleClaimedSyncState.delete(k)
       }
     }
     this.workerMcp.rekeyInstance(oldKey, newKey)
@@ -3590,20 +3909,25 @@ export class OpsWorkOrderController {
       if (lease.workerRole !== 'worker' || lease.status !== 'active' || !lease.runId || !lease.workerToken) continue
       const instKey = leaseKeyOf(lease)
       const running = Boolean(lease.ticketId && this.host.isTurnRunning(lease.ticketId))
-      const idleActivity = running && lease.ticketId
-        ? { activityState: 'working' as const, waitingFor: '', actionText: this.formatLiveSidebarAction(lease.ticketId) }
-        : resolveIdleHeartbeatActivity(lease.ticketId ? this.host.store.tickets.get(lease.ticketId) : undefined, lease)
+      // Self-heal stale local `activeTaskState === 'claimed'` when turn is idle before sending standby heartbeat & pool sync
+      if (!running && lease.activeTaskState === 'claimed' && lease.activeTaskRef) {
+        await this.reconcileStaleClaimedTask(instKey, { signal }).catch(() => 'transient_error')
+      }
+      const latestLease = this.host.leases.getByInstanceKey(instKey) ?? lease
+      const idleActivity = running && latestLease.ticketId
+        ? { activityState: 'working' as const, waitingFor: '', actionText: this.formatLiveSidebarAction(latestLease.ticketId) }
+        : resolveIdleHeartbeatActivity(latestLease.ticketId ? this.host.store.tickets.get(latestLease.ticketId) : undefined, latestLease)
       const ok = await this.sendHeartbeatByKey(
         instKey,
         idleActivity.actionText,
         'DSH-Worker',
-        lease.woId,
+        latestLease.woId,
         signal,
         { activityState: idleActivity.activityState, waitingFor: idleActivity.waitingFor },
       )
       if (ok) sent++
       if (running) {
-        await this.maybeSendDynamicProgressReply(lease, signal).catch(() => false)
+        await this.maybeSendDynamicProgressReply(latestLease, signal).catch(() => false)
       }
     }
     await this.flushAllPendingTokenUsage(signal).catch(() => {})
@@ -4706,65 +5030,9 @@ export class OpsWorkOrderController {
         } else {
           let stillClaimedRemotely = true
           if (!turnRunning && lease.workerToken) {
-            try {
-              const prevActiveTaskRef = lease.activeTaskRef!
-              const prevActiveTaskRev = lease.activeTaskRevision ?? 1
-              const prevInfo = await this.host.leases.clientForInstance(instanceKey).mcpGetTask(
-                lease.woId,
-                lease.runId,
-                { task_ref: prevActiveTaskRef, revision: prevActiveTaskRev },
-                signal,
-              )
-              const remoteState = String(prevInfo.state ?? '').trim().toLowerCase()
-              if (remoteState && remoteState !== 'claimed') {
-                stillClaimedRemotely = false
-                const isRemoteDone = remoteState === 'done' || remoteState === 'completed' || remoteState === 'finished'
-                const isRemoteTerminalOther = remoteState === 'failed' || remoteState === 'cancelled' || remoteState === 'canceled' || remoteState === 'expired' || remoteState === 'absorbed'
-                const mappedLeaseState = remoteState === 'waiting_approval'
-                  ? 'waiting_approval'
-                  : isRemoteDone
-                    ? 'done'
-                    : remoteState === 'failed'
-                      ? 'failed'
-                      : 'idle'
-                lease = this.host.leases.updateControlStateByKey(instanceKey, {
-                  activeTaskState: mappedLeaseState,
-                  ...(isRemoteDone || isRemoteTerminalOther
-                    ? {
-                      activeTaskRef: undefined,
-                      activeTaskRevision: undefined,
-                      pendingApprovalRequestId: undefined,
-                      pendingApprovalTaskRef: undefined,
-                    }
-                    : {}),
-                }) ?? lease
-                if (isRemoteDone || isRemoteTerminalOther) {
-                  this.workerMcp.updateInboxTask(
-                    instanceKey,
-                    prevActiveTaskRef,
-                    prevActiveTaskRev,
-                    { state: isRemoteDone ? 'done' : remoteState === 'absorbed' ? 'absorbed' : remoteState === 'failed' ? 'failed' : 'expired' },
-                  )
-                }
-              }
-            } catch (prevErr) {
-              if (
-                prevErr instanceof OpsApiError
-                && (
-                  prevErr.status === 400
-                  || prevErr.status === 404
-                  || prevErr.status === 410
-                  || (prevErr.status === 409 && (prevErr.code === 'version_conflict' || prevErr.code === 'stale_run' || prevErr.code === 'task_expired'))
-                )
-              ) {
-                stillClaimedRemotely = false
-                lease = this.host.leases.updateControlStateByKey(instanceKey, {
-                  activeTaskState: 'idle',
-                  activeTaskRef: undefined,
-                  activeTaskRevision: undefined,
-                }) ?? lease
-              }
-            }
+            const synced = await this.syncClaimedTaskFromCenterUnlocked(instanceKey, lease, signal)
+            lease = synced.lease
+            stillClaimedRemotely = synced.stillClaimedRemotely
           }
           if (stillClaimedRemotely) {
             if (!turnRunning) {
