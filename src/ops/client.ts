@@ -575,6 +575,29 @@ export interface ControlStateWorkerHold {
   [key: string]: unknown
 }
 
+export interface ControlEventSoftwareJob {
+  job_id?: string
+  action?: string
+  status?: string
+  previous_version?: string
+  target_version?: string
+  verified_version?: string
+  target_channel?: string
+  error_code?: string
+  error?: string
+  backup_dir?: string
+  stderr_tail?: string
+  target_machine_label?: string
+  target_machine_uuid?: string
+  target_dir?: string
+  confirmation_id?: string
+  allow_same_version?: boolean
+  allow_beta?: boolean
+  same_version_update?: boolean
+  duration_ms?: number
+  exit_code?: number
+}
+
 export interface ControlEventEnvelope {
   seqId: number
   event: string
@@ -609,6 +632,10 @@ export interface ControlEventEnvelope {
   controlOnly?: boolean
   wakeAllowed?: boolean
   reason?: string
+  /** Platform-wide `wakeup_guidance` forwarded by M -> T (CM-042). */
+  wakeupGuidance?: string
+  /** Async PyCCD software job completion payload for `trigger_reason === 'software_job_finished'` (CM-042). */
+  softwareJob?: ControlEventSoftwareJob
   machineAuth?: ControlEventMachineAuth
   previousHoldId?: string | null
   holdId?: string | null
@@ -1020,6 +1047,20 @@ export function extractControlEvent(frame: ParsedSseFrame): ControlEventEnvelope
     ? Boolean(inner.wake_allowed ?? payload.wake_allowed)
     : undefined
   const reason = String(inner.reason ?? payload.reason ?? '').trim() || undefined
+  const rawWakeupGuidance = inner.wakeup_guidance ?? payload.wakeup_guidance
+  const wakeupGuidance = typeof rawWakeupGuidance === 'string' && rawWakeupGuidance.trim()
+    ? rawWakeupGuidance.replace(/\r\n?/g, '\n').trim().slice(0, 1000)
+    : undefined
+  const rawSoftwareJob = (inner.software_job && typeof inner.software_job === 'object' && !Array.isArray(inner.software_job)
+    ? inner.software_job
+    : payload.software_job && typeof payload.software_job === 'object' && !Array.isArray(payload.software_job)
+      ? payload.software_job
+      : undefined) as Record<string, unknown> | undefined
+  const softwareJob: ControlEventSoftwareJob | undefined = rawSoftwareJob
+    ? Object.fromEntries(
+      Object.entries(rawSoftwareJob).filter(([k, v]) => k !== 'lease_token' && v !== undefined && v !== null),
+    ) as ControlEventSoftwareJob
+    : undefined
   const rawMachineAuth = (inner.machine_auth && typeof inner.machine_auth === 'object'
     ? inner.machine_auth
     : payload.machine_auth && typeof payload.machine_auth === 'object'
@@ -1102,6 +1143,8 @@ export function extractControlEvent(frame: ParsedSseFrame): ControlEventEnvelope
     ...(controlOnly !== undefined ? { controlOnly } : {}),
     ...(wakeAllowed !== undefined ? { wakeAllowed } : {}),
     ...(reason ? { reason } : {}),
+    ...(wakeupGuidance ? { wakeupGuidance } : {}),
+    ...(softwareJob ? { softwareJob } : {}),
     ...(machineAuth ? { machineAuth } : {}),
     ...(previousHoldId !== undefined ? { previousHoldId } : {}),
     ...(holdId !== undefined ? { holdId } : {}),

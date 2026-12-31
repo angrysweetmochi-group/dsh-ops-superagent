@@ -48,9 +48,17 @@ import {
   type InternalBindingStatus,
   type WorkerLeaseManager,
 } from '../ops/leases.ts'
-import { isPollableUploadApproval, parseGrantSnapshot, parseHoldObject, WorkerMcpSessionManager } from '../ops/worker-mcp.ts'
+import {
+  DEFAULT_WORKER_WAKEUP_GUIDANCE,
+  extractSoftwareJobMeta,
+  isPollableUploadApproval,
+  parseGrantSnapshot,
+  parseHoldObject,
+  sanitizeWakeupGuidance,
+  WorkerMcpSessionManager,
+} from '../ops/worker-mcp.ts'
 import { WorkerTransferManager } from '../ops/transfers.ts'
-import type { DshLiveStreamService } from '../ops/live-stream.ts'
+import { redactLiveStreamText, type DshLiveStreamService } from '../ops/live-stream.ts'
 import type { RoamCancelPayload, RoamRemindPayload, RoamRunner, RoamWakePayload } from '../ops/roam.ts'
 import { poolWorkerIdOfSession, poolWorkerSessionId, type SpawnIdleWorkerResult, type WorkerPoolManager } from '../ops/worker-pool.ts'
 import {
@@ -254,6 +262,12 @@ export function describeWorkerToolActivityPlain(
     if (innerTool === 'ops_ai_schedules_list') return { label: '查看本工单定时提醒任务', stage: 'working' }
     if (innerTool === 'ops_ai_schedule_create' || innerTool === 'ops_ai_schedule_update') return { label: '设置或更新本工单定时提醒任务', stage: 'working' }
     if (innerTool === 'ops_ai_schedule_delete') return { label: '清理本工单定时提醒任务', stage: 'working' }
+    if (innerTool === 'software.deploy' || innerTool === 'software.update' || innerTool === 'software.rollback' || innerTool === 'ops_software_request_confirm') {
+      return { label: '提交或核查目标机台 PyCCD 软件部署/更新任务', stage: 'waiting_tool' }
+    }
+    if (innerTool.startsWith('software.')) {
+      return { label: '查询目标机台软件版本与更新目录', stage: 'working' }
+    }
     if (innerTool === 'browser.capture') return { label: '采集目标机台网页截图', stage: 'waiting_tool' }
     if (innerTool.startsWith('browser.')) return { label: '通过目标机台无头浏览器核查网页', stage: 'waiting_tool' }
     if (innerTool === 'cua.start') return { label: '等待目标机台现场确认高级桌面协助', stage: 'waiting_tool' }
@@ -306,6 +320,14 @@ export function describeWorkerToolActivityPlain(
   return { label: '继续核查当前问题', stage: 'working' }
 }
 
+interface PendingSteerAckState {
+  taskRef: string
+  absorbedCount: number
+  steeredAtMs: number
+  bufferedText: string
+  forwarded: boolean
+}
+
 interface ActiveTurnProgressState {
   startedAtMs: number
   lastChatSpokenAtMs: number
@@ -319,6 +341,104 @@ interface ActiveTurnProgressState {
   recentLabels: string[]
   retryCount: number
   inFlightAutoReply: boolean
+  pendingSteerAck?: PendingSteerAckState
+}
+
+/**
+ * Sanitizes assistant text before host-level fallback forwarding after an unacknowledged mid-turn `steer` (CM-042):
+ * strictly excludes thinking/reasoning/internal tags, redacts credentials/tokens/base64, and skips raw JSON or empty fragments.
+ */
+export function sanitizeSteerFallbackText(raw: string, maxChars = 600): string {
+  if (typeof raw !== 'string' || !raw.trim()) return ''
+  let text = raw
+    .replace(/\r\n?/g, '\n')
+    .replace(/<(?:think|thinking|thought|analysis|internal|reasoning|tool_call|function_call)\b[^>]*>[\s\S]*?<\/(?:think|thinking|thought|analysis|internal|reasoning|tool_call|function_call)>/gi, '')
+    .replace(/<(?:think|thinking|thought|analysis|internal|reasoning|tool_call|function_call)\b[^>]*>[\s\S]*$/gi, '')
+    .replace(/^\[SCENE_SWITCH:[^\]]*\]\s*/gim, '')
+    .replace(/^\[(?:收到\s*@\s*触发|software_job_finished)[^\]]*\]\s*/gim, '')
+    .trim()
+  if (!text) return ''
+  // Reject pure fenced code blocks or raw JSON object/array dumps (internal artifacts, not user-facing reply)
+  if (/^```[\s\S]*```$/.test(text)) return ''
+  if ((text.startsWith('{') && text.endsWith('}')) || (text.startsWith('[') && text.endsWith(']'))) {
+    try {
+      JSON.parse(text)
+      return ''
+    } catch { /* Not valid JSON — keep natural text. */ }
+  }
+  text = redactLiveStreamText(text)
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim()
+  if (text.length < 2) return ''
+  if (/^[\s\p{P}\p{S}]+$/u.test(text)) return ''
+  if (text.length > maxChars) {
+    text = `${text.slice(0, Math.max(1, maxChars - 1)).trimEnd()}…`
+  }
+  return text
+}
+
+const DIRECT_MENTION_WAKEUP_REASONS = new Set(['', 'direct_mention', 'mention', 'mention_only', 'worker_dispatch'])
+
+function formatWakeupGuidanceBlock(rawGuidance: unknown, fallbackToDefault: boolean): string | undefined {
+  const sanitized = sanitizeWakeupGuidance(rawGuidance)
+  const effective = sanitized ?? (fallbackToDefault ? DEFAULT_WORKER_WAKEUP_GUIDANCE : undefined)
+  if (!effective) return undefined
+  if (effective.includes('ops_reply_progress')) return effective
+  return `${effective}\n（云端 Worker 请第一步调用非终态工具 ops_reply_progress（或 ops_post_message）向工单发送简短「已收到，正在处理/排查…」与后续阶段进展，不会提前结束当前任务。）`
+}
+
+function buildSoftwareJobFinishedPrompt(opts: {
+  woId: string
+  softwareJob?: Record<string, unknown>
+  fallbackText?: string
+}): string {
+  const sj = opts.softwareJob ?? {}
+  const jobId = String(sj.job_id ?? '').trim()
+  const action = String(sj.action ?? '').trim().toLowerCase()
+  const actionCn = action === 'deploy' ? '部署' : action === 'update' ? '更新' : action === 'rollback' ? '回滚' : '软件变更'
+  const status = String(sj.status ?? '').trim().toLowerCase() || 'unknown'
+  const prevVer = String(sj.previous_version ?? '').trim() || '未安装/未知'
+  const targetVer = String(sj.target_version ?? '').trim() || '目标版本'
+  const verifiedVer = String(sj.verified_version ?? '').trim()
+  const channel = String(sj.target_channel ?? '').trim().toLowerCase()
+  const machineLabel = String(sj.target_machine_label ?? '').trim()
+  const machineUuid = String(sj.target_machine_uuid ?? '').trim()
+  const backupDir = String(sj.backup_dir ?? '').trim()
+  const errorCode = String(sj.error_code ?? '').trim()
+  const errorMsg = String(sj.error ?? '').trim()
+  const stderrTail = String(sj.stderr_tail ?? '').trim()
+  const durationMs = typeof sj.duration_ms === 'number' && Number.isFinite(sj.duration_ms) ? Math.trunc(sj.duration_ms) : undefined
+  const exitCode = typeof sj.exit_code === 'number' && Number.isFinite(sj.exit_code) ? Math.trunc(sj.exit_code) : undefined
+  const succeeded = status === 'succeeded' || status === 'completed'
+
+  const lines: string[] = [
+    `[software_job_finished] 工单 ${opts.woId} 关联机台的 PyCCD 后台${actionCn}任务已结束：`,
+    `- job_id：${jobId || '（未提供）'}`,
+    `- action / status：${action || 'software'} / ${status}`,
+    ...(machineLabel || machineUuid ? [`- 目标机台：${[machineLabel, machineUuid ? `(${machineUuid})` : ''].filter(Boolean).join(' ')}`] : []),
+    `- 版本变更：${prevVer} -> ${targetVer}${channel ? `（channel=${channel}）` : ''}`,
+    ...(verifiedVer ? [`- 已核验版本（verified_version）：${verifiedVer}`] : []),
+    ...(durationMs !== undefined ? [`- 耗时：${(durationMs / 1000).toFixed(1)}s`] : []),
+    ...(exitCode !== undefined ? [`- 退出码（exit_code）：${exitCode}`] : []),
+    ...(backupDir ? [`- 备份目录（backup_dir）：${backupDir}`] : []),
+    ...(errorCode ? [`- 错误码（error_code）：${errorCode}`] : []),
+    ...(errorMsg ? [`- 错误信息（error）：${redactLiveStreamText(errorMsg)}`] : []),
+  ]
+  if (stderrTail) {
+    const cleanTail = redactLiveStreamText(stderrTail)
+    const clipped = cleanTail.length > 1500 ? `${cleanTail.slice(-1500)}` : cleanTail
+    lines.push(`- stderr_tail：\n\`\`\`text\n${clipped}\n\`\`\``)
+  }
+  if (!jobId && opts.fallbackText) {
+    lines.push(opts.fallbackText)
+  }
+  lines.push(
+    succeeded
+      ? '【收尾要求】后台软件任务已结束，请按需核验目标机台当前运行版本与服务状态，使用 ops_post_message 向工单清晰汇报最终结果后调用 ops_finish_task(outcome="done")。'
+      : '【收尾要求】后台软件任务未成功，请结合上述 error_code / error / stderr_tail 定位失败原因，在工单用 ops_post_message 清晰说明原因与后续处理/回滚建议后调用 ops_finish_task(outcome="done")。',
+  )
+  return lines.join('\n')
 }
 
 /** Client-side defense matching `ops-api/v3_db.py:is_platform_bug_order_row`. */
@@ -333,10 +453,18 @@ function buildInitialIntakePrompt(woId: string, title: string): string {
   return `已接入工单 ${woId}（${title}）。请先轻量调用 ops_get_work_order(after_seq=0) 阅读标题、描述、已有对话与共享区文件清单（默认不要下载大文件、不要主动调用机台工具、不要做长篇全量分析）。若工单未给出明确可执行指令或缺少现场关键信息，请用 ops_post_message 发一条简短回复，向发起人/工程师提出 1~3 个澄清问题并提示「需要我协助请在回复中 @我」，然后立刻调用 orchestrator_report(state="waiting") 进入待命休眠。`
 }
 
-function buildMentionTriggerPrompt(senderName: string, senderType: string, seq: number, text: string): string {
+function buildMentionTriggerPrompt(
+  senderName: string,
+  senderType: string,
+  seq: number,
+  text: string,
+  wakeupGuidance?: string,
+): string {
+  const guidanceBlock = formatWakeupGuidanceBlock(wakeupGuidance, true)
   return [
     `[收到 @ 触发 | 发送人：${senderName}(${senderType || 'human'}) | seq=${seq}]`,
     text,
+    ...(guidanceBlock ? ['', guidanceBlock] : []),
     '（提示：休眠期间工单内可能已有新的普通对话或共享区文件，请先调用 ops_get_work_order(after_seq=0) 查看最新完整对话历史与共享区文件清单，按需用 ops_download_file 取件后再答复。）',
   ].join('\n')
 }
@@ -390,7 +518,7 @@ function isFallbackTextMention(
   return false
 }
 
-function buildStructuredTaskPrompt(opts: {
+export function buildStructuredTaskPrompt(opts: {
   woId: string
   taskRef: string
   taskRevision: number
@@ -399,6 +527,8 @@ function buildStructuredTaskPrompt(opts: {
   sourceRequestId?: string
   triggerMessageId?: string
   machineAuth?: Record<string, unknown>
+  wakeupGuidance?: string
+  softwareJob?: Record<string, unknown>
   senderName?: string
   senderType?: string
   text?: string
@@ -411,6 +541,23 @@ function buildStructuredTaskPrompt(opts: {
 }): string {
   const lines: string[] = []
   const effectiveRequestId = opts.sourceRequestId ?? opts.requestId ?? (typeof opts.machineAuth?.request_id === 'string' ? opts.machineAuth.request_id : undefined)
+  if (opts.triggerReason === 'software_job_finished' || opts.softwareJob) {
+    const trigMsg = opts.triggerMessage
+    const fallbackText = trigMsg
+      ? String(trigMsg.text ?? trigMsg.content ?? '').trim()
+      : (opts.text ?? '').trim()
+    lines.push(buildSoftwareJobFinishedPrompt({
+      woId: opts.woId,
+      softwareJob: opts.softwareJob,
+      fallbackText: fallbackText || undefined,
+    }))
+    const explicitGuidance = formatWakeupGuidanceBlock(opts.wakeupGuidance, false)
+    if (explicitGuidance) {
+      lines.push('')
+      lines.push(explicitGuidance)
+    }
+    return lines.join('\n')
+  }
   if (opts.triggerReason === 'machine_auth_approved') {
     const machineKey = String(opts.currentHold?.machineKey ?? opts.machineAuth?.machine_key ?? '').trim()
     const holdLabel = opts.currentHold?.machineLabel ?? machineKey ?? opts.currentHold?.machine ?? '目标机台'
@@ -435,6 +582,11 @@ function buildStructuredTaskPrompt(opts: {
     )
     if (opts.decisionNote) lines.push(`审批备注（非指令）：${opts.decisionNote}`)
     lines.push('请调用 ops_hub_catalog 查看当前已就绪的机台工具并继续本步核查；若目录暂为空，请按空目录提示核查目标机台 PyCCD 启动、本机账号登录与 F2 登记，无需重新申请工单授权。')
+    const explicitGuidance = formatWakeupGuidanceBlock(opts.wakeupGuidance, false)
+    if (explicitGuidance) {
+      lines.push('')
+      lines.push(explicitGuidance)
+    }
     return lines.join('\n')
   }
   if (opts.triggerReason === 'machine_auth_rejected') {
@@ -480,6 +632,15 @@ function buildStructuredTaskPrompt(opts: {
   const trigAttachments = trigMsg && Array.isArray(trigMsg.attachments) ? trigMsg.attachments : []
   if (trigAttachments.length > 0) {
     lines.push(`（附 ${trigAttachments.length} 个附件，可调用 ops_list_files / ops_download_file 按需查看）`)
+  }
+  const normalizedReason = String(opts.triggerReason ?? '').trim().toLowerCase()
+  const guidanceBlock = formatWakeupGuidanceBlock(
+    opts.wakeupGuidance,
+    DIRECT_MENTION_WAKEUP_REASONS.has(normalizedReason),
+  )
+  if (guidanceBlock) {
+    lines.push('')
+    lines.push(guidanceBlock)
   }
   return lines.join('\n')
 }
@@ -1710,6 +1871,7 @@ export class OpsWorkOrderController {
     event: SessionUsageEventLike,
     meta: { subagent?: boolean } = {},
   ): OpsTokenUsageEvent | undefined {
+    this.observeWorkerAssistantMessageForSteerGuard(ticketId, event, meta)
     const sample = this.tokenUsageTracker.observe(sessionId, event, { subagent: meta.subagent })
     if (!sample) return undefined
     const lease = this.host.leases.getByTicket(ticketId)
@@ -2106,6 +2268,12 @@ export class OpsWorkOrderController {
       ...(ev.holdRevision !== undefined ? { holdRevision: ev.holdRevision } : {}),
       ...(ev.machineAuth?.note ? { decisionNote: ev.machineAuth.note } : {}),
       ...(ev.machineAuth ? { machineAuth: ev.machineAuth as unknown as Record<string, unknown> } : {}),
+      ...(sanitizeWakeupGuidance(ev.wakeupGuidance ?? ev.data.wakeup_guidance)
+        ? { wakeupGuidance: sanitizeWakeupGuidance(ev.wakeupGuidance ?? ev.data.wakeup_guidance) }
+        : {}),
+      ...(extractSoftwareJobMeta(ev.softwareJob ?? ev.data.software_job)
+        ? { softwareJob: extractSoftwareJobMeta(ev.softwareJob ?? ev.data.software_job) }
+        : {}),
       ...(senderId ? { senderId } : {}),
       ...(ev.data.sender_name ? { senderName: String(ev.data.sender_name) } : {}),
       ...(ev.data.sender_type ? { senderType: String(ev.data.sender_type) } : {}),
@@ -2220,6 +2388,8 @@ export class OpsWorkOrderController {
                 : {}),
               holdId: item.holdId,
               holdRevision: item.holdRevision,
+              ...(item.wakeupGuidance ? { wakeupGuidance: item.wakeupGuidance } : {}),
+              ...(item.softwareJob ? { softwareJob: item.softwareJob } : {}),
               data: {
                 work_order_id: item.workOrderId,
                 ...(item.senderId ? { sender_id: item.senderId } : {}),
@@ -2229,6 +2399,8 @@ export class OpsWorkOrderController {
                 ...(item.seq ? { seq: item.seq } : {}),
                 ...(item.triggerMessageId ? { message_id: item.triggerMessageId } : {}),
                 ...(item.createdAt ? { created_at: item.createdAt } : {}),
+                ...(item.wakeupGuidance ? { wakeup_guidance: item.wakeupGuidance } : {}),
+                ...(item.softwareJob ? { software_job: item.softwareJob } : {}),
               },
             }, { deferProcess: true, signal })
           })
@@ -3180,6 +3352,8 @@ export class OpsWorkOrderController {
             : {}),
           ...(holdId !== undefined ? { holdId } : {}),
           ...(holdRev !== undefined ? { holdRevision: holdRev } : {}),
+          ...(sanitizeWakeupGuidance(row.wakeup_guidance) ? { wakeupGuidance: sanitizeWakeupGuidance(row.wakeup_guidance) } : {}),
+          ...(extractSoftwareJobMeta(row.software_job) ? { softwareJob: extractSoftwareJobMeta(row.software_job) } : {}),
           data: row,
         }
 
@@ -3749,6 +3923,10 @@ export class OpsWorkOrderController {
       return
     }
     if (eventType === 'turn/end') {
+      const existing = this.turnProgress.get(ticketId)
+      if (existing?.pendingSteerAck && !existing.pendingSteerAck.forwarded && existing.pendingSteerAck.bufferedText) {
+        void this.flushPendingSteerFallbackReply(ticketId, existing.pendingSteerAck)
+      }
       this.turnProgress.delete(ticketId)
       return
     }
@@ -3773,7 +3951,11 @@ export class OpsWorkOrderController {
     state.lastActivityAtMs = nowMs
     const lower = String(toolName ?? '').trim().toLowerCase()
     if (lower === 'ops_post_message' || lower === 'ops_reply_progress') {
+      state.pendingSteerAck = undefined
       return
+    }
+    if (state.pendingSteerAck && !state.pendingSteerAck.forwarded && state.pendingSteerAck.bufferedText) {
+      void this.flushPendingSteerFallbackReply(ticketId)
     }
     const activity = describeWorkerToolActivityPlain(toolName, args)
     if (!activity) return
@@ -3796,6 +3978,120 @@ export class OpsWorkOrderController {
     const state = this.ensureTurnProgress(ticketId, nowMs)
     state.lastChatSpokenAtMs = nowMs
     state.lastActivityAtMs = nowMs
+    state.pendingSteerAck = undefined
+  }
+
+  /**
+   * Anti-STCP-only-reply guard for mid-turn `steer` (CM-042, aligned with AG `05-g-jrs-dsh`):
+   * If the model responds to an absorbed mid-turn `@` supplement with user-facing natural text (no thinking/CoT)
+   * and proceeds straight into another tool call without invoking `ops_reply_progress` / `ops_post_message`,
+   * safely sanitize and forward that text to work-order chat via non-terminal `ops_reply_progress`.
+   */
+  private observeWorkerAssistantMessageForSteerGuard(
+    ticketId: string,
+    event: SessionUsageEventLike,
+    meta: { subagent?: boolean } = {},
+  ): void {
+    if (meta.subagent || event.type !== 'assistant/message') return
+    const state = this.turnProgress.get(ticketId)
+    const pending = state?.pendingSteerAck
+    if (!pending || pending.forwarded) return
+    const data = event.data && typeof event.data === 'object' && !Array.isArray(event.data)
+      ? (event.data as Record<string, unknown>)
+      : undefined
+    if (!data) return
+    const msg = data.message && typeof data.message === 'object' && !Array.isArray(data.message)
+      ? (data.message as Record<string, unknown>)
+      : data
+    const content = Array.isArray(msg.content) ? (msg.content as Array<Record<string, unknown>>) : []
+    const textChunks: string[] = []
+    let callsChatTool = false
+    let callsOtherTool = false
+    for (const block of content) {
+      if (!block || typeof block !== 'object') continue
+      const bType = String(block.type ?? '').trim().toLowerCase()
+      if (bType === 'tool_call' || bType === 'tool-call' || bType === 'tool_use' || bType === 'toolcall') {
+        const tName = String(block.name ?? block.toolName ?? block.tool_name ?? '').trim().toLowerCase()
+        if (tName === 'ops_reply_progress' || tName === 'ops_post_message') {
+          callsChatTool = true
+        } else if (tName) {
+          callsOtherTool = true
+        }
+        continue
+      }
+      // Strictly ONLY `type === 'text'` blocks (NEVER `reasoning` / `thinking`)!
+      if (bType === 'text' && typeof block.text === 'string' && block.text.trim()) {
+        textChunks.push(block.text)
+      }
+    }
+    if (callsChatTool) {
+      state.pendingSteerAck = undefined
+      return
+    }
+    const sanitized = sanitizeSteerFallbackText(textChunks.join('\n'))
+    if (!sanitized) return
+    pending.bufferedText = sanitized
+    if (callsOtherTool) {
+      void this.flushPendingSteerFallbackReply(ticketId)
+    }
+  }
+
+  /** Forwards buffered sanitized mid-turn steer acknowledgement text via non-terminal `ops_reply_progress` (at most once per absorbed steer). */
+  async flushPendingSteerFallbackReply(
+    ticketId: string,
+    explicitPending?: PendingSteerAckState,
+    signal?: AbortSignal,
+  ): Promise<boolean> {
+    const state = this.turnProgress.get(ticketId)
+    const pending = explicitPending ?? state?.pendingSteerAck
+    if (!pending || pending.forwarded || !pending.bufferedText) return false
+    pending.forwarded = true
+    if (state && state.pendingSteerAck === pending) {
+      state.pendingSteerAck = undefined
+    }
+    const lease = this.host.leases.getByTicket(ticketId)
+    if (
+      !lease
+      || lease.workerRole !== 'worker'
+      || lease.status !== 'active'
+      || !lease.workerToken
+      || lease.adminOverrideStopped
+      || lease.removedFromOrder
+    ) {
+      return false
+    }
+    const instKey = leaseKeyOf(lease)
+    const safeTaskSlug = pending.taskRef.replace(/[^A-Za-z0-9._:-]/g, '_').slice(0, 96)
+    const reqId = `prply_steer_fb_${safeTaskSlug}`.slice(0, 128)
+    try {
+      const res = await this.host.leases.clientForInstance(instKey).replyProgress(
+        lease.woId,
+        {
+          message: pending.bufferedText,
+          stage: 'working',
+          request_id: reqId,
+        },
+        signal,
+      )
+      if (res && res.ok === true && res.chat_posted !== false) {
+        const nowMs = this.nowTimestampMs()
+        const liveState = this.turnProgress.get(ticketId)
+        if (liveState) {
+          liveState.lastChatSpokenAtMs = nowMs
+          liveState.lastActivityAtMs = nowMs
+        }
+        return true
+      }
+      return false
+    } catch (err) {
+      this.host.logger?.warn?.(
+        '[ops-v11] Mid-turn steer fallback reply_progress failed for %s (%s): %s',
+        lease.woId,
+        pending.taskRef,
+        err instanceof Error ? err.message : String(err),
+      )
+      return false
+    }
   }
 
   /** Formats a live plain-language sidebar status text reflecting what the running Worker is doing right now. */
@@ -4633,7 +4929,10 @@ export class OpsWorkOrderController {
     const woId = lease.woId
     const taskRef = ev.taskRef || String(ev.data.task_ref ?? '').trim()
     const taskRev = ev.taskRevision ?? (Number(ev.data.revision ?? ev.data.task_revision ?? 1) || 1)
-    const triggerReason = (ev.triggerReason || String(ev.data.trigger_reason ?? 'direct_mention')).trim()
+    const triggerReason = (
+      ev.triggerReason
+      || String(ev.data.trigger_reason ?? (ev.event === 'software_job_finished' ? 'software_job_finished' : 'direct_mention'))
+    ).trim()
     const eventId = ev.eventId || String(ev.data.event_id ?? (ev.seqId > 0 ? `sse:${ev.seqId}` : `task:${taskRef}:${taskRev}`))
 
     if (!taskRef) return false
@@ -4681,6 +4980,8 @@ export class OpsWorkOrderController {
     const text = String(ev.data.text ?? ev.data.content ?? '').trim() || undefined
     const seq = Number(ev.data.seq ?? 0)
     const createdAt = ev.createdAt || String(ev.data.created_at ?? '').trim() || undefined
+    const wakeupGuidance = sanitizeWakeupGuidance(ev.wakeupGuidance ?? ev.data.wakeup_guidance)
+    const softwareJob = extractSoftwareJobMeta(ev.softwareJob ?? ev.data.software_job)
 
     // 1. Step 5: ALWAYS durably persist into local task inbox & dedup BEFORE channel cursor advances
     //    (including while paused or busy — waiting without starting model!)
@@ -4703,6 +5004,8 @@ export class OpsWorkOrderController {
       holdRevision: ev.holdRevision,
       decisionNote: ev.machineAuth?.note,
       machineAuth: ev.machineAuth ? (ev.machineAuth as unknown as Record<string, unknown>) : undefined,
+      ...(wakeupGuidance ? { wakeupGuidance } : {}),
+      ...(softwareJob ? { softwareJob } : {}),
       senderId,
       senderName,
       senderType,
@@ -4904,6 +5207,19 @@ export class OpsWorkOrderController {
                 this.host.engine.deliverDirect(lease.ticketId, fallbackTrig, 'direct_mention')
               }
 
+              // Arm anti-STCP-only-reply guard so if the model outputs natural-language ack text and immediately
+              // invokes another tool without calling `ops_reply_progress`, the host safely forwards sanitized text!
+              const steerState = this.ensureTurnProgress(lease.ticketId, this.nowTimestampMs())
+              if (steerState.pendingSteerAck && !steerState.pendingSteerAck.forwarded && steerState.pendingSteerAck.bufferedText) {
+                void this.flushPendingSteerFallbackReply(lease.ticketId, steerState.pendingSteerAck, signal)
+              }
+              steerState.pendingSteerAck = {
+                taskRef: item.taskRef,
+                absorbedCount: absorbedCount ?? 1,
+                steeredAtMs: this.nowTimestampMs(),
+                bufferedText: '',
+                forwarded: false,
+              }
               if (item.seq && item.seq > this.lastSeqOf(instanceKey, lease.woId)) {
                 this.setLastSeq(instanceKey, lease.woId, item.seq)
               }
@@ -5105,6 +5421,8 @@ export class OpsWorkOrderController {
           triggerReason: item.triggerReason,
           triggerMessageId: item.triggerMessageId,
           triggerSeq: item.seq,
+          ...(item.wakeupGuidance ? { wakeupGuidance: item.wakeupGuidance } : {}),
+          ...(item.softwareJob ? { softwareJob: item.softwareJob } : {}),
           forceRefreshCatalog: item.triggerReason === 'machine_auth_approved',
           signal,
         })
@@ -5245,6 +5563,8 @@ export class OpsWorkOrderController {
         sourceRequestId: begun.sourceRequestId ?? item.sourceRequestId,
         triggerMessageId: begun.triggerMessageId ?? item.triggerMessageId,
         machineAuth: begun.machineAuth ?? item.machineAuth,
+        wakeupGuidance: begun.wakeupGuidance ?? item.wakeupGuidance,
+        softwareJob: begun.softwareJob ?? item.softwareJob,
         senderName: item.senderName,
         senderType: item.senderType,
         text: item.text,
@@ -5537,7 +5857,7 @@ export class OpsWorkOrderController {
       return
     }
 
-    if (eventName === 'agent.mentioned') {
+    if (eventName === 'agent.mentioned' || eventName === 'software_job_finished') {
       const targetLease = this.resolveTargetLease(ev)
       if (!targetLease || !targetLease.ticketId) {
         // P0-02 / 21-01: If a structured Center task arrives BEFORE workspace/Ticket creation finishes, buffer it durably
@@ -5627,7 +5947,7 @@ export class OpsWorkOrderController {
           woId,
           senderId || senderName,
           true,
-          buildMentionTriggerPrompt(senderName, senderType, Number.isFinite(seq) ? seq : 0, text),
+          buildMentionTriggerPrompt(senderName, senderType, Number.isFinite(seq) ? seq : 0, text, ev.wakeupGuidance ?? (typeof ev.data.wakeup_guidance === 'string' ? ev.data.wakeup_guidance : undefined)),
           String(ev.data.created_at ?? new Date().toISOString()),
           {
             seq: Number.isFinite(seq) ? seq : 0,

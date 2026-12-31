@@ -1151,19 +1151,24 @@ export function opsWorkerTools(host: OpsWorkerToolsHost, ticket: Ticket): Tool[]
 
     tool({
       name: 'ops_reply_progress',
-      description: '轮次执行中向工单对话流发送大白话进度回复并同步刷新心跳与侧边栏进度条（严格非终态，不会结束当前任务或关闭 run，不能替代 ops_finish_task；服务端内置 60 秒软节流与 5 分钟同文去重，返回 throttled=true 时只需继续执行任务，切勿报错、重试刷屏或切回 waiting）。适用于预计耗时超过 2~3 分钟的操作前、阶段里程碑/卡点发现时，或连续执行超过 3~5 分钟未向工单发言时。message 正文同样支持写入 [表情:名称] 发送平台图片/GIF 表情包（勿包反引号）。',
+      description: '轮次执行中向工单对话流发送大白话进度回复并同步刷新心跳与侧边栏进度条（严格非终态，不会结束当前任务或关闭 run，不能替代 ops_finish_task；服务端内置 60 秒软节流与 5 分钟同文去重，返回 throttled=true 时只需继续执行任务，切勿报错、重试刷屏或切回 waiting）。【首步必用】凡预计耗时超过 10 秒的任务（查大文件/下载分析包/多步排查/跨机台工具调用等），第一步必须先调本工具简短回复一句「已收到，正在处理/排查…」，再开始后续工具调用；中途达成阶段里程碑、遇到卡点或收到工程师中途补充指令时也应立即调本工具同步。正文支持写入 [表情:名称] 发送平台图片/GIF 表情包（勿包反引号）。',
       schema: z.object({
-        message: z.string().trim().min(1).max(2000).describe('向工单对话流发送的进度说明（1~2000 字符；面向现场操作员默认用通俗大白话说明正在做什么/发现什么/卡在哪里）'),
+        message: z.string().trim().min(1).max(2000).optional().describe('向工单对话流发送的进度说明（1~2000 字符；面向现场操作员默认用通俗大白话说明正在做什么/发现什么/卡在哪里；也兼容 text 别名）'),
+        text: z.string().trim().min(1).max(2000).optional().describe('message 的兼容别名（与 message 二选一非空即可）'),
         stage: z.enum(['working', 'waiting_tool', 'waiting_approval', 'retrying', 'blocked']).optional().describe('可选阶段标签（默认 working；非 working 时服务端自动加简洁标签）'),
         step: z.number().int().min(0).max(1000).optional().describe('可选当前步数（0~1000 整数）'),
         total: z.number().int().min(1).max(1000).optional().describe('可选总步数（1~1000 整数）'),
         next_step: z.string().trim().max(400).optional().describe('可选下一步计划（≤400 字符，非空时自动追加在消息末尾）'),
         request_id: z.string().trim().min(1).max(128).optional().describe('可选幂等请求 ID（≤128 字符，重试时沿用原号防重发）'),
-      }).strict(),
+      }).strict().refine(
+        val => Boolean((val.message && val.message.trim()) || (val.text && val.text.trim())),
+        { message: 'message 或 text 至少须提供一项非空进度说明' },
+      ),
       execute: async (args, signal) => {
         const lease = requireLease(host, ticketId, woId)
         assertActiveWorkRun(lease, '发送轮次内进度回复')
         const instKey = leaseKeyOf(lease)
+        const normalizedMessage = (args.message ?? args.text ?? '').trim()
         const payload: {
           message: string
           stage?: 'working' | 'waiting_tool' | 'waiting_approval' | 'retrying' | 'blocked'
@@ -1172,7 +1177,7 @@ export function opsWorkerTools(host: OpsWorkerToolsHost, ticket: Ticket): Tool[]
           next_step?: string
           request_id?: string
         } = {
-          message: args.message,
+          message: normalizedMessage,
           ...(args.stage !== undefined ? { stage: args.stage } : {}),
           ...(args.step !== undefined ? { step: args.step } : {}),
           ...(args.total !== undefined ? { total: args.total } : {}),
@@ -1188,7 +1193,11 @@ export function opsWorkerTools(host: OpsWorkerToolsHost, ticket: Ticket): Tool[]
             }
             if (host.workerMcp.hasOrderCatalogTool(instKey, 'ops_reply_progress')) {
               res = await host.workerMcp.executeOrderAlias(instKey, 'ops_reply_progress', payload, signal) as Record<string, unknown>
-              if (res?.chat_posted !== false) host.onWorkerChatSpoken?.(ticketId, 'reply_progress')
+              const innerResult = res?.result && typeof res.result === 'object' && !Array.isArray(res.result)
+                ? (res.result as Record<string, unknown>)
+                : undefined
+              const chatPosted = innerResult?.chat_posted !== undefined ? innerResult.chat_posted : res?.chat_posted
+              if (chatPosted !== false) host.onWorkerChatSpoken?.(ticketId, 'reply_progress')
               return res
             }
           }

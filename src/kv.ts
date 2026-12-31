@@ -52,6 +52,8 @@ export interface PersistedTaskQueueItem {
   holdRevision?: number
   decisionNote?: string
   machineAuth?: Record<string, unknown>
+  wakeupGuidance?: string
+  softwareJob?: Record<string, unknown>
   senderId?: string
   senderName?: string
   senderType?: string
@@ -138,6 +140,8 @@ export interface PersistedEarlyTaskEvent {
   holdRevision?: number
   decisionNote?: string
   machineAuth?: Record<string, unknown>
+  wakeupGuidance?: string
+  softwareJob?: Record<string, unknown>
   senderId?: string
   senderName?: string
   senderType?: string

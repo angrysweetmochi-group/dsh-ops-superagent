@@ -54,6 +54,65 @@ export const F2_READONLY_UPLOAD_STATUS_TOOLS = new Set(['upload.status'])
 export const UPLOAD_PROMPT_CONFIRM_REQUIRED = '请工程师确认本次上传材料（注意：确认材料仅代表允许本次上传，不代表文件已上传落单；确认后需再次执行上传并核对实际工单附件与回执）。'
 export const UPLOAD_PROMPT_VERIFYING = '正在核对原操作，请勿重复上传'
 export const UPLOAD_PROMPT_LARGE_FILE_PENDING = '待上传文件超过 4 GiB，已向工单提交只读审批清单等待工程师确认（保留同一操作号与提案号，批准后将按原号自动续办，请勿重复上传）。'
+/** Default fallback `wakeup_guidance` injected for direct work-order `@` mentions when M/T omits it (CM-042). */
+export const DEFAULT_WORKER_WAKEUP_GUIDANCE =
+  '【平台唤醒提示】凡需查大文件、下载分析包、多步排查、跨机台工具调用或任何预计耗时超过 10 秒的任务，请第一步先调用非终态半路汇报工具 ops_reply_progress（或 ops_post_message）向工单简短回复一句「已收到，正在处理/排查…」，再展开后续工具调用，严禁闷头跑几十步不给工单说话。'
+
+/** Sanitizes `wakeup_guidance` forwarded by M/T (normalizes line endings, strips unsafe control chars, caps at 1000 chars). */
+export function sanitizeWakeupGuidance(raw: unknown, maxLen = 1000): string | undefined {
+  if (typeof raw !== 'string') return undefined
+  const normalized = raw
+    .replace(/\r\n?/g, '\n')
+    .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/g, '')
+    .trim()
+  if (!normalized) return undefined
+  return normalized.length > maxLen ? normalized.slice(0, maxLen) : normalized
+}
+
+const SOFTWARE_JOB_STRING_FIELDS = [
+  'job_id',
+  'action',
+  'status',
+  'previous_version',
+  'target_version',
+  'verified_version',
+  'target_channel',
+  'error_code',
+  'error',
+  'backup_dir',
+  'stderr_tail',
+  'target_machine_label',
+  'target_machine_uuid',
+  'target_dir',
+  'confirmation_id',
+] as const
+const SOFTWARE_JOB_BOOL_FIELDS = ['allow_same_version', 'allow_beta', 'same_version_update'] as const
+const SOFTWARE_JOB_INT_FIELDS = ['duration_ms', 'exit_code'] as const
+
+/** Extracts and sanitizes a `software_job_finished` payload object (explicit allowlist, zero `lease_token`). */
+export function extractSoftwareJobMeta(raw: unknown): Record<string, unknown> | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined
+  const src = raw as Record<string, unknown>
+  const out: Record<string, unknown> = {}
+  for (const key of SOFTWARE_JOB_STRING_FIELDS) {
+    const val = src[key]
+    if (typeof val === 'string') {
+      const clean = val.replace(/\r\n?/g, '\n').trim()
+      if (clean) {
+        const cap = key === 'stderr_tail' ? 4000 : key === 'error' ? 2000 : 512
+        out[key] = clean.length > cap ? clean.slice(0, cap) : clean
+      }
+    }
+  }
+  for (const key of SOFTWARE_JOB_BOOL_FIELDS) {
+    if (typeof src[key] === 'boolean') out[key] = src[key]
+  }
+  for (const key of SOFTWARE_JOB_INT_FIELDS) {
+    const val = src[key]
+    if (typeof val === 'number' && Number.isFinite(val)) out[key] = Math.trunc(val)
+  }
+  return Object.keys(out).length > 0 ? out : undefined
+}
 
 const UPLOAD_RECEIPT_REQUIRED_PATTERN = /(?:^|[._-])(commit_f2_asset)(?:$|[._-])/i
 const CAPTURE_PROOF_REQUIRED_PATTERN = /(?:^|[._-])(capture)(?:$|[._-])/i
@@ -962,6 +1021,10 @@ export interface BeginTaskResult {
   parentTaskRef?: string
   sourceRequestId?: string
   machineAuth?: Record<string, unknown>
+  /** Authoritative `wakeup_guidance` propagated from M/T (`/events` / `get_task` / `get_context`, CM-042). */
+  wakeupGuidance?: string
+  /** Structured `software_job` payload for `trigger_reason === 'software_job_finished'` (CM-042). */
+  softwareJob?: Record<string, unknown>
   /** Incremental messages fetched during this turn's paginated `get_context` call(s). */
   deltaMessages: Array<Record<string, unknown>>
   /** Number of `get_context` pages loaded on this turn. */
@@ -1819,6 +1882,8 @@ export class WorkerMcpSessionManager {
       holdRevision?: number
       decisionNote?: string
       machineAuth?: Record<string, unknown>
+      wakeupGuidance?: string
+      softwareJob?: Record<string, unknown>
       senderId?: string
       senderName?: string
       senderType?: string
@@ -1871,6 +1936,8 @@ export class WorkerMcpSessionManager {
       ...(input.holdRevision !== undefined ? { holdRevision: input.holdRevision } : {}),
       ...(input.decisionNote ? { decisionNote: input.decisionNote } : {}),
       ...(input.machineAuth ? { machineAuth: input.machineAuth } : {}),
+      ...(sanitizeWakeupGuidance(input.wakeupGuidance) ? { wakeupGuidance: sanitizeWakeupGuidance(input.wakeupGuidance) } : {}),
+      ...(extractSoftwareJobMeta(input.softwareJob) ? { softwareJob: extractSoftwareJobMeta(input.softwareJob) } : {}),
       ...(input.senderId ? { senderId: input.senderId } : {}),
       ...(input.senderName ? { senderName: input.senderName } : {}),
       ...(input.senderType ? { senderType: input.senderType } : {}),
@@ -1938,6 +2005,8 @@ export class WorkerMcpSessionManager {
       triggerReason?: string
       triggerMessageId?: string
       triggerSeq?: number
+      wakeupGuidance?: string
+      softwareJob?: Record<string, unknown>
       forceRefreshCatalog?: boolean
       signal?: AbortSignal
     },
@@ -2132,7 +2201,7 @@ export class WorkerMcpSessionManager {
     }
 
     const isBoundaryTask = opts.taskRef.startsWith('task_')
-    if (isBoundaryTask && !triggerMessage && typeof context.text === 'string' && context.text.trim()) {
+    if ((isBoundaryTask || effectiveTriggerReason === 'software_job_finished') && !triggerMessage && typeof context.text === 'string' && context.text.trim()) {
       triggerMessage = {
         id: String(context.event_ref ?? triggerMessageId ?? opts.taskRef),
         event_ref: String(context.event_ref ?? ''),
@@ -2181,6 +2250,14 @@ export class WorkerMcpSessionManager {
         ? (context.machine_auth as Record<string, unknown>)
         : inboxItem?.machineAuth
     )
+    const effectiveWakeupGuidance = sanitizeWakeupGuidance(context.wakeup_guidance)
+      ?? sanitizeWakeupGuidance(taskInfo.wakeup_guidance)
+      ?? sanitizeWakeupGuidance(inboxItem?.wakeupGuidance)
+      ?? sanitizeWakeupGuidance(opts.wakeupGuidance)
+    const effectiveSoftwareJob = extractSoftwareJobMeta(context.software_job)
+      ?? extractSoftwareJobMeta(taskInfo.software_job)
+      ?? extractSoftwareJobMeta(inboxItem?.softwareJob)
+      ?? extractSoftwareJobMeta(opts.softwareJob)
 
     context.messages = deltaMessages
     if (cursor) context.next_cursor = cursor
@@ -2269,6 +2346,8 @@ export class WorkerMcpSessionManager {
       ...(parentTaskRef ? { parentTaskRef } : {}),
       ...(sourceRequestId ? { sourceRequestId } : {}),
       ...(contextMachineAuth ? { machineAuth: contextMachineAuth } : {}),
+      ...(effectiveWakeupGuidance ? { wakeupGuidance: effectiveWakeupGuidance } : {}),
+      ...(effectiveSoftwareJob ? { softwareJob: effectiveSoftwareJob } : {}),
       deltaMessages,
       pagesLoaded,
       ...(cursor ? { nextCursor: cursor } : {}),
