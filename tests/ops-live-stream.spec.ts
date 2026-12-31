@@ -38,8 +38,10 @@ import {
   LIVE_STREAM_PROVIDER_SCHEMA,
   LIVE_STREAM_SCOPE,
   LIVE_STREAM_SERVICE,
+  makeAgentStreamKey,
   makeRoamStreamKey,
   makeWorkerStreamKey,
+  parseAgentStreamKey,
   parseRoamStreamKey,
   parseWorkerStreamKey,
   redactLiveStreamText,
@@ -47,6 +49,7 @@ import {
   resolveStreamProviderDir,
   verifyStreamGrantToken,
   type LiveStreamEnvelope,
+  type ResolvedAgentStreamTarget,
   type ResolvedWorkerStreamTarget,
   type StreamVerifyKeyBundle,
 } from '../src/ops/live-stream.ts'
@@ -292,7 +295,7 @@ describe('CM-016 dsh-live-stream/1 (Role D SuperAgent Worker read-only SSE servi
       }],
     ])
 
-    const service = new DshLiveStreamService({
+    const service: DshLiveStreamService = new DshLiveStreamService({
       resolveWorkerByStreamKey: sk => targets.get(sk),
       resolveWorkerByTicketId: tid => {
         for (const t of targets.values()) {
@@ -1373,7 +1376,7 @@ describe('CM-016 dsh-live-stream/1 (Role D SuperAgent Worker read-only SSE servi
         running: true,
       }],
     ])
-    const service = new DshLiveStreamService({
+    const service: DshLiveStreamService = new DshLiveStreamService({
       resolveWorkerByStreamKey: sk => targets.get(sk),
       resolveWorkerByTicketId: tid => (tid === 'tk_interop' ? targets.get(pyData.stream_key) : undefined),
       envScope: () => 'prod',
@@ -1892,7 +1895,7 @@ describe('CM-016 dsh-live-stream/1 (Role D SuperAgent Worker read-only SSE servi
     }
     expect(pyData.stream_key).toBe(makeRoamStreamKey('roam_py_interop_01'))
 
-    const service = new DshLiveStreamService({
+    const service: DshLiveStreamService = new DshLiveStreamService({
       resolveWorkerByStreamKey: () => undefined,
       resolveWorkerByTicketId: () => undefined,
       envScope: () => 'prod',
@@ -1924,5 +1927,377 @@ describe('CM-016 dsh-live-stream/1 (Role D SuperAgent Worker read-only SSE servi
     const crossRoamClient = new LiveSseTestClient()
     expect((await crossRoamClient.connect({ port, path, token: pyData.other_roam_token })).statusCode).toBe(403)
     crossRoamClient.close()
+  })
+
+  it('CM-017 v2: serves ONE unified persistent agent:<profile_id> buffer with wo:*/roam:* alias parity, multi-scene meta, DM turn.completed, and zero main-buffer destruction on alias expiry or WO close', async () => {
+    const profileId = 'wpool_01'
+    const agentKey = makeAgentStreamKey(profileId)
+    expect(agentKey).toBe('agent:wpool_01')
+    expect(parseAgentStreamKey(agentKey)).toEqual({ profileId })
+
+    const woId = 'WO-20261231-UNI'
+    const actorId = `worker:${woId}:W1`
+    const woKey = makeWorkerStreamKey(woId, actorId)
+    const dmRoamId1 = 'roam_dm_uni_t1'
+    const dmRoamId2 = 'roam_dm_uni_t2'
+    const dmKey1 = makeRoamStreamKey(dmRoamId1)
+    const hostUuid = 'host-uuid-d-uni-01'
+    const kid = 'sk_uni_01'
+    const keyBuf = Buffer.from('uni-stream-secret-32-bytes-00001', 'utf8')
+
+    let woActive = true
+    const target: ResolvedWorkerStreamTarget = {
+      streamKey: woKey,
+      workOrderId: woId,
+      actorId,
+      ticketId: 'tk_uni_1',
+      sessionId: 'pool-worker-wpool_01',
+      profileId,
+      displayName: '半格',
+      instanceId: 'inst_uni_1',
+      status: 'active',
+      running: true,
+    }
+
+    const service: DshLiveStreamService = new DshLiveStreamService({
+      resolveWorkerByStreamKey: sk => (woActive && sk === woKey ? target : undefined),
+      resolveWorkerByTicketId: tid => (woActive && tid === 'tk_uni_1' ? target : undefined),
+      resolveAgentByProfileId: pid => {
+        if (pid !== profileId) return undefined
+        const meta = service.getAgentSceneMeta(pid)
+        return {
+          profileId: pid,
+          streamKey: agentKey,
+          actorId,
+          displayName: '半格',
+          scene: meta?.scene ?? 'idle',
+          workOrderId: meta?.work_order_id ?? (woActive ? woId : ''),
+          roamId: meta?.roam_id ?? '',
+          sceneLabel: meta?.scene_label ?? (woActive ? `工单待命 · ${woId}` : '空闲待命'),
+          running: true,
+        } satisfies ResolvedAgentStreamTarget
+      },
+      envScope: () => 'prod',
+      hostMachineUuid: hostUuid,
+      skipProviderFile: true,
+      allowLoopbackIdentityProbe: false,
+      deltaCoalesceMs: 0,
+      heartbeatIntervalMs: 5_000,
+      roamRetentionMs: 120,
+    })
+    cleanups.push(() => service.stop())
+    service.applyVerifyKeyBundle({
+      ok: true,
+      schema: 'dsh-stream-verify-keys/1',
+      protocol: LIVE_STREAM_PROTOCOL,
+      alg: 'HS256',
+      env_scope: 'prod',
+      provider: LIVE_STREAM_PROVIDER,
+      host_machine_uuid: hostUuid,
+      active_kid: kid,
+      keys: [{ kid, kty: 'oct', alg: 'HS256', k: keyBuf.toString('base64url') }],
+      clock_skew_sec: 30,
+    })
+    const { port } = await service.start()
+
+    const agentPath = `${LIVE_STREAM_BASE_PATH}/sessions/${encodeURIComponent(agentKey)}/events`
+    const woPath = `${LIVE_STREAM_BASE_PATH}/sessions/${encodeURIComponent(woKey)}/events`
+    const dmPath1 = `${LIVE_STREAM_BASE_PATH}/sessions/${encodeURIComponent(dmKey1)}/events`
+
+    const makeAgentToken = (overrides: Record<string, unknown> = {}) =>
+      signTestJwt(keyBuf, kid, makeDefaultClaims({
+        host_machine_uuid: hostUuid,
+        session_kind: 'agent',
+        profile_id: profileId,
+        work_order_id: `AGENT:${profileId}`,
+        actor_id: actorId,
+        instance_id: 'inst_uni_1',
+        stream_key: agentKey,
+        unified_stream_key: agentKey,
+        ...overrides,
+      }))
+    const makeWoToken = () =>
+      signTestJwt(keyBuf, kid, makeDefaultClaims({
+        host_machine_uuid: hostUuid,
+        session_kind: 'work_order',
+        profile_id: profileId,
+        work_order_id: woId,
+        actor_id: actorId,
+        instance_id: 'inst_uni_1',
+        stream_key: woKey,
+        unified_stream_key: agentKey,
+      }))
+    const makeDmToken1 = () =>
+      signTestJwt(keyBuf, kid, makeDefaultClaims({
+        host_machine_uuid: hostUuid,
+        session_kind: 'roam',
+        roam_id: dmRoamId1,
+        profile_id: profileId,
+        work_order_id: `ROAM:${dmRoamId1}`,
+        actor_id: actorId,
+        instance_id: '',
+        stream_key: dmKey1,
+        unified_stream_key: agentKey,
+      }))
+
+    const checkStatus = async (path: string, token: string) => {
+      const c = new LiveSseTestClient()
+      cleanups.push(() => c.close())
+      const r = await c.connect({ port, path, token })
+      c.close()
+      return r
+    }
+
+    // 1. Strict JWT claim guards for `agent:<profile_id>`
+    expect((await checkStatus(agentPath, makeAgentToken({ profile_id: 'wpool_99' }))).statusCode).toBe(403)
+    expect((await checkStatus(agentPath, makeAgentToken({ work_order_id: 'AGENT:wpool_99' }))).statusCode).toBe(403)
+    expect((await checkStatus(agentPath, makeAgentToken({ work_order_id: woId }))).statusCode).toBe(403)
+    expect((await checkStatus(agentPath, makeAgentToken({ session_kind: 'roam' }))).statusCode).toBe(403)
+    expect((await checkStatus(
+      `${LIVE_STREAM_BASE_PATH}/sessions/${encodeURIComponent('agent:wpool_missing')}/events`,
+      makeAgentToken({ profile_id: 'wpool_missing', work_order_id: 'AGENT:wpool_missing', stream_key: 'agent:wpool_missing' }),
+    )).statusCode).toBe(404)
+
+    // 2. Open canonical `agent:wpool_01` AND legacy `wo:*` alias simultaneously -> shared unified buffer!
+    service.setAgentScene(profileId, {
+      scene: 'work_order',
+      workOrderId: woId,
+      roamId: '',
+      sceneLabel: `工单协作 · ${woId}`,
+      actorId,
+      displayName: '半格',
+    })
+    const agentClient = new LiveSseTestClient()
+    const woAliasClient = new LiveSseTestClient()
+    cleanups.push(() => agentClient.close())
+    cleanups.push(() => woAliasClient.close())
+    expect((await agentClient.connect({ port, path: agentPath, token: makeAgentToken() })).statusCode).toBe(200)
+    expect((await woAliasClient.connect({ port, path: woPath, token: makeWoToken() })).statusCode).toBe(200)
+    await agentClient.waitFor(() => agentClient.events.some(e => e.event === 'stream.hello'))
+    await woAliasClient.waitFor(() => woAliasClient.events.some(e => e.event === 'stream.hello'))
+    expect(agentClient.events[0]!.data.payload).toMatchObject({
+      session_kind: 'agent',
+      profile_id: profileId,
+      stream_key: agentKey,
+      unified_stream_key: agentKey,
+      scene: 'work_order',
+      scene_label: `工单协作 · ${woId}`,
+    })
+    expect(woAliasClient.events[0]!.data.payload).toMatchObject({
+      stream_key: woKey,
+      unified_stream_key: agentKey,
+      profile_id: profileId,
+    })
+    expect(service.subscriberCountFor(agentKey)).toBe(2)
+    expect(service.subscriberCountFor(woKey)).toBe(1)
+
+    // 3. Emit WO frame -> BOTH viewers receive identical seq & meta
+    service.recordSessionEvent('tk_uni_1', 'turn/start', { turn: 1 })
+    service.recordAssistantStreamFrame('tk_uni_1', {
+      type: 'chunk',
+      turn: 1,
+      step: 1,
+      chunk: { type: 'text-delta', index: 0, text: 'WO 统一流输出 #1' },
+    })
+    service.recordSessionEvent('tk_uni_1', 'tool/call', { callId: 'c_uni_1', name: 'ops_get_work_order', arguments: {} })
+    service.recordSessionEvent('tk_uni_1', 'tool/result', {
+      callId: 'c_uni_1',
+      message: { toolCallId: 'c_uni_1', toolName: 'ops_get_work_order', isError: false, content: [{ type: 'text', text: 'ok' }] },
+    })
+    service.recordSessionEvent('tk_uni_1', 'turn/end', { turn: 1, reason: { kind: 'completed' } })
+
+    await agentClient.waitFor(() => agentClient.events.some(e => e.event === 'turn.end'))
+    await woAliasClient.waitFor(() => woAliasClient.events.some(e => e.event === 'turn.end'))
+    const woToolStart = agentClient.events.find(e => e.event === 'tool.start')!
+    expect(woToolStart.data.payload).toMatchObject({ tool_name: 'ops_get_work_order', tool: 'ops_get_work_order' })
+    const woToolEnd = agentClient.events.find(e => e.event === 'tool.end')!
+    expect(woToolEnd.data.payload).toMatchObject({ tool_name: 'ops_get_work_order', tool: 'ops_get_work_order', ok: true, is_error: false })
+
+    // 4. Switch into DM turn 1 (`roam_dm_uni_t1`) & attach a `roam:*` alias viewer -> all 3 watch ONE stream!
+    service.registerRoamStream({
+      roamId: dmRoamId1,
+      profileId,
+      actorId,
+      displayName: '半格',
+      scene: 'dm',
+      workOrderId: woId,
+      sceneLabel: '实时私聊中 · 与林晓',
+    })
+    const dmAliasClient = new LiveSseTestClient()
+    cleanups.push(() => dmAliasClient.close())
+    expect((await dmAliasClient.connect({ port, path: dmPath1, token: makeDmToken1() })).statusCode).toBe(200)
+    await dmAliasClient.waitFor(() => dmAliasClient.events.some(e => e.event === 'stream.hello'))
+    expect(service.subscriberCountFor(agentKey)).toBe(3)
+    expect(service.subscriberCountFor(dmKey1)).toBe(1)
+
+    service.recordRoamSessionEvent(dmRoamId1, 'turn/start', { turn: 2 })
+    service.recordRoamAssistantStreamFrame(dmRoamId1, {
+      type: 'chunk',
+      turn: 2,
+      step: 1,
+      chunk: { type: 'text-delta', index: 0, text: '第一轮私聊回复' },
+    })
+    service.recordRoamSessionEvent(dmRoamId1, 'turn/end', { turn: 2, reason: { kind: 'completed' } })
+    service.finishRoamStream(dmRoamId1, { reason: 'completed' })
+
+    await agentClient.waitFor(() => agentClient.events.some(e => e.event === 'turn.completed' && e.data.payload.roam_id === dmRoamId1))
+    await dmAliasClient.waitFor(() => dmAliasClient.events.some(e => e.event === 'turn.completed' && e.data.payload.roam_id === dmRoamId1))
+    const dm1Completed = agentClient.events.find(e => e.event === 'turn.completed' && e.data.payload.roam_id === dmRoamId1)!
+    expect(dm1Completed.data.meta).toEqual({
+      profile_id: profileId,
+      scene: 'dm',
+      work_order_id: woId,
+      roam_id: dmRoamId1,
+      scene_label: '实时私聊中 · 与林晓',
+    })
+
+    // 5. After `roam_dm_uni_t1` retention expires -> ONLY `dmAliasClient` closes; `agentClient` & `woAliasClient` stay alive!
+    await waitUntil(() => !service.hasRoamStream(dmRoamId1) && dmAliasClient.closed, 1500)
+    expect(agentClient.closed).toBe(false)
+    expect(woAliasClient.closed).toBe(false)
+    expect(service.ringSnapshot(agentKey).length).toBeGreaterThan(0)
+
+    // 6. Second sequential DM turn (`roam_dm_uni_t2`) on THE SAME open `agent:wpool_01` SSE connection!
+    service.registerRoamStream({
+      roamId: dmRoamId2,
+      profileId,
+      actorId,
+      displayName: '半格',
+      scene: 'dm',
+      workOrderId: woId,
+      sceneLabel: '实时私聊中 · 与林晓',
+    })
+    service.recordRoamAssistantStreamFrame(dmRoamId2, {
+      type: 'chunk',
+      turn: 3,
+      step: 1,
+      chunk: { type: 'text-delta', index: 0, text: '第二轮私聊回复' },
+    })
+    service.finishRoamStream(dmRoamId2, { reason: 'completed' })
+    await agentClient.waitFor(() => agentClient.events.some(e => e.event === 'turn.completed' && e.data.payload.roam_id === dmRoamId2))
+
+    // 7. Close work order (`closeWorkerStream`) -> ONLY `woAliasClient` closes; `agentClient` stays connected & sees `idle`!
+    woActive = false
+    service.setAgentScene(profileId, { scene: 'work_order', workOrderId: woId, roamId: '', sceneLabel: `工单协作 · ${woId}` })
+    service.closeWorkerStream(woId, actorId, 'order_closed', { profileId })
+    await waitUntil(() => woAliasClient.closed, 1000)
+    expect(agentClient.closed).toBe(false)
+    await agentClient.waitFor(() => agentClient.events.some(e => e.event === 'scene.switch' && e.data.meta?.scene === 'idle'))
+    expect(service.ringSnapshot(agentKey).some(e => e.payload.delta === 'WO 统一流输出 #1')).toBe(true)
+    expect(service.ringSnapshot(agentKey).some(e => e.payload.delta === '第一轮私聊回复')).toBe(true)
+    expect(service.ringSnapshot(agentKey).some(e => e.payload.delta === '第二轮私聊回复')).toBe(true)
+  })
+
+  it('passes real Python T stream_grant.py <-> Node.js D end-to-end HTTP SSE interop for CM-017 v2 unified agent:{profile_id}', async () => {
+    const tRepoDir = resolve(process.cwd(), '..', 'personal-assistant')
+    const streamGrantPy = join(tRepoDir, 'agent_hub', 'stream_grant.py')
+    if (!existsSync(streamGrantPy)) return
+
+    const pyScript = [
+      'import base64, json, sys, time',
+      `sys.path.insert(0, ${JSON.stringify(tRepoDir)})`,
+      'from agent_hub.stream_grant import make_agent_stream_key, derive_host_stream_key, sign_stream_grant_jwt, STREAM_PROTOCOL, STREAM_SCOPE, PROVIDER_WORKER',
+      'master = b"agent-interop-master-secret-32b!"',
+      'env_scope = "prod"',
+      'host_uuid = "d-host-agent-interop-01"',
+      'profile_id = "wpool_01"',
+      'kid = "sk_agent_01"',
+      'stream_key = make_agent_stream_key(profile_id)',
+      'other_key = make_agent_stream_key("wpool_02")',
+      'host_key = derive_host_stream_key(master, env_scope=env_scope, provider=PROVIDER_WORKER, host_machine_uuid=host_uuid, kid=kid)',
+      'now = int(time.time())',
+      'valid_claims = {',
+      '  "v": 1, "iss": "agent-center", "aud": STREAM_PROTOCOL, "env_scope": env_scope,',
+      '  "scope": STREAM_SCOPE, "jti": "stg_agent_py_1", "iat": now, "exp": now + 300,',
+      '  "session_kind": "agent", "profile_id": profile_id,',
+      '  "provider": PROVIDER_WORKER, "target_kind": "worker", "host_machine_uuid": host_uuid,',
+      '  "work_order_id": f"AGENT:{profile_id}", "actor_id": f"worker_pool:{profile_id}", "agent_id": "ag_ctrl",',
+      '  "instance_id": "", "run_id": profile_id, "stream_key": stream_key, "unified_stream_key": stream_key,',
+      '  "viewer_role": "admin", "stream_session_id": "st_agent_py_01",',
+      '}',
+      'other_claims = dict(valid_claims, profile_id="wpool_02", work_order_id="AGENT:wpool_02", stream_key=other_key, unified_stream_key=other_key)',
+      'out = {',
+      '  "stream_key": stream_key,',
+      '  "bundle": {',
+      '    "ok": True, "schema": "dsh-stream-verify-keys/1", "protocol": STREAM_PROTOCOL,',
+      '    "alg": "HS256", "env_scope": env_scope, "provider": PROVIDER_WORKER,',
+      '    "host_machine_uuid": host_uuid, "active_kid": kid,',
+      '    "keys": [{"kid": kid, "kty": "oct", "alg": "HS256", "k": base64.urlsafe_b64encode(host_key).decode("ascii").rstrip("=")}],',
+      '    "clock_skew_sec": 30,',
+      '  },',
+      '  "valid_token": sign_stream_grant_jwt(host_key, kid=kid, claims=valid_claims),',
+      '  "other_agent_token": sign_stream_grant_jwt(host_key, kid=kid, claims=other_claims),',
+      '}',
+      'print(json.dumps(out))',
+    ].join('\n')
+
+    const pyData = JSON.parse(execFileSync('python', ['-c', pyScript], { encoding: 'utf8', timeout: 15_000 }).trim()) as {
+      stream_key: string
+      bundle: StreamVerifyKeyBundle
+      valid_token: string
+      other_agent_token: string
+    }
+    expect(pyData.stream_key).toBe(makeAgentStreamKey('wpool_01'))
+
+    const service: DshLiveStreamService = new DshLiveStreamService({
+      resolveWorkerByStreamKey: () => undefined,
+      resolveWorkerByTicketId: () => undefined,
+      resolveAgentByProfileId: pid => (pid === 'wpool_01' ? {
+        profileId: 'wpool_01',
+        streamKey: 'agent:wpool_01',
+        actorId: 'worker_pool:wpool_01',
+        displayName: '半格',
+        scene: 'audit',
+        workOrderId: 'WO-STALE-01',
+        roamId: 'roam_audit_py_1',
+        sceneLabel: '静默巡检 · WO-STALE-01',
+        running: true,
+      } : undefined),
+      envScope: () => 'prod',
+      hostMachineUuid: 'd-host-agent-interop-01',
+      skipProviderFile: true,
+      allowLoopbackIdentityProbe: false,
+      deltaCoalesceMs: 0,
+    })
+    cleanups.push(() => service.stop())
+    expect(service.applyVerifyKeyBundle(pyData.bundle)).toBe(true)
+    const { port } = await service.start()
+
+    service.registerRoamStream({
+      roamId: 'roam_audit_py_1',
+      profileId: 'wpool_01',
+      displayName: '半格',
+      scene: 'audit',
+      workOrderId: 'WO-STALE-01',
+      sceneLabel: '静默巡检 · WO-STALE-01',
+    })
+    const path = `${LIVE_STREAM_BASE_PATH}/sessions/${encodeURIComponent(pyData.stream_key)}/events`
+
+    const okClient = new LiveSseTestClient()
+    cleanups.push(() => okClient.close())
+    expect((await okClient.connect({ port, path, token: pyData.valid_token })).statusCode).toBe(200)
+    await okClient.waitFor(() => okClient.events.some(e => e.event === 'stream.hello'))
+    expect(okClient.events[0]!.data.meta).toEqual({
+      profile_id: 'wpool_01',
+      scene: 'audit',
+      work_order_id: 'WO-STALE-01',
+      roam_id: 'roam_audit_py_1',
+      scene_label: '静默巡检 · WO-STALE-01',
+    })
+
+    service.recordRoamAssistantStreamFrame('roam_audit_py_1', {
+      type: 'chunk',
+      turn: 1,
+      step: 1,
+      chunk: { type: 'text-delta', index: 0, text: 'T->D 统一 agent:wpool_01 流跨语言互通成功' },
+    })
+    await okClient.waitFor(() => okClient.events.some(e => e.event === 'text.delta'))
+    const textEv = okClient.events.find(e => e.event === 'text.delta')!
+    expect(textEv.data.payload.delta).toBe('T->D 统一 agent:wpool_01 流跨语言互通成功')
+    expect(textEv.data.meta?.scene).toBe('audit')
+
+    const crossClient = new LiveSseTestClient()
+    expect((await crossClient.connect({ port, path, token: pyData.other_agent_token })).statusCode).toBe(403)
+    crossClient.close()
   })
 })

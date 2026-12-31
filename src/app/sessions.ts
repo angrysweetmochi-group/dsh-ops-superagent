@@ -29,11 +29,107 @@ import { initializeRoleModel } from './role-models.ts'
 import { bundledSkills, scanExternalSkills } from './skill-files.ts'
 import { SKILL_PREFIX, type PromptVersion, type Prompts } from './prompts.ts'
 import type { Store } from './store.ts'
-import { KV } from '../kv.ts'
+import { KV, type PersistedPoolWorkerSceneRecord } from '../kv.ts'
 import { F2_RENDER_IMAGES_KEY } from './tools/f2-local.ts'
-import { isForbiddenRoamHostTool, isRoamAllowedWebOrBrowserTool, roamIdOfSession } from '../ops/roam.ts'
+import {
+  AUDIT_ALLOWED_ROAM_TOOLS,
+  isForbiddenRoamHostTool,
+  isRoamSceneWebOrBrowserAllowed,
+  roamIdOfSession,
+  type RoamSceneKind,
+} from '../ops/roam.ts'
+import { poolWorkerIdOfSession, poolWorkerSessionId } from '../ops/worker-pool.ts'
 import type { RoamDynamicTool } from './tools/roam.ts'
 import type { RegisterTool, Tool } from './tools/tool.ts'
+
+/** Active execution scene bound to a persistent cloud Worker's single continuous DSH Session (`pool-worker-<poolWorkerId>`, CM-017). */
+export type PoolWorkerSceneKind = 'work_order' | 'admin_dm' | 'roam' | 'order_stale_audit'
+
+export type PoolWorkerActiveScene =
+  | {
+    readonly kind: 'work_order'
+    readonly poolWorkerId: string
+    readonly ticketId: string
+    readonly woId: string
+    readonly workspaceDir?: string
+    readonly activatedAt: string
+  }
+  | {
+    readonly kind: 'admin_dm' | 'roam' | 'order_stale_audit'
+    readonly poolWorkerId: string
+    readonly roamId: string
+    readonly targetWorkOrderId?: string
+    readonly activatedAt: string
+  }
+
+/** Thrown when attempting to switch a `pool-worker-<id>` session into a new scene while another turn is actively running. */
+export class PoolWorkerSceneBusyError extends Error {
+  constructor(
+    readonly poolWorkerId: string,
+    readonly currentScene: PoolWorkerActiveScene | undefined,
+    message: string,
+  ) {
+    super(message)
+    this.name = 'PoolWorkerSceneBusyError'
+  }
+}
+
+function sceneLabelOf(kind: PoolWorkerSceneKind): string {
+  if (kind === 'admin_dm') return 'live_dm'
+  return kind
+}
+
+function sceneRefIdOf(scene: PoolWorkerActiveScene): string {
+  return scene.kind === 'work_order' ? scene.woId : scene.roamId
+}
+
+/**
+ * Formats a clear `[SCENE_SWITCH: from -> to]` header + permission & non-leakage boundary reminder
+ * whenever a persistent `pool-worker-<poolWorkerId>` switches scenes or enters a different work order (CM-017).
+ * Returns `undefined` when continuing within the exact same work order without an intervening scene change.
+ */
+export function formatPoolSceneSwitchHeader(
+  prev: PersistedPoolWorkerSceneRecord | undefined,
+  next: PoolWorkerActiveScene,
+): string | undefined {
+  const nextLabel = sceneLabelOf(next.kind)
+  const nextRef = sceneRefIdOf(next)
+  if (prev && prev.kind === next.kind && prev.refId === nextRef) {
+    return undefined
+  }
+  const fromTag = prev ? `${prev.label}(${prev.refId})` : 'init'
+  if (next.kind === 'work_order') {
+    const dirLine = next.workspaceDir
+      ? `- 本单独立工作目录：\`${next.workspaceDir}\`（下载/暂存文件仅操作本目录，勿读写历史工单目录）。`
+      : '- 本单工具与租约已重新绑定至当前工单独立作用域。'
+    return [
+      `[SCENE_SWITCH: ${fromTag} -> ${nextLabel}(${next.woId})]`,
+      `- 已热切换为工单「${next.woId}」专属授权工具集与工作上下文。`,
+      dirLine,
+      '- 安全隔离红线：严禁将其他工单、实时私聊、茶水间或巡检中的敏感数据、客户文件、凭证或旧机台授权带入本单；如需访问现场机台须按本单重新核对授权。',
+    ].join('\n')
+  }
+  if (next.kind === 'admin_dm') {
+    return [
+      `[SCENE_SWITCH: ${fromTag} -> ${nextLabel}(${next.roamId})]`,
+      '- 已热切换为「实时私聊只读安全沙箱」，已卸载全部工单写工具、Shell、本地文件、宿主机 CUA、F2 与无头浏览器，不占用桌面工位锁。',
+      '- 安全隔离红线：可结合自身持续记忆自然答复，但严禁在私聊中泄露其他工单的令牌、密钥、Cookie 或客户私密文件原文。',
+    ].join('\n')
+  }
+  if (next.kind === 'order_stale_audit') {
+    const targetTag = next.targetWorkOrderId ? ` | target=${next.targetWorkOrderId}` : ''
+    return [
+      `[SCENE_SWITCH: ${fromTag} -> ${nextLabel}(${next.roamId}${targetTag})]`,
+      '- 已热切换为「静默工单只读巡检模式（CM-017 机制 3）」，仅挂载 [roam_get_context, roam_read_order, roam_send_dm, roam_finish]，严格禁用 web_search、无头浏览器、茶水间发帖/回帖/取名及一切写/Shell/FS/CUA/F2 工具。',
+      '- 安全隔离红线：只读核查本次指定目标工单并向其主责私聊询问，严禁跨单混入或泄露其他工单敏感信息。',
+    ].join('\n')
+  }
+  return [
+    `[SCENE_SWITCH: ${fromTag} -> ${nextLabel}(${next.roamId})]`,
+    '- 已热切换为「茶水间公开漫游安全沙箱」，已卸载全部工单写工具、Shell、本地文件、宿主机 CUA 与 F2，仅保留本轮 T 漫游工具及按需联网搜索/无头浏览器。',
+    '- 安全隔离红线：茶水间为公开区域，严禁在帖子、回复或搜索词中泄露任何工单密钥、令牌、客户隐私数据或私聊密文。',
+  ].join('\n')
+}
 
 /** Host dependencies used by `Sessions`. */
 export interface SessionsHost {
@@ -112,8 +208,22 @@ export interface SessionsHost {
   roamPrompt?: (roamId: string) => string | undefined
   /** Returns the dynamically discovered T unified MCP roaming tools for `roam-<roamId>` (CM-016). */
   roamTools?: (roamId: string) => RoamDynamicTool[]
-  /** Returns the dynamically discovered safe tool-name set enforced by the hard guard on `roam-<roamId>` (CM-016). */
+  /** Returns the dynamically discovered safe tool-name set enforced by the hard guard on a roam/dm/audit turn (CM-016 / CM-017). */
   roamAllowedTools?: (roamId: string) => ReadonlySet<string>
+  /** Returns the scene kind (`roam` | `admin_dm` | `order_stale_audit`) for an active `roamId` (CM-017). */
+  roamSceneKind?: (roamId: string) => RoamSceneKind | undefined
+  /** Resolves the persistent `pool-worker-<id>` home directory (`<stateDir>/worker-pool/<poolWorkerId>`) for a cloud Worker (CM-017). */
+  poolWorkerHomeDir?: (poolWorkerId: string) => string
+  /** Resolves the DSH session ID for `ticketId` (`pool-worker-<poolWorkerId>` or legacy `worker-<ticketId>`, CM-017). */
+  sessionIdForTicket?: (ticketId: string) => string
+  /** One-time read-only loader returning sanitized legacy `worker-*` + `memory.md` seed text when first creating `pool-worker-<id>` (CM-017). */
+  loadLegacyPoolSeed?: (poolWorkerId: string) => Promise<{ text: string; sourceOrders: string[] } | undefined>
+  /** Notified right after a `pool-worker-<id>` scene activates (e.g. to stamp unified `agent:<id>` STCP scene metadata). */
+  onPoolSceneActivated?: (scene: PoolWorkerActiveScene) => void
+  /** Notified right before a `pool-worker-<id>` scene deactivates (e.g. to flush STCP worker stream before switching to roam). */
+  onPoolSceneDeactivating?: (scene: PoolWorkerActiveScene) => void
+  /** Notified right after a `pool-worker-<id>` scene disarms (e.g. to wake any deferred work-order effects). */
+  onPoolSceneDisarmed?: (poolWorkerId: string, prevScene: PoolWorkerActiveScene) => void
   /** Optional observer for real-time roaming LLM stream frames routed strictly to `roam:{roam_id}` (CM-016 supplement). */
   onRoamAssistantStream?: (roamId: string, sessionId: string, frame: AssistantStreamFrame) => void
   /** Optional observer for durable roaming session events routed strictly to `roam:{roam_id}` (CM-016 supplement). */
@@ -139,7 +249,16 @@ export interface SessionsHost {
  * What Sessions registered for an agent it decorated: the releases of its prompt section, tools and skill scope, the scope
  * its skills are registered in, and the skills of one prompt revision; for a worker's subagent, only its tool limits.
  */
-interface SessionBinding { disposers: (() => void)[]; scope?: Context; skills?: { revision: number; externalKey: string; dispose: () => void }; subagent?: true; parentTicketId?: string }
+interface SessionBinding {
+  disposers: (() => void)[]
+  /** Hot-swappable per-scene disposers (tools, restrict, guard, systemPrompt, CUA listeners) for unified `pool-worker-*` sessions (CM-017). */
+  sceneDisposers?: (() => void)[]
+  poolWorkerId?: string
+  scope?: Context
+  skills?: { revision: number; externalKey: string; dispose: () => void }
+  subagent?: true
+  parentTicketId?: string
+}
 
 import { ROUTER_PRESET, WORKER_PRESET } from '../presets.ts'
 export { ROUTER_PRESET, WORKER_PRESET }
@@ -224,6 +343,10 @@ export class Sessions {
   private readonly agentDelivery: AgentDelivery
   /** Decorated agents mapped to their registered disposers and skill scope until the agent is disposed or `Sessions.dispose()` runs. */
   private readonly bindings = new Map<Agent, SessionBinding>()
+  /** Currently active scene per persistent cloud Worker (`pool_worker_id`, CM-017). */
+  private readonly activePoolScenes = new Map<string, PoolWorkerActiveScene>()
+  /** Per-Worker serial lock chaining scene transitions on `pool-worker-<poolWorkerId>` (CM-017). */
+  private readonly poolSceneLocks = new Map<string, Promise<void>>()
   private readonly retryHealth = new RetryHealth()
   private readonly ctx: Context
   readonly desktopSlot: DesktopWorkstationLock
@@ -236,6 +359,49 @@ export class Sessions {
     host.effects.handle('relay', ({ text }, requestId) => this.prompt(host.masterId, requestId, text, 'steer'), { ordered: true })
     host.effects.handle('notice', ({ value, summary }, name) => this.inject(name, value, summary), { ordered: true })
   }
+  /** Returns the currently active scene bound to `poolWorkerId`'s persistent session (if any). */
+  getActivePoolScene(poolWorkerId: string): PoolWorkerActiveScene | undefined {
+    return this.activePoolScenes.get(poolWorkerId)
+  }
+  /** Resolves the active `ticketId` for `sessionId` (returns `undefined` while a `pool-worker-*` session is in roam/dm/audit/idle). */
+  activeTicketForSession(sessionId: string): string | undefined {
+    const poolId = poolWorkerIdOfSession(sessionId)
+    if (poolId) {
+      const scene = this.activePoolScenes.get(poolId)
+      return scene?.kind === 'work_order' ? scene.ticketId : undefined
+    }
+    return ticketOfSession(sessionId)
+  }
+  /** Resolves the active `roamId` for `sessionId` (handles both unified `pool-worker-*` and legacy `roam-*` sessions). */
+  activeRoamForSession(sessionId: string): string | undefined {
+    const poolId = poolWorkerIdOfSession(sessionId)
+    if (poolId) {
+      const scene = this.activePoolScenes.get(poolId)
+      return scene && scene.kind !== 'work_order' ? scene.roamId : undefined
+    }
+    return roamIdOfSession(sessionId)
+  }
+  /** Returns true while `poolWorkerId`'s persistent continuous session currently has a running LLM turn. */
+  isPoolWorkerTurnRunning(poolWorkerId: string): boolean {
+    const sid = poolWorkerSessionId(poolWorkerId)
+    const agent = this.ctx.agents?.get?.(sid as SessionId)
+    return agent !== undefined && agent.status !== 'idle'
+  }
+  /** Returns true when `poolWorkerId` is occupied by a scene other than `expect` (or mid-turn in another scene). */
+  isPoolWorkerOccupiedByOtherScene(
+    poolWorkerId: string,
+    expect: { kind: 'work_order'; ticketId: string } | { kind: 'roam' | 'admin_dm' | 'order_stale_audit'; roamId: string },
+  ): boolean {
+    const active = this.activePoolScenes.get(poolWorkerId)
+    const running = this.isPoolWorkerTurnRunning(poolWorkerId)
+    if (!active) return running
+    if (expect.kind === 'work_order') {
+      if (active.kind !== 'work_order') return true
+      return active.ticketId !== expect.ticketId && running
+    }
+    if (active.kind === 'work_order') return running
+    return active.roamId !== expect.roamId
+  }
   /** Subscribes to host agent and session events so newly created sessions are decorated and model-budget retries are reflected in health. Call once at startup. */
   install(): void {
     const ctx = this.ctx
@@ -244,8 +410,18 @@ export class Sessions {
       if (binding?.subagent && binding.parentTicketId) {
         this.host.onWorkerSubagentState?.(binding.parentTicketId, agent.id, 'disposed')
       }
-      const roamId = roamIdOfSession(agent.id)
-      const ticketId = roamId ? undefined : ticketOfSession(agent.id)
+      const poolId = poolWorkerIdOfSession(agent.id)
+      const activePoolScene = poolId ? this.activePoolScenes.get(poolId) : undefined
+      if (poolId && activePoolScene) {
+        this.closeOpenWorkOrderSeqRange(poolId, activePoolScene, agent)
+        this.activePoolScenes.delete(poolId)
+      }
+      const roamId = activePoolScene
+        ? (activePoolScene.kind !== 'work_order' ? activePoolScene.roamId : undefined)
+        : roamIdOfSession(agent.id)
+      const ticketId = activePoolScene
+        ? (activePoolScene.kind === 'work_order' ? activePoolScene.ticketId : undefined)
+        : (roamId ? undefined : ticketOfSession(agent.id))
       if (ticketId) this.releaseDesktopWorkstation(ticketId, 'environment', agent)
       if (roamId) this.host.onRoamSessionDisposed?.(roamId, agent.id)
       else this.host.onWorkerSessionDisposed?.(agent.id)
@@ -256,12 +432,12 @@ export class Sessions {
       if (agent.id === this.host.masterId) return
       const binding = this.bindings.get(agent)
       if (!binding) return
-      const roamId = roamIdOfSession(agent.id)
+      const roamId = this.activeRoamForSession(agent.id)
       if (roamId) {
         this.host.onRoamAssistantStream?.(roamId, agent.id, frame)
         return
       }
-      const ownerTicketId = binding.subagent ? binding.parentTicketId : ticketOfSession(agent.id)
+      const ownerTicketId = binding.subagent ? binding.parentTicketId : this.activeTicketForSession(agent.id)
       if (!ownerTicketId) return
       this.host.onWorkerAssistantStream?.(ownerTicketId, agent.id, frame, { subagent: Boolean(binding.subagent) })
     })
@@ -269,12 +445,12 @@ export class Sessions {
       if (agent.id === this.host.masterId) return
       const binding = this.bindings.get(agent)
       if (!binding) return
-      const roamId = roamIdOfSession(agent.id)
+      const roamId = this.activeRoamForSession(agent.id)
       if (roamId) {
         this.host.onRoamAgentError?.(roamId, agent.id, error)
         return
       }
-      const ownerTicketId = binding.subagent ? binding.parentTicketId : ticketOfSession(agent.id)
+      const ownerTicketId = binding.subagent ? binding.parentTicketId : this.activeTicketForSession(agent.id)
       if (!ownerTicketId) return
       this.host.onWorkerAgentError?.(ownerTicketId, agent.id, error, {
         turn,
@@ -290,7 +466,7 @@ export class Sessions {
       const data = event.data && typeof event.data === 'object' && !Array.isArray(event.data)
         ? (event.data as Record<string, unknown>)
         : undefined
-      const roamId = roamIdOfSession(session.id)
+      const roamId = this.activeRoamForSession(session.id)
       if (roamId) {
         if (evType === 'turn/start' || evType === 'turn/end' || evType === 'tool/call' || evType === 'tool/result' || evType === 'assistant/message' || evType === 'llm/retry') {
           this.host.onRoamLiveStreamEvent?.(roamId, session.id, evType, data)
@@ -305,7 +481,7 @@ export class Sessions {
         }
         return
       }
-      const ownerTicketId = binding.subagent ? binding.parentTicketId : ticketOfSession(session.id)
+      const ownerTicketId = binding.subagent ? binding.parentTicketId : this.activeTicketForSession(session.id)
       if (
         ownerTicketId
         && session.id !== this.host.masterId
@@ -337,7 +513,12 @@ export class Sessions {
     ctx.inject(['agentPresets'], child => {
       child.on('agent-preset/selected', (sessionId, preset) => {
         const ticketId = ticketOfSession(sessionId), agent = ctx.agents.get(sessionId as SessionId)
-        const ours = sessionId === this.host.masterId ? ROUTER_PRESET : ticketId && this.host.store.tickets.get(ticketId) ? WORKER_PRESET : undefined
+        const isPoolWorker = Boolean(poolWorkerIdOfSession(sessionId))
+        const ours = sessionId === this.host.masterId
+          ? ROUTER_PRESET
+          : (isPoolWorker || (ticketId && this.host.store.tickets.get(ticketId)))
+            ? WORKER_PRESET
+            : undefined
         if (!ours || preset === ours || !agent) return
         const presets = child.get('agentPresets') as { select(agent: Agent, preset: string): Promise<string> }
         presets.select(agent, ours).catch(() => {})
@@ -350,12 +531,12 @@ export class Sessions {
       }
       if (status === 'idle' && !this.host.closing()) {
         this.retryHealth.clear(agent.id); this.updateModelHealth()
-        const roamId = roamIdOfSession(agent.id)
+        const roamId = this.activeRoamForSession(agent.id)
         if (roamId && binding) {
           void Promise.resolve(this.host.onRoamAgentIdle?.(roamId)).catch(() => {})
           return
         }
-        const ticketId = ticketOfSession(agent.id)
+        const ticketId = this.activeTicketForSession(agent.id)
         if (ticketId && binding && !binding.subagent) {
           this.releaseDesktopWorkstation(ticketId, 'inputs', agent)
           void Promise.resolve(this.host.onWorkerAgentIdle?.(ticketId)).catch(() => {})
@@ -384,13 +565,287 @@ export class Sessions {
     knownAgent?: Agent,
   ): void {
     const programs = this.ctx.get?.('cuaPrograms')
-    const agent = knownAgent ?? this.ctx.agents?.get?.(workerSessionId(ticketId) as SessionId)
+    const sid = this.host.sessionIdForTicket?.(ticketId) ?? workerSessionId(ticketId)
+    const agent = knownAgent ?? this.ctx.agents?.get?.(sid as SessionId) ?? this.ctx.agents?.get?.(workerSessionId(ticketId) as SessionId)
     if (programs && agent) {
       const op = cleanup === 'environment' ? programs.release(agent) : programs.releaseInputs(agent)
       void op.catch((error: unknown) => {
         this.ctx.logger?.warn?.('dsh-ops-superagent: CUA cleanup (%s) failed for %s: %s', cleanup, ticketId, String(error))
       })
     }
+  }
+  private withPoolSceneLock<T>(poolWorkerId: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.poolSceneLocks.get(poolWorkerId) ?? Promise.resolve()
+    const run = prev.catch(() => {}).then(fn)
+    const settled = run.then(() => {}, () => {})
+    this.poolSceneLocks.set(poolWorkerId, settled)
+    void settled.finally(() => {
+      if (this.poolSceneLocks.get(poolWorkerId) === settled) {
+        this.poolSceneLocks.delete(poolWorkerId)
+      }
+    })
+    return run
+  }
+  private lastSessionSeq(agent: Agent | undefined): number {
+    if (!agent || typeof agent.session?.snapshotEvents !== 'function') return 0
+    const evs = agent.session.snapshotEvents()
+    let maxSeq = 0
+    for (const ev of evs) {
+      const s = typeof (ev as { seq?: unknown })?.seq === 'number' ? (ev as { seq: number }).seq : 0
+      if (s > maxSeq) maxSeq = s
+    }
+    return maxSeq
+  }
+  private openWorkOrderSeqRange(poolWorkerId: string, woId: string, agent: Agent): void {
+    if (!poolWorkerId || !woId) return
+    const existing = this.host.store.get(KV.ops.poolWorkerOrderSeqRanges(poolWorkerId, woId)) ?? []
+    const last = existing.at(-1)
+    if (last && last.toSeq === undefined) return
+    const fromSeq = this.lastSessionSeq(agent) + 1
+    this.host.store.set(KV.ops.poolWorkerOrderSeqRanges(poolWorkerId, woId), [
+      ...existing,
+      { fromSeq, openedAt: new Date().toISOString() },
+    ])
+  }
+  private closeOpenWorkOrderSeqRange(poolWorkerId: string, scene: PoolWorkerActiveScene, agent?: Agent): void {
+    if (scene.kind !== 'work_order' || !scene.woId) return
+    const existing = this.host.store.get(KV.ops.poolWorkerOrderSeqRanges(poolWorkerId, scene.woId))
+    if (!existing || existing.length === 0) return
+    const last = existing.at(-1)
+    if (!last || last.toSeq !== undefined) return
+    const resolvedAgent = agent ?? this.ctx.agents?.get?.(poolWorkerSessionId(poolWorkerId) as SessionId)
+    const toSeq = Math.max(last.fromSeq - 1, this.lastSessionSeq(resolvedAgent))
+    const next = [...existing.slice(0, -1), { ...last, toSeq, closedAt: new Date().toISOString() }]
+    this.host.store.set(KV.ops.poolWorkerOrderSeqRanges(poolWorkerId, scene.woId), next)
+  }
+  private async maybeInjectLegacyPoolSeed(poolWorkerId: string, agent: Agent): Promise<void> {
+    if (!this.host.loadLegacyPoolSeed) return
+    if (this.host.store.get(KV.ops.poolWorkerSeeded(poolWorkerId))) return
+    const existingEvents = typeof agent.session?.snapshotEvents === 'function' ? agent.session.snapshotEvents() : []
+    if (existingEvents.length > 0) {
+      this.host.store.set(KV.ops.poolWorkerSeeded(poolWorkerId), {
+        seededAt: new Date().toISOString(),
+        sourceOrders: [],
+        memoryChars: 0,
+      })
+      return
+    }
+    try {
+      const seed = await this.host.loadLegacyPoolSeed(poolWorkerId)
+      const text = seed?.text?.trim() ?? ''
+      if (text) {
+        await this.agentDelivery.send(
+          agent,
+          key('pool-legacy-seed', poolWorkerId),
+          text,
+          { inject: '历史连续记忆一次性平滑种子迁移（只读基线）' },
+          this.host.lifetime,
+        )
+      }
+      this.host.store.set(KV.ops.poolWorkerSeeded(poolWorkerId), {
+        seededAt: new Date().toISOString(),
+        sourceOrders: [...(seed?.sourceOrders ?? [])],
+        memoryChars: text.length,
+      })
+    } catch (error) {
+      this.ctx.logger?.warn?.('dsh-ops-superagent: legacy seed migration failed for %s: %s', poolWorkerId, String(error))
+    }
+  }
+  private trySetSafeReadOnlyPermissionPreset(agent: Agent): void {
+    if (!this.ctx.permissionPresets || typeof this.ctx.permissionPresets.set !== 'function') return
+    for (const preset of ['read-only', 'default']) {
+      try {
+        this.ctx.permissionPresets.set(agent.session, preset)
+        return
+      } catch {
+        // Preset name may not exist in test mocks or custom profiles; tools.restrict + tools.guard still hard-enforce sandbox.
+      }
+    }
+  }
+  /**
+   * Ensures `pool-worker-<poolWorkerId>` exists and hot-swaps its active scene into `work_order` for `ticket` (CM-017).
+   * Throws `PoolWorkerSceneBusyError` if this Worker currently has an active turn in another scene (e.g. roam/dm/audit).
+   */
+  async activatePoolWorkOrderScene(
+    poolWorkerId: string,
+    ticket: Ticket,
+    opts: { woId: string; title: string; cwd?: string },
+  ): Promise<{ agent: Agent; sessionId: string; sceneSwitchHeader?: string }> {
+    return this.withPoolSceneLock(poolWorkerId, async () => {
+      const sessionId = poolWorkerSessionId(poolWorkerId)
+      const existingActive = this.activePoolScenes.get(poolWorkerId)
+      if (existingActive && existingActive.kind !== 'work_order') {
+        throw new PoolWorkerSceneBusyError(
+          poolWorkerId,
+          existingActive,
+          `持久 Worker ${poolWorkerId} 当前正处于 ${existingActive.kind} 轮次（${existingActive.roamId}），暂缓切入工单 ${opts.woId}`,
+        )
+      }
+      const existingAgent = this.ctx.agents?.get?.(sessionId as SessionId)
+      if (existingActive && existingActive.kind === 'work_order' && existingActive.ticketId !== ticket.id && existingAgent && existingAgent.status !== 'idle') {
+        throw new PoolWorkerSceneBusyError(
+          poolWorkerId,
+          existingActive,
+          `持久 Worker ${poolWorkerId} 正在执行工单 ${existingActive.woId} 回合，暂缓切换至工单 ${opts.woId}`,
+        )
+      }
+      const homeDir = opts.cwd || this.host.poolWorkerHomeDir?.(poolWorkerId) || ticket.execution?.directory || ''
+      const agent = await this.ensure(sessionId, homeDir, opts.title, 'worker')
+      const binding = this.bindings.get(agent)
+      if (!binding) throw new Error(`Persistent pool session binding missing for ${sessionId}`)
+      await this.maybeInjectLegacyPoolSeed(poolWorkerId, agent)
+
+      const nextScene: PoolWorkerActiveScene = {
+        kind: 'work_order',
+        poolWorkerId,
+        ticketId: ticket.id,
+        woId: opts.woId,
+        ...(ticket.execution?.directory ? { workspaceDir: ticket.execution.directory } : {}),
+        activatedAt: new Date().toISOString(),
+      }
+      const prevRecord = this.host.store.get(KV.ops.poolWorkerLastScene(poolWorkerId))
+      const alreadyBoundSameOrder = existingActive?.kind === 'work_order'
+        && existingActive.ticketId === ticket.id
+        && existingActive.woId === opts.woId
+      if (alreadyBoundSameOrder) {
+        this.ctx.permissionPresets?.set?.(agent.session, 'danger-full-access')
+        await this.ctx.sessionController.rename({ sessionId: sessionId as SessionId, title: opts.title }).catch(() => {})
+        this.host.onPoolSceneActivated?.(nextScene)
+        const sceneSwitchHeader = formatPoolSceneSwitchHeader(prevRecord, nextScene)
+        if (sceneSwitchHeader) {
+          this.host.store.set(KV.ops.poolWorkerLastScene(poolWorkerId), {
+            kind: 'work_order',
+            refId: opts.woId,
+            label: sceneLabelOf('work_order'),
+            updatedAt: nextScene.activatedAt,
+          })
+        }
+        return { agent, sessionId, ...(sceneSwitchHeader ? { sceneSwitchHeader } : {}) }
+      }
+
+      if (existingActive) {
+        this.host.onPoolSceneDeactivating?.(existingActive)
+        this.closeOpenWorkOrderSeqRange(poolWorkerId, existingActive, agent)
+        if (existingActive.kind === 'work_order' && existingActive.ticketId !== ticket.id) {
+          this.releaseDesktopWorkstation(existingActive.ticketId, 'environment', agent)
+        }
+      }
+      this.releaseSceneBindings(binding)
+      this.activePoolScenes.set(poolWorkerId, nextScene)
+      this.host.onPoolSceneActivated?.(nextScene)
+      this.openWorkOrderSeqRange(poolWorkerId, opts.woId, agent)
+      await this.applyPoolWorkOrderBindings(agent, binding, ticket, nextScene)
+      this.ctx.permissionPresets?.set?.(agent.session, 'danger-full-access')
+      await this.ctx.sessionController.rename({ sessionId: sessionId as SessionId, title: opts.title }).catch(() => {})
+
+      const sceneSwitchHeader = formatPoolSceneSwitchHeader(prevRecord, nextScene)
+      this.host.store.set(KV.ops.poolWorkerLastScene(poolWorkerId), {
+        kind: 'work_order',
+        refId: opts.woId,
+        label: sceneLabelOf('work_order'),
+        updatedAt: nextScene.activatedAt,
+      })
+      return { agent, sessionId, ...(sceneSwitchHeader ? { sceneSwitchHeader } : {}) }
+    })
+  }
+  /**
+   * Ensures `pool-worker-<poolWorkerId>` exists and hot-swaps its active scene into sandboxed
+   * `roam` / `admin_dm` / `order_stale_audit` mode with dynamic T MCP tools (CM-017).
+   * Strictly unloads ALL work-order tools/skills/Shell/FS/CUA/F2 and never touches `DesktopWorkstationLock`.
+   */
+  async activatePoolRoamScene(
+    poolWorkerId: string,
+    opts: { roamId: string; sceneKind: RoamSceneKind; title: string; cwd?: string; targetWorkOrderId?: string },
+  ): Promise<{ agent: Agent; sessionId: string; sceneSwitchHeader?: string }> {
+    return this.withPoolSceneLock(poolWorkerId, async () => {
+      const sessionId = poolWorkerSessionId(poolWorkerId)
+      const existingActive = this.activePoolScenes.get(poolWorkerId)
+      const existingAgent = this.ctx.agents?.get?.(sessionId as SessionId)
+      if (existingAgent && existingAgent.status !== 'idle') {
+        throw new PoolWorkerSceneBusyError(
+          poolWorkerId,
+          existingActive,
+          `持久 Worker ${poolWorkerId} 当前正运行活跃回合，拒绝并发切换至 ${opts.sceneKind}（${opts.roamId}）`,
+        )
+      }
+      if (existingActive && existingActive.kind !== 'work_order' && existingActive.roamId !== opts.roamId) {
+        throw new PoolWorkerSceneBusyError(
+          poolWorkerId,
+          existingActive,
+          `持久 Worker ${poolWorkerId} 已绑定 ${existingActive.kind} 轮次（${existingActive.roamId}）`,
+        )
+      }
+      const homeDir = opts.cwd || this.host.poolWorkerHomeDir?.(poolWorkerId) || ''
+      const agent = await this.ensure(sessionId, homeDir, opts.title, 'roam')
+      const binding = this.bindings.get(agent)
+      if (!binding) throw new Error(`Persistent pool session binding missing for ${sessionId}`)
+      await this.maybeInjectLegacyPoolSeed(poolWorkerId, agent)
+
+      if (existingActive) {
+        this.host.onPoolSceneDeactivating?.(existingActive)
+        this.closeOpenWorkOrderSeqRange(poolWorkerId, existingActive, agent)
+        if (existingActive.kind === 'work_order') {
+          this.releaseDesktopWorkstation(existingActive.ticketId, 'environment', agent)
+        }
+      }
+      this.releaseSceneBindings(binding)
+
+      const nextScene: PoolWorkerActiveScene = {
+        kind: opts.sceneKind,
+        poolWorkerId,
+        roamId: opts.roamId,
+        ...(opts.targetWorkOrderId ? { targetWorkOrderId: opts.targetWorkOrderId } : {}),
+        activatedAt: new Date().toISOString(),
+      }
+      this.activePoolScenes.set(poolWorkerId, nextScene)
+      this.trySetSafeReadOnlyPermissionPreset(agent)
+      const sceneDisposers = binding.sceneDisposers ?? (binding.sceneDisposers = [])
+      const snapshot = typeof agent.session.snapshotEvents === 'function' ? agent.session.snapshotEvents() : []
+      this.host.onRoamSessionBound?.(opts.roamId, agent.id, snapshot)
+      this.installRoamSandbox(agent, sceneDisposers, opts.roamId, opts.sceneKind)
+      await this.ctx.sessionController.rename({ sessionId: sessionId as SessionId, title: opts.title }).catch(() => {})
+
+      const prevRecord = this.host.store.get(KV.ops.poolWorkerLastScene(poolWorkerId))
+      const sceneSwitchHeader = formatPoolSceneSwitchHeader(prevRecord, nextScene)
+      this.host.store.set(KV.ops.poolWorkerLastScene(poolWorkerId), {
+        kind: opts.sceneKind,
+        refId: opts.roamId,
+        label: sceneLabelOf(opts.sceneKind),
+        updatedAt: nextScene.activatedAt,
+      })
+      return { agent, sessionId, ...(sceneSwitchHeader ? { sceneSwitchHeader } : {}) }
+    })
+  }
+  /**
+   * Unbinds the active scene on `pool-worker-<poolWorkerId>` WITHOUT archiving or destroying the persistent session (CM-017).
+   * Disposes all scene-scoped tools/skills/prompts/guards, closes open work-order seq slices, and locks the session idle.
+   */
+  disarmPoolWorkerScene(poolWorkerId: string, match?: { ticketId?: string; roamId?: string }): boolean {
+    const active = this.activePoolScenes.get(poolWorkerId)
+    if (!active) return false
+    if (match?.ticketId && (active.kind !== 'work_order' || active.ticketId !== match.ticketId)) {
+      return false
+    }
+    if (match?.roamId && (active.kind === 'work_order' || active.roamId !== match.roamId)) {
+      return false
+    }
+    const sessionId = poolWorkerSessionId(poolWorkerId)
+    const agent = this.ctx.agents?.get?.(sessionId as SessionId)
+    this.host.onPoolSceneDeactivating?.(active)
+    this.closeOpenWorkOrderSeqRange(poolWorkerId, active, agent)
+    if (active.kind === 'work_order') {
+      this.releaseDesktopWorkstation(active.ticketId, 'environment', agent)
+    }
+    this.activePoolScenes.delete(poolWorkerId)
+    if (agent) {
+      const binding = this.bindings.get(agent)
+      if (binding) {
+        this.releaseSceneBindings(binding)
+        this.applyUnarmedPoolGuard(agent, binding)
+      }
+    }
+    this.host.onPoolSceneDisarmed?.(poolWorkerId, active)
+    return true
   }
   /** Resolves or creates session `id` in workspace `cwd`, initializes its role model, decorates it with prompts/skills/tools, sets permissions, and renames it to `title`. */
   async ensure(id: string, cwd: string, title: string, role: 'orchestrator' | 'worker' | 'roam'): Promise<Agent> {
@@ -411,7 +866,7 @@ export class Sessions {
     const settings = this.host.store.settings()
     await initializeRoleModel(ctx, result.agent, role === 'orchestrator' ? settings.eval.model : settings.executor.model)
     await this.decorate(result.agent)
-    if (role !== 'roam') {
+    if (role !== 'roam' && !poolWorkerIdOfSession(id)) {
       ctx.permissionPresets.set(result.agent.session, 'danger-full-access')
     }
     await ctx.sessionController.rename({ sessionId: id as SessionId, title })
@@ -421,8 +876,23 @@ export class Sessions {
   readSessionEventsReadOnly(sessionId: string, signal?: AbortSignal): Promise<readonly SessionEvent[]> {
     return readSessionEvents(this.ctx, sessionId as SessionId, signal)
   }
-  /** Immediately cancels a running `roam-<roamId>` DSH session without affecting any work-order Worker session. */
-  async cancelRoamSession(sessionId: string): Promise<void> {
+  /**
+   * Immediately cancels a running roam/dm/audit turn without affecting any work-order turn or destroying
+   * the persistent `pool-worker-<poolWorkerId>` session (CM-017).
+   */
+  async cancelRoamSession(sessionId: string, roamId?: string): Promise<void> {
+    const poolId = poolWorkerIdOfSession(sessionId)
+    if (poolId) {
+      const active = this.activePoolScenes.get(poolId)
+      if (!active || active.kind === 'work_order') return
+      if (roamId && active.roamId !== roamId) return
+      const agent = this.ctx.agents.get(sessionId as SessionId)
+      if (agent) {
+        agent.cancel({ kind: 'user' }, { keepInbox: false })
+        await agent.whenIdle().catch(() => {})
+      }
+      return
+    }
     if (!roamIdOfSession(sessionId)) return
     const agent = this.ctx.agents.get(sessionId as SessionId)
     if (agent) {
@@ -430,9 +900,9 @@ export class Sessions {
       await agent.whenIdle().catch(() => {})
     }
   }
-  /** Archives a finished `roam-<roamId>` session cleanly once idle (never touches Router or active work-order Workers). */
+  /** Archives a finished legacy `roam-<roamId>` session once idle; NEVER archives persistent `pool-worker-*` or Router sessions (CM-017). */
   async archiveRoamSession(sessionId: string): Promise<void> {
-    if (!roamIdOfSession(sessionId) || sessionId === this.host.masterId) return
+    if (poolWorkerIdOfSession(sessionId) || !roamIdOfSession(sessionId) || sessionId === this.host.masterId) return
     const registry = this.ctx.workspaceRegistry
     if (!registry || typeof registry.archiveSession !== 'function') return
     const sid = sessionId as SessionId
@@ -444,13 +914,13 @@ export class Sessions {
     await registry.archiveSession(sid, { stopActivity: false }).catch(() => {})
   }
   /**
-   * Archives a finished Worker session via DSH's durable `workspaceRegistry.archiveSession` WITHOUT deleting
-   * any persisted session transcript/logs. Strictly refuses non-worker sessions and the Router (`masterId`).
+   * Archives a finished legacy `worker-<ticketId>` session via DSH's durable `workspaceRegistry.archiveSession`
+   * WITHOUT deleting any persisted logs. Strictly refuses Router (`masterId`) AND persistent `pool-worker-*` sessions (CM-017).
    */
   async archiveWorkerSession(
     sessionId: string,
   ): Promise<'archived' | 'already_archived' | 'not_found' | 'active' | 'unsupported'> {
-    if (!sessionId || sessionId === this.host.masterId || !ticketOfSession(sessionId)) {
+    if (!sessionId || sessionId === this.host.masterId || poolWorkerIdOfSession(sessionId) || !ticketOfSession(sessionId)) {
       return 'unsupported'
     }
     const registry = this.ctx.workspaceRegistry
@@ -557,10 +1027,10 @@ export class Sessions {
   mayRead(sessionId: string, revision: number): boolean {
     return revision === this.promptVersion(sessionId).revision || (this.host.store.get(KV.sessions.prompts(sessionId)) ?? []).includes(revision)
   }
-  /** Returns a tool registrar for `agent` that renders tool output as JSON text and attaches `output.image` / F2 image blocks when present. */
-  private registerTool(agent: Agent, binding: SessionBinding): RegisterTool {
+  /** Returns a tool registrar for `agent` pushing disposers into `targetDisposers` (persistent or hot-swappable scene scope). */
+  private registerTool(agent: Agent, binding: SessionBinding, targetDisposers: (() => void)[] = binding.disposers): RegisterTool {
     return (name, description, schema, execute) => {
-      binding.disposers.push(agent.ctx.tools.register({ name, description, parameters: z.toJSONSchema(schema),
+      targetDisposers.push(agent.ctx.tools.register({ name, description, parameters: z.toJSONSchema(schema),
         output: { schema: { type: 'object', additionalProperties: true }, render: (_args, value) => {
           const image = value && typeof value === 'object' && 'image' in value ? (value as unknown as { image: ImageAttachmentRef }).image : undefined
           const extraImages = value && typeof value === 'object' && F2_RENDER_IMAGES_KEY in value
@@ -598,6 +1068,18 @@ export class Sessions {
   private async decorate(agent: Agent): Promise<void> {
     if (this.bindings.has(agent)) return
     const host = this.host
+    const poolWorkerId = poolWorkerIdOfSession(agent.id)
+    if (poolWorkerId) {
+      const binding: SessionBinding = { disposers: [], sceneDisposers: [], poolWorkerId }
+      this.bindings.set(agent, binding)
+      const snapshot = typeof agent.session.snapshotEvents === 'function' ? agent.session.snapshotEvents() : []
+      this.retryHealth.restore(agent.id, snapshot)
+      if (agent.status === 'idle') this.retryHealth.clear(agent.id)
+      this.updateModelHealth()
+      // Start locked-down until `activatePoolWorkOrderScene` or `activatePoolRoamScene` explicitly binds a scene!
+      this.applyUnarmedPoolGuard(agent, binding)
+      return
+    }
     const roamId = roamIdOfSession(agent.id)
     if (roamId && host.hasActiveRoam?.(roamId)) {
       this.decorateRoamSession(agent, roamId)
@@ -658,39 +1140,127 @@ export class Sessions {
       binding.disposers.push(...this.workOnly(agent, ticket!.id, false))
     }
   }
-  /**
-   * Decorates a `roam-<roamId>` session in isolated roaming sandbox mode (CM-016):
-   * - Dynamically registers ONLY the tools returned by Agent Center T unified MCP (`rel_roam_*`)
-   * - Permits built-in DSH web search (`web_search` / `web_fetch`) and per-Session isolated headless browser
-   *   (`mcp__playwright-mcp__*`, excluding local file upload) without touching `DesktopWorkstationLock`
-   * - Hard-denies EVERY dangerous host tool (Shell, FS read/write/edit, CUA, F2, PyCCD/other MCP, ops, Subagent, etc.)
-   * - Never acquires `DesktopWorkstationLock` and never loads work-order prompts or skills.
-   */
-  private decorateRoamSession(agent: Agent, roamId: string): void {
-    const host = this.host
-    const binding: SessionBinding = { disposers: [] }
-    this.bindings.set(agent, binding)
-    const snapshot = typeof agent.session.snapshotEvents === 'function' ? agent.session.snapshotEvents() : []
-    host.onRoamSessionBound?.(roamId, agent.id, snapshot)
-    binding.disposers.push(agent.ctx.systemPrompt.section({
-      name: 'dsh-superagent-roam-policy',
-      order: 9999,
-      interpolate: false,
-      complete: true,
-      text: () => host.roamPrompt?.(roamId) ?? '当前漫游轮次已结束，请停止操作。',
-    }))
-
-    const dynamicTools = (host.roamTools?.(roamId) ?? []).filter(t => !isForbiddenRoamHostTool(t.name))
-    const dynamicAllowSet = new Set<string>(dynamicTools.map(t => t.name))
-
-    // Hard-deny EVERY dangerous inherited parent tool (Shell, FS, CUA, F2, PyCCD/other MCP, ops, Subagent, browser file upload)
-    // while keeping built-in web search (`web_search`/`web_fetch`) and isolated headless browser (`mcp__playwright-mcp__*`).
+  /** Installs a locked-down idle guard on an unarmed `pool-worker-<id>` session so no tool executes outside an active scene. */
+  private applyUnarmedPoolGuard(agent: Agent, binding: SessionBinding): void {
+    const disposers = binding.sceneDisposers ?? (binding.sceneDisposers = [])
     const parent = scopeParentOf(agent)
     const denySet = new Set<string>()
     const getAll = agent.ctx.tools.getAll
     if (typeof getAll === 'function') {
       for (const def of getAll.call(agent.ctx.tools, parent)) {
-        if (def?.name && !isRoamAllowedWebOrBrowserTool(def.name) && (!dynamicAllowSet.has(def.name) || isForbiddenRoamHostTool(def.name))) {
+        if (def?.name) denySet.add(def.name)
+      }
+    }
+    if (denySet.size > 0) {
+      disposers.push(agent.ctx.tools.restrict({ deny: [...denySet] }))
+    }
+    disposers.push(agent.ctx.tools.guard(() => '当前持久 Worker 处于场景间待命状态，尚未激活工单/私聊/漫游/巡检上下文，禁止调用工具。'))
+  }
+  /** Hot-swaps work-order prompt, skills, tools, and guards onto a persistent `pool-worker-<id>` session (CM-017). */
+  private async applyPoolWorkOrderBindings(
+    agent: Agent,
+    binding: SessionBinding,
+    ticket: Ticket,
+    scene: Extract<PoolWorkerActiveScene, { kind: 'work_order' }>,
+  ): Promise<void> {
+    const host = this.host
+    const disposers = binding.sceneDisposers ?? (binding.sceneDisposers = [])
+    const snapshot = typeof agent.session.snapshotEvents === 'function' ? agent.session.snapshotEvents() : []
+    host.onWorkerSessionBound?.(ticket.id, agent.id, snapshot)
+    disposers.push(agent.ctx.systemPrompt.section({
+      name: 'dsh-superagent-policy',
+      order: 9999,
+      interpolate: false,
+      text: context => {
+        const version = this.promptFor(agent, context.signal !== undefined)
+        const current = host.store.tickets.get(ticket.id)
+        const composed = host.prompts.compose(version.config, 'worker', current ? host.environment(current) : undefined)
+        const identityBlock = current ? host.workerIdentityPrompt?.(current.id) : undefined
+        const workspaceHint = scene.workspaceDir
+          ? `## 当前工单独立工作目录\n- 本单（\`${scene.woId}\`）专属临时工作目录：\`${scene.workspaceDir}\`（所有下载/产物/脚本请严格限定在此目录内，绝不读写其他工单目录）。`
+          : undefined
+        return [
+          `[dsh-superagent prompt revision ${version.revision}]`,
+          composed,
+          ...(workspaceHint ? [workspaceHint] : []),
+          ...(identityBlock ? [identityBlock] : []),
+          ...(current ? [mandateInstructions(current.mandate)] : []),
+        ].filter(Boolean).join('\n\n')
+      },
+    }))
+    const skillScope = agent.ctx.inject(['skills'], scope => {
+      binding.scope = scope
+      binding.skills = undefined
+      this.bindSkills(binding, host.prompts.current())
+    })
+    disposers.push(() => {
+      binding.skills?.dispose()
+      binding.skills = undefined
+      binding.scope = undefined
+      skillScope.dispose().catch((error: unknown) => {
+        this.ctx.logger.warn('dsh-ops-superagent could not release a pool skill scope: %s', String(error))
+      })
+    })
+    await skillScope.await()
+    if (this.bindings.get(agent) !== binding) return
+    const register = this.registerTool(agent, binding, disposers)
+    for (const tool of host.tools(agent, ticket)) register(tool.name, tool.description, tool.schema, tool.execute)
+    disposers.push(...this.workOnly(agent, ticket.id, false))
+  }
+  /** Disposes all hot-swappable scene-scoped bindings (tools, skills, guards, prompt) on a persistent `pool-worker-*` agent. */
+  private releaseSceneBindings(binding: SessionBinding): void {
+    binding.skills?.dispose()
+    binding.skills = undefined
+    binding.scope = undefined
+    const sceneDisposers = binding.sceneDisposers
+    if (!sceneDisposers || sceneDisposers.length === 0) return
+    for (const dispose of sceneDisposers.splice(0).reverse()) {
+      try { dispose() } catch (error) {
+        this.ctx.logger.warn('dsh-superagent could not release a scene binding: %s', String(error))
+      }
+    }
+  }
+  /**
+   * Installs the scene-specific sandbox for `roam` / `admin_dm` / `order_stale_audit` into `targetDisposers`
+   * (used both by unified `pool-worker-*` hot-swapping and legacy direct `roam-*` sessions):
+   * - `roam`: T `rel_roam_*` + `web_search`/`web_fetch` + isolated headless browser (`mcp__playwright-mcp__*`, no file upload).
+   * - `admin_dm`: ONLY T `rel_roam_*` read-only DM tools (strictly denies Shell, FS, CUA, F2, ops, subagent, web_search, headless browser).
+   * - `order_stale_audit`: ONLY `[roam_get_context, roam_read_order, roam_send_dm, roam_finish]` ∩ T `rel_roam_*`
+   *   (strictly denies web_search, headless browser, Tieba post/reply/naming/like tools, Shell, FS, CUA, F2, ops, subagent).
+   */
+  private installRoamSandbox(
+    agent: Agent,
+    targetDisposers: (() => void)[],
+    roamId: string,
+    sceneKind: RoamSceneKind,
+  ): void {
+    const host = this.host
+    targetDisposers.push(agent.ctx.systemPrompt.section({
+      name: 'dsh-superagent-roam-policy',
+      order: 9999,
+      interpolate: false,
+      complete: true,
+      text: () => host.roamPrompt?.(roamId) ?? '当前轮次已结束，请停止操作。',
+    }))
+
+    const dynamicTools = (host.roamTools?.(roamId) ?? []).filter(t => {
+      if (isForbiddenRoamHostTool(t.name)) return false
+      if (sceneKind === 'order_stale_audit' && !AUDIT_ALLOWED_ROAM_TOOLS.has(t.name)) return false
+      return true
+    })
+    const dynamicAllowSet = new Set<string>(dynamicTools.map(t => t.name))
+
+    // Hard-deny EVERY dangerous inherited parent tool (and also deny web_search / browser when sceneKind !== 'roam')
+    const parent = scopeParentOf(agent)
+    const denySet = new Set<string>()
+    const getAll = agent.ctx.tools.getAll
+    if (typeof getAll === 'function') {
+      for (const def of getAll.call(agent.ctx.tools, parent)) {
+        if (
+          def?.name
+          && !isRoamSceneWebOrBrowserAllowed(sceneKind, def.name)
+          && (!dynamicAllowSet.has(def.name) || isForbiddenRoamHostTool(def.name))
+        ) {
           denySet.add(def.name)
         }
       }
@@ -702,6 +1272,18 @@ export class Sessions {
       'read', 'read_file', 'write', 'write_file', 'edit', 'edit_file', 'glob', 'grep', 'list_dir',
       'subagent', 'delegation', 'f2_discover', 'f2_call',
       'mcp__playwright-mcp__browser_file_upload',
+      ...(sceneKind !== 'roam'
+        ? [
+          'web_search',
+          'web_fetch',
+          'mcp__playwright-mcp__browser_navigate',
+          'mcp__playwright-mcp__browser_snapshot',
+          'mcp__playwright-mcp__browser_click',
+          'mcp__playwright-mcp__browser_take_screenshot',
+          'mcp__playwright-mcp__browser_type',
+          'mcp__playwright-mcp__browser_tabs',
+        ]
+        : []),
     ]
     for (const name of fallbackDangerousNames) {
       if (agent.ctx.tools.get(name, parent)) {
@@ -709,12 +1291,12 @@ export class Sessions {
       }
     }
     if (denySet.size > 0) {
-      binding.disposers.push(agent.ctx.tools.restrict({ deny: [...denySet] }))
+      targetDisposers.push(agent.ctx.tools.restrict({ deny: [...denySet] }))
     }
 
-    // Register ONLY the dynamically discovered T unified MCP roam tools using their authoritative JSON Schemas
+    // Register ONLY the dynamically discovered T unified MCP tools for this scene
     for (const t of dynamicTools) {
-      binding.disposers.push(agent.ctx.tools.register({
+      targetDisposers.push(agent.ctx.tools.register({
         name: t.name,
         description: t.description,
         parameters: t.parameters,
@@ -729,20 +1311,36 @@ export class Sessions {
       }))
     }
 
-    // Second defense-in-depth guard: reject post-close calls and any tool outside {T roam MCP, web_search/fetch, isolated headless browser}
-    binding.disposers.push(agent.ctx.tools.guard(execution => {
+    // Second defense-in-depth guard enforcing scene-specific strict allowlist & zero post-close calls
+    targetDisposers.push(agent.ctx.tools.guard(execution => {
       if (!host.hasActiveRoam?.(roamId)) {
-        return '当前漫游轮次已结束或已取消，禁止继续调用工具。'
+        return '当前轮次已结束或已取消，禁止继续调用工具。'
       }
-      if (isRoamAllowedWebOrBrowserTool(execution.name)) {
+      if (isRoamSceneWebOrBrowserAllowed(sceneKind, execution.name)) {
         return undefined
+      }
+      if (sceneKind === 'order_stale_audit' && !AUDIT_ALLOWED_ROAM_TOOLS.has(execution.name)) {
+        return '静默工单巡检模式（order_stale_audit）仅允许调用 [roam_get_context, roam_read_order, roam_send_dm, roam_finish]，严格禁用 web_search、无头浏览器、茶水间发帖/回帖/取名及任何本机或工单写工具。'
       }
       const allowed = host.roamAllowedTools?.(roamId) ?? dynamicAllowSet
       if (isForbiddenRoamHostTool(execution.name) || !allowed.has(execution.name)) {
-        return '漫游轮次处于只读安全沙箱，仅允许调用 Agent 中心 T 统一 MCP 动态下发的漫游工具、内置联网搜索（web_search）与独立无头浏览器（mcp__playwright-mcp__*），严禁调用任何本机 Shell、文件、CUA、F2 或工单写工具。'
+        return sceneKind === 'admin_dm'
+          ? '实时私聊轮次处于只读安全沙箱，仅允许调用 Agent 中心 T 授权的私聊只读工具，严禁调用 Shell、文件、CUA、F2、无头浏览器、联网搜索或工单写工具。'
+          : '漫游轮次处于只读安全沙箱，仅允许调用 Agent 中心 T 统一 MCP 动态下发的漫游工具、内置联网搜索（web_search）与独立无头浏览器（mcp__playwright-mcp__*），严禁调用任何本机 Shell、文件、CUA、F2 或工单写工具。'
       }
       return undefined
     }))
+  }
+  /** Decorates a legacy `roam-<roamId>` session in isolated sandbox mode. */
+  private decorateRoamSession(agent: Agent, roamId: string): void {
+    const host = this.host
+    const binding: SessionBinding = { disposers: [] }
+    this.bindings.set(agent, binding)
+    const snapshot = typeof agent.session.snapshotEvents === 'function' ? agent.session.snapshotEvents() : []
+    host.onRoamSessionBound?.(roamId, agent.id, snapshot)
+    const sceneKind = host.roamSceneKind?.(roamId)
+      ?? (roamId.startsWith('roam_audit_') ? 'order_stale_audit' : roamId.startsWith('roam_dm_') ? 'admin_dm' : 'roam')
+    this.installRoamSandbox(agent, binding.disposers, roamId, sceneKind)
   }
   /**
    * Whether a Session runs the router preset: as DSH's preset registry last selected it, read through the session projection
@@ -839,11 +1437,11 @@ export class Sessions {
    */
   private limitSubagent(agent: Agent): void {
     let parent = agent.session.header.parentSession
-    // Up the subagents' parents to the worker, which are loaded while their subagents run.
-    for (let depth = 0; parent !== undefined && ticketOfSession(parent) === undefined && depth < 8; depth++) {
+    // Up the subagents' parents to the worker (either legacy `worker-<ticketId>` or unified `pool-worker-<id>` in `work_order` scene).
+    for (let depth = 0; parent !== undefined && this.activeTicketForSession(parent) === undefined && depth < 8; depth++) {
       parent = this.ctx.agents.get(parent)?.session.header.parentSession
     }
-    const ticketId = parent === undefined ? undefined : ticketOfSession(parent)
+    const ticketId = parent === undefined ? undefined : this.activeTicketForSession(parent)
     if (ticketId === undefined || !this.host.store.tickets.get(ticketId)) return
     this.bindings.set(agent, { disposers: this.workOnly(agent, ticketId, true), subagent: true, parentTicketId: ticketId })
     this.host.onWorkerSubagentState?.(ticketId, agent.id, 'created')
@@ -904,6 +1502,7 @@ export class Sessions {
     const binding = this.bindings.get(agent)
     if (!binding) return
     this.bindings.delete(agent)
+    this.releaseSceneBindings(binding)
     binding.skills?.dispose()
     for (const dispose of binding.disposers.splice(0).reverse()) {
       try { dispose() } catch (error) { this.ctx.logger.warn('dsh-superagent could not release what it registered for a Session: %s', String(error)) }
@@ -912,6 +1511,7 @@ export class Sessions {
   /** Releases prompt sections, skills, desktop workstation locks, and tools registered by `Sessions` across all decorated agents. */
   dispose(): void {
     this.desktopSlot.forceReleaseAll()
+    this.activePoolScenes.clear()
     for (const agent of [...this.bindings.keys()]) this.release(agent)
   }
 }

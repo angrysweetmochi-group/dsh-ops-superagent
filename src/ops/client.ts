@@ -102,7 +102,37 @@ export interface WorkerPoolSyncItem {
 export interface WorkerPoolSyncPayload {
   host_id: string
   full_snapshot?: boolean
+  max_pool_workers?: number
   workers: WorkerPoolSyncItem[]
+}
+
+export interface WorkerPoolSpawnIdlePayload {
+  protocol?: string
+  reason?: string
+  work_order_id?: string
+  cooldown_rounds?: number
+  requested_at?: string
+  spawn_request_id?: string
+  request_id?: string
+  preferred_pool_worker_id?: string
+  controller_id?: string
+  result_endpoint?: string
+}
+
+export interface WorkerPoolSpawnIdleAckPayload {
+  ok: boolean
+  status?: 'spawning' | 'rejected'
+  pool_worker_id?: string
+  code?: string
+  message?: string
+  spawn_request_id?: string
+  request_id?: string
+  work_order_id?: string
+  cap?: number
+  active_count?: number
+  idle_count?: number
+  current_count?: number
+  max_pool_workers?: number
 }
 
 export interface WorkerPoolAcquirePayload {
@@ -2980,6 +3010,44 @@ export class OpsApiClient {
   /** Reports roaming admission/lifecycle status (`active` / `agent_busy` / `roam_unsupported` / `failed`) back to T (`POST /roam/status`). */
   reportRoamStatus(payload: RoamStatusReportPayload, signal?: AbortSignal) {
     return this.request<Record<string, unknown>>('POST', '/roam/status', {
+      body: payload,
+      signal,
+    })
+  }
+
+  private resolveOrgCallbackPath(rawEndpoint?: string, fallbackPath = '/org/worker-pool/spawn-idle-result'): string {
+    const trimmed = String(rawEndpoint ?? '').trim()
+    if (!trimmed) return fallbackPath
+    let candidatePath = trimmed
+    if (/^https?:\/\//i.test(trimmed)) {
+      try {
+        const base = new URL(this.baseUrl)
+        const parsed = new URL(trimmed)
+        if (parsed.origin !== base.origin) return fallbackPath
+        candidatePath = parsed.pathname
+      } catch {
+        return fallbackPath
+      }
+    }
+    const clean = candidatePath.startsWith('/') ? candidatePath : `/${candidatePath}`
+    const basePath = new URL(this.baseUrl).pathname.replace(/\/+$/, '')
+    let relative = clean
+    if (basePath && clean === basePath) return fallbackPath
+    if (basePath && clean.startsWith(`${basePath}/`)) {
+      relative = clean.slice(basePath.length)
+    }
+    if (!relative.startsWith('/org/')) return fallbackPath
+    return relative
+  }
+
+  /** Reports synchronous `worker_pool.spawn_idle` outcome back to T (`POST /org/worker-pool/spawn-idle-result` or event `result_endpoint`). */
+  ackSpawnIdleWorker(
+    payload: WorkerPoolSpawnIdleAckPayload,
+    signal?: AbortSignal,
+    resultEndpoint?: string,
+  ) {
+    const path = this.resolveOrgCallbackPath(resultEndpoint, '/org/worker-pool/spawn-idle-result')
+    return this.request<Record<string, unknown>>('POST', path, {
       body: payload,
       signal,
     })

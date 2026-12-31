@@ -14,8 +14,9 @@ import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import { existsSync, readFileSync, statSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { workerSessionId } from '../executor/dsh.ts'
-import type { PersistedPoolWorkerProfile, PersistedWorkerLease } from '../kv.ts'
-import { sanitizePoolMemoryText } from './worker-pool.ts'
+import type { PersistedPoolWorkerProfile, PersistedSessionSeqRange, PersistedWorkerLease } from '../kv.ts'
+import { filterEventsBySeqRanges } from './context-archive.ts'
+import { poolWorkerSessionId, sanitizePoolMemoryText } from './worker-pool.ts'
 
 const SAFE_SESSION_ID_RE = /^[A-Za-z0-9._-]{1,160}$/
 const MAX_JSONL_READ_BYTES = 2 * 1024 * 1024
@@ -50,6 +51,8 @@ export interface WorkerMemoryExtractorDeps {
   readonly getTicket?: (ticketId: string) => WorkerMemoryTicketInfo | undefined
   /** Optional lookup for persistent Worker profile metadata. */
   readonly getProfile?: (poolWorkerId: string) => PersistedPoolWorkerProfile | undefined
+  /** Optional lookup for per-(poolWorkerId, woId) session seq slices on unified `pool-worker-*` sessions (CM-017). */
+  readonly getOrderSeqRanges?: (poolWorkerId: string, workOrderId: string) => readonly PersistedSessionSeqRange[] | undefined
   /** Optional extra directories to inspect read-only for `<sessionId>.jsonl` cold archives. */
   readonly extraJsonlDirs?: () => readonly string[]
 }
@@ -504,6 +507,15 @@ export class WorkerMemoryExtractor {
     let title: string | undefined
     let updatedAt: string | undefined = leases[0]?.updatedAt
     const mergedEvents: SessionEvent[] = []
+    const effectivePoolId = String(opts.poolWorkerId ?? leases.find(l => l.poolWorkerId)?.poolWorkerId ?? '').trim()
+    if (effectivePoolId && this.deps.getOrderSeqRanges) {
+      const seqRanges = this.deps.getOrderSeqRanges(effectivePoolId, woId)
+      if (seqRanges && seqRanges.length > 0) {
+        const poolEvents = await this.readEventsForSession(poolWorkerSessionId(effectivePoolId), opts.signal)
+        const sliced = filterEventsBySeqRanges(poolEvents as ReadonlyArray<SessionEvent & { seq?: unknown }>, seqRanges)
+        if (sliced.length > 0) mergedEvents.push(...sliced)
+      }
+    }
     for (const tid of candidateTicketIds.slice(0, 3)) {
       const ticket = this.deps.getTicket?.(tid)
       if (!title && ticket?.title) title = ticket.title

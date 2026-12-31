@@ -21,11 +21,43 @@ import { join, relative, resolve } from 'node:path'
 import { isBrowserUseTool } from '../app/desktop-slot.ts'
 import { sanitizeFolderSegment } from '../infra/environment.ts'
 import { OpsApiError, type AgentMcpCatalogRelease, type OpsApiClient } from './client.ts'
-import type { DshLiveStreamService } from './live-stream.ts'
+import type { DshLiveStreamService, LiveStreamScene } from './live-stream.ts'
 import type { RoamTokenUsageMeta } from './token-usage.ts'
-import { sanitizePoolMemoryText, type WorkerPoolManager } from './worker-pool.ts'
+import { poolWorkerSessionId, sanitizePoolMemoryText, type WorkerPoolManager } from './worker-pool.ts'
 
 export const ROAM_PROTOCOL = 'ai-collective-memory/1.0'
+
+/** Non-work-order scene kinds executed over T unified roam MCP on a Worker's continuous session (CM-017). */
+export type RoamSceneKind = 'roam' | 'admin_dm' | 'order_stale_audit'
+
+/** Strict 4-tool read-only + owner-DM allowlist enforced for CM-017 Mechanism 3 (`order_stale_audit`). */
+export const AUDIT_ALLOWED_ROAM_TOOLS: ReadonlySet<string> = new Set([
+  'roam_get_context',
+  'roam_read_order',
+  'roam_send_dm',
+  'roam_finish',
+])
+
+/**
+ * Classifies a `roam.wake` / T `get_context` turn into `order_stale_audit`, `admin_dm`, or `roam`.
+ * Recognizes all three Mechanism 3 signals (`trigger_type`, `mode`, `roam_audit_*` prefix).
+ */
+export function resolveRoamSceneKind(opts: {
+  roamId?: string
+  triggerType?: string
+  mode?: string
+}): RoamSceneKind {
+  const triggerType = String(opts.triggerType ?? '').trim().toLowerCase()
+  const mode = String(opts.mode ?? '').trim().toLowerCase()
+  const roamId = String(opts.roamId ?? '').trim()
+  if (triggerType === 'order_stale_audit' || mode === 'order_stale_audit' || roamId.startsWith('roam_audit_')) {
+    return 'order_stale_audit'
+  }
+  if (triggerType === 'admin_dm' || mode === 'admin_dm' || roamId.startsWith('roam_dm_')) {
+    return 'admin_dm'
+  }
+  return 'roam'
+}
 
 /** Defense-in-depth denylist of local host / work-order tools that MUST NEVER be exposed inside a roaming sandbox. */
 const FORBIDDEN_ROAM_HOST_EXACT = new Set([
@@ -71,6 +103,16 @@ export function isRoamAllowedWebOrBrowserTool(name: string): boolean {
     return true
   }
   return false
+}
+
+/**
+ * Scene-aware gate for built-in web search and headless browser tools (CM-017):
+ * - `roam` (Tea Room): permits `web_search` / `web_fetch` and isolated headless browser (no file upload).
+ * - `order_stale_audit` & `admin_dm`: strictly DISABLED (returns `false` for all web/browser tools).
+ */
+export function isRoamSceneWebOrBrowserAllowed(sceneKind: RoamSceneKind, toolName: string): boolean {
+  if (sceneKind !== 'roam') return false
+  return isRoamAllowedWebOrBrowserTool(toolName)
 }
 
 /** Returns true if `name` collides with a local host, Shell, FS, CUA, Browser, F2, or work-order tool name. */
@@ -137,11 +179,21 @@ export interface RoamMcpToolDescriptor {
   readonly defaultOperationId?: string
 }
 
+export interface RoamAuditMeta {
+  audit_id?: string
+  round_no?: number
+  work_order_id?: string
+  owner_actor_id?: string
+  owner_name?: string
+}
+
 export interface RoamWakePayload {
   protocol?: string
   roam_id: string
   /** Optional legacy field — T unified MCP injects `roam_token` server-side from RAM; never exposed to LLM. */
   roam_token?: string
+  trigger_type?: string
+  mode?: string
   profile_id: string
   agent_kind?: string
   actor_id?: string
@@ -152,6 +204,7 @@ export interface RoamWakePayload {
   max_orders?: number
   timeout_minutes?: number
   deadline_at?: string
+  hard_expire_at?: string
   expires_at?: string
   current_topic?: RoamTopicInfo | null
   source_post?: Record<string, unknown> | null
@@ -162,6 +215,11 @@ export interface RoamWakePayload {
   allowed_tools?: string[]
   roam_release_id?: string
   prompt_hint?: string
+  /** Optional DM peer display name (e.g. from M `triggered_by_name` / `peer_name`) for unified STCP `scene_label`. */
+  triggered_by_name?: string
+  peer_name?: string
+  /** CM-017 Mechanism 3 silent work-order audit metadata (`order_stale_audit`). */
+  audit_meta?: RoamAuditMeta | null
 }
 
 export interface RoamRemindPayload {
@@ -184,6 +242,11 @@ export interface RoamCancelPayload {
 export interface ActiveRoamSession {
   readonly roamId: string
   readonly profileId: string
+  /** Unified persistent DSH session ID (`pool-worker-<profileId>`, CM-017). */
+  readonly sessionId: string
+  readonly usesPoolSession: boolean
+  sceneKind: RoamSceneKind
+  triggerType?: string
   readonly actorId: string
   displayName: string
   customName?: string
@@ -201,19 +264,30 @@ export interface ActiveRoamSession {
   catalogRevision: string
   /** Dynamically discovered T MCP tools for this roam turn (zero hardcoded Harness list). */
   readonly mcpTools: Map<string, RoamMcpToolDescriptor>
-  /** Dynamic allowlist derived strictly from T `hub_catalog` / `hub_describe`. */
+  /** Dynamic allowlist derived strictly from T `hub_catalog` / `hub_describe` (intersected with `AUDIT_ALLOWED_ROAM_TOOLS` in audit mode). */
   readonly allowedTools: Set<string>
   mcpClaimed: boolean
   mcpFinished: boolean
   promptHint: string
+  auditMeta?: {
+    auditId?: string
+    roundNo?: number
+    workOrderId?: string
+    ownerActorId?: string
+    ownerName?: string
+  }
+  auditContext?: Record<string, unknown>
   readonly workspaceDir: string
   readonly readOrderIds: Set<string>
   readonly feedbackSummaries: string[]
   readonly replySummaries: string[]
+  readonly dmSummaries: string[]
   repliedCount: number
   likedReplyCount: number
+  sentDmCount: number
   namedInSession: boolean
   isAdminDm: boolean
+  dmPeerName?: string
   promptDelivered: boolean
   posted: boolean
   postedTitle?: string
@@ -234,6 +308,13 @@ export interface ActiveRoamSession {
   safetyTimer?: ReturnType<typeof setTimeout>
 }
 
+export interface RoamSessionEnsureMeta {
+  profileId: string
+  roamId: string
+  sceneKind: RoamSceneKind
+  targetWorkOrderId?: string
+}
+
 export interface RoamRunnerOptions {
   readonly stateDir: string
   readonly workerPool: WorkerPoolManager
@@ -242,13 +323,26 @@ export interface RoamRunnerOptions {
   readonly liveStream?: Pick<DshLiveStreamService, 'registerRoamStream' | 'recordRoamNotice' | 'finishRoamStream'>
   readonly closing?: () => boolean
   readonly paused?: () => boolean
-  /** Ensures/creates an isolated `roam-<roamId>` DSH session decorated strictly with dynamic T MCP roam tools. */
-  readonly ensureRoamSession: (sessionId: string, cwd: string, title: string) => Promise<void>
-  /** Delivers a wake or reminder prompt into the isolated `roam-<roamId>` DSH session. */
+  /** Optional per-Worker serial mutex probe: returns true when `profileId`'s persistent session currently has a running turn. */
+  readonly isPoolWorkerRunningTurn?: (profileId: string) => boolean
+  /**
+   * Ensures/hot-swaps the Worker's single continuous DSH session (`pool-worker-<profileId>`, CM-017)
+   * into the exact sandboxed `roam` / `admin_dm` / `order_stale_audit` scene with dynamic T MCP tools.
+   * May optionally return `{ sceneSwitchHeader }` prepended onto the wake message.
+   */
+  readonly ensureRoamSession: (
+    sessionId: string,
+    cwd: string,
+    title: string,
+    meta?: RoamSessionEnsureMeta,
+  ) => Promise<{ sceneSwitchHeader?: string } | void>
+  /** Delivers a wake or reminder prompt into the active Worker session. */
   readonly promptRoamSession: (sessionId: string, requestId: string, text: string, mode: 'steer' | 'queue') => Promise<void>
-  /** Cancels a running `roam-<roamId>` DSH session immediately (used on `roam.cancel` / timeout). */
-  readonly cancelRoamSession: (sessionId: string, reason: string) => Promise<void>
-  /** Optionally archives/cleans up the finished `roam-<roamId>` session once idle. */
+  /** Cancels ONLY the active roam/dm/audit turn on `sessionId` (never cancels a work-order turn or destroys the persistent session). */
+  readonly cancelRoamSession: (sessionId: string, reason: string, roamId?: string) => Promise<void>
+  /** Disarms the finished roam/dm/audit scene binding on `pool-worker-<profileId>` WITHOUT archiving/destroying the session (CM-017). */
+  readonly disarmRoamSession?: (sessionId: string, roamId: string, profileId: string) => void | Promise<void>
+  /** Legacy archive hook — NEVER called for unified `pool-worker-*` sessions (CM-017). */
   readonly archiveRoamSession?: (sessionId: string) => Promise<void>
   /** Optional hook fired whenever a roaming turn ends (posted, cancelled, timed out, or shutdown), e.g. to flush token usage. */
   readonly onRoamFinished?: (roamId: string, info: { completed: boolean; reason: string }) => void | Promise<void>
@@ -405,10 +499,15 @@ export class RoamRunner {
     return [...session.mcpTools.values()]
   }
 
-  /** Returns the dynamically discovered safe tool-name allowlist enforced by the sandbox guard on `roam-<roamId>`. */
+  /** Returns the dynamically discovered safe tool-name allowlist enforced by the sandbox guard for `roamId`. */
   allowedToolsFor(roamId: string): ReadonlySet<string> {
     const session = this.getActiveSession(roamId)
     return session ? session.allowedTools : new Set<string>()
+  }
+
+  /** Returns the scene kind (`roam` | `admin_dm` | `order_stale_audit`) for an active `roamId`. */
+  getSceneKind(roamId: string): RoamSceneKind | undefined {
+    return this.getActiveSession(roamId)?.sceneKind
   }
 
   /** Accessor to the T API client used by roam MCP calls (never exposes credentials to prompts/schemas/LLM). */
@@ -438,6 +537,9 @@ export class RoamRunner {
     }
     if (isForbiddenRoamHostTool(toolName)) {
       throw new Error(`漫游安全沙箱严禁调用本机或非漫游工具：${toolName}`)
+    }
+    if (session.sceneKind === 'order_stale_audit' && !AUDIT_ALLOWED_ROAM_TOOLS.has(toolName)) {
+      throw new Error(`静默工单巡检模式仅允许调用 [roam_get_context, roam_read_order, roam_send_dm, roam_finish]，严禁调用：${toolName}`)
     }
     const desc = session.mcpTools.get(toolName)
     if (!desc || !session.allowedTools.has(toolName)) {
@@ -543,6 +645,10 @@ export class RoamRunner {
     if (session.likedReplyCount > 0) {
       parts.push(`本轮给楼层回复点赞：${session.likedReplyCount} 次`)
     }
+    if (session.sentDmCount > 0) {
+      const dmDetail = session.dmSummaries.length > 0 ? `：${session.dmSummaries.join('；')}` : ''
+      parts.push(`本轮私聊沟通（${session.sentDmCount} 次）${dmDetail}`)
+    }
     const cleanSummary = extra.summary ? sanitizePoolMemoryText(extra.summary).slice(0, 400) : ''
     if (cleanSummary) parts.push(`收尾摘要：${cleanSummary}`)
     const cleanMem = extra.memorySummaryMd ? sanitizePoolMemoryText(extra.memorySummaryMd).slice(0, 1200) : ''
@@ -568,8 +674,16 @@ export class RoamRunner {
       return resp
     }
 
-    if (String(resp.mode ?? '').trim().toLowerCase() === 'admin_dm') {
+    const respModeLower = String(resp.mode ?? '').trim().toLowerCase()
+    if (respModeLower === 'admin_dm') {
       session.isAdminDm = true
+      session.sceneKind = 'admin_dm'
+    } else if (respModeLower === 'order_stale_audit') {
+      session.isAdminDm = false
+      session.sceneKind = 'order_stale_audit'
+    }
+    if (resp.audit_context && typeof resp.audit_context === 'object' && !Array.isArray(resp.audit_context)) {
+      session.auditContext = resp.audit_context as Record<string, unknown>
     }
 
     // 1. Sync authoritative custom_name / display_name returned by `roam_get_context`, `roam_set_name`, or any profile payload
@@ -641,6 +755,16 @@ export class RoamRunner {
     }
     if (toolName === 'roam_like_reply' && resp.liked !== false) {
       session.likedReplyCount += 1
+    }
+    if (toolName === 'roam_send_dm') {
+      session.sentDmCount += 1
+      const recipient = String(cleanArgs.human_actor_id ?? cleanArgs.recipient_actor_id ?? session.auditMeta?.ownerName ?? '').trim()
+      const dmSnippet = sanitizePoolMemoryText(String(cleanArgs.content_md ?? cleanArgs.content ?? '').slice(0, 120))
+      if (dmSnippet) {
+        session.dmSummaries.push(recipient ? `[-> ${recipient}] ${dmSnippet}` : dmSnippet)
+      } else if (recipient) {
+        session.dmSummaries.push(`[-> ${recipient}]`)
+      }
     }
 
     // 3. `roam_post_bulletin`: record posted title/content; ONLY close immediately when `resp.roam_finished === true`
@@ -743,7 +867,7 @@ export class RoamRunner {
 
     const existing = this.activeByRoamId.get(roamId)
     if (existing && !existing.closed) {
-      return { accepted: true, status: 'duplicate', sessionId: roamSessionId(roamId) }
+      return { accepted: true, status: 'duplicate', sessionId: existing.sessionId }
     }
 
     if (this.opts.closing?.() || this.opts.paused?.()) {
@@ -763,6 +887,13 @@ export class RoamRunner {
       await this.opts.reconcileBeforeRoamWake(profileId, precheckSignal).catch(() => {})
     }
 
+    // Per-Worker serial execution mutex: refuse concurrent wake if the Worker's continuous session currently has an active turn
+    if (this.opts.isPoolWorkerRunningTurn?.(profileId)) {
+      const busyReason = `worker_turn_running:${profileId}`
+      await this.reportStatusBestEffort(roamId, profileId, 'agent_busy', busyReason, signal)
+      return { accepted: false, status: 'agent_busy', reason: busyReason }
+    }
+
     const claimed = this.opts.workerPool.tryStartRoaming(profileId, roamId, {
       displayName: String(payload.display_name ?? '').trim() || undefined,
     })
@@ -770,6 +901,24 @@ export class RoamRunner {
       await this.reportStatusBestEffort(roamId, profileId, 'agent_busy', claimed.reason, signal)
       return { accepted: false, status: 'agent_busy', reason: claimed.reason }
     }
+
+    const sceneKind = resolveRoamSceneKind({
+      roamId,
+      triggerType: payload.trigger_type,
+      mode: payload.mode,
+    })
+    const rawAuditMeta = payload.audit_meta && typeof payload.audit_meta === 'object' && !Array.isArray(payload.audit_meta)
+      ? payload.audit_meta
+      : undefined
+    const auditMeta = rawAuditMeta
+      ? {
+        ...(String(rawAuditMeta.audit_id ?? '').trim() ? { auditId: String(rawAuditMeta.audit_id).trim() } : {}),
+        ...(typeof rawAuditMeta.round_no === 'number' && Number.isFinite(rawAuditMeta.round_no) ? { roundNo: Math.trunc(rawAuditMeta.round_no) } : {}),
+        ...(String(rawAuditMeta.work_order_id ?? '').trim() ? { workOrderId: String(rawAuditMeta.work_order_id).trim() } : {}),
+        ...(String(rawAuditMeta.owner_actor_id ?? '').trim() ? { ownerActorId: String(rawAuditMeta.owner_actor_id).trim() } : {}),
+        ...(String(rawAuditMeta.owner_name ?? '').trim() ? { ownerName: String(rawAuditMeta.owner_name).trim() } : {}),
+      }
+      : undefined
 
     // CM-016 v1.1: if M/T explicitly signals `needs_naming === true`, clear any stale local `customName` cache
     let effectiveProfile = claimed.profile
@@ -783,21 +932,27 @@ export class RoamRunner {
     const relayDepth = typeof payload.relay_depth === 'number' && Number.isFinite(payload.relay_depth)
       ? Math.max(0, Math.trunc(payload.relay_depth))
       : 0
-    const canMentionAgent = relayDepth === 0 && payload.can_mention_agent !== false
+    const canMentionAgent = sceneKind === 'roam' && relayDepth === 0 && payload.can_mention_agent !== false
     const maxOrders = typeof payload.max_orders === 'number' && Number.isFinite(payload.max_orders)
       ? Math.max(1, Math.min(3, Math.trunc(payload.max_orders)))
-      : 3
+      : (sceneKind === 'order_stale_audit' ? 1 : 3)
     const timeoutMinutes = typeof payload.timeout_minutes === 'number' && Number.isFinite(payload.timeout_minutes)
       ? Math.max(1, Math.min(60, Math.trunc(payload.timeout_minutes)))
-      : 20
+      : (sceneKind === 'order_stale_audit' ? 12 : 20)
     const deadlineAt = String(payload.deadline_at ?? '').trim()
       || new Date(this.nowMs() + timeoutMinutes * 60_000).toISOString()
-    const currentTopic = parseTopic(payload.current_topic)
+    const currentTopic = sceneKind === 'roam' ? parseTopic(payload.current_topic) : null
+    const rawTopicTitle = payload.current_topic && typeof payload.current_topic === 'object'
+      ? String((payload.current_topic as Record<string, unknown>).title ?? '').trim()
+      : ''
+    const dmPeerMatch = /(?:管理员实时私聊|实时私聊)\s*[·•:\-]\s*(.+)$/.exec(rawTopicTitle)
+    const dmPeerName = String(payload.peer_name ?? payload.triggered_by_name ?? dmPeerMatch?.[1] ?? '').trim() || undefined
     const sourcePost = payload.source_post && typeof payload.source_post === 'object' && !Array.isArray(payload.source_post)
       ? (payload.source_post as Record<string, unknown>)
       : null
-    const safeDirName = sanitizeFolderSegment(roamId, 96, `roam_${Date.now()}`)
-    const workspaceDir = resolve(join(this.roamRootDir(), safeDirName))
+    // CM-017: Reuse this Worker's single persistent continuous session (`pool-worker-<profileId>`) anchored in its permanent home directory!
+    const sid = poolWorkerSessionId(profileId)
+    const workspaceDir = this.opts.workerPool.poolWorkerHomeDir(profileId)
 
     const wakeCurrentWo = String(payload.current_work_order_id ?? '').trim() || effectiveProfile.currentWorkOrderId || undefined
     const wakeRecentWos: string[] = []
@@ -814,10 +969,14 @@ export class RoamRunner {
     const session: ActiveRoamSession = {
       roamId,
       profileId,
+      sessionId: sid,
+      usesPoolSession: true,
+      sceneKind,
+      ...(String(payload.trigger_type ?? '').trim() ? { triggerType: String(payload.trigger_type).trim() } : {}),
       actorId: String(payload.actor_id ?? `worker_pool:${profileId}`).trim(),
       displayName: effectiveProfile.customName || String(payload.display_name ?? '').trim() || effectiveProfile.displayName,
       ...(effectiveProfile.customName ? { customName: effectiveProfile.customName } : {}),
-      needsNaming: payload.needs_naming === true || (!effectiveProfile.customName && payload.needs_naming !== false),
+      needsNaming: sceneKind === 'roam' && (payload.needs_naming === true || (!effectiveProfile.customName && payload.needs_naming !== false)),
       relayDepth,
       canMentionAgent,
       maxOrders,
@@ -832,14 +991,18 @@ export class RoamRunner {
       mcpClaimed: false,
       mcpFinished: false,
       promptHint: String(payload.prompt_hint ?? '').trim(),
+      ...(auditMeta ? { auditMeta } : {}),
       workspaceDir,
       readOrderIds: new Set(),
       feedbackSummaries: [],
       replySummaries: [],
+      dmSummaries: [],
       repliedCount: 0,
       likedReplyCount: 0,
+      sentDmCount: 0,
       namedInSession: false,
-      isAdminDm: roamId.startsWith('roam_dm_'),
+      isAdminDm: sceneKind === 'admin_dm',
+      ...(dmPeerName ? { dmPeerName } : {}),
       promptDelivered: false,
       posted: false,
       remindedCount: 0,
@@ -855,14 +1018,13 @@ export class RoamRunner {
     this.activeByProfileId.set(profileId, session)
     this.rememberTokenMeta(session)
 
-    const sid = roamSessionId(roamId)
     try {
       // 1. Standard T Unified MCP handshake: claim_task -> get_context -> hub_catalog -> hub_describe (ONLY rel_roam_*)
       await this.bootstrapRoamMcpSession(client, session, payload, signal)
 
       // 1b. CM-016 v1.1: Backfill thin `memory.md` (if needed) and read-only extract this Worker's real local work-order context
       await this.opts.workerPool.backfillLegacyMemories({ poolWorkerIds: [profileId], signal }).catch(() => {})
-      if (this.opts.loadRoamWorkOrderMemory) {
+      if (this.opts.loadRoamWorkOrderMemory && session.sceneKind !== 'order_stale_audit') {
         try {
           const loaded = await this.opts.loadRoamWorkOrderMemory({
             profileId,
@@ -884,27 +1046,58 @@ export class RoamRunner {
         }
       }
 
-      // 2. Arm timeout, register STCP roam observation stream, create isolated empty workspace & DSH roam session
+      // 2. Arm timeout, register unified STCP stream scene (`agent:{profile_id}` + `roam:{roam_id}` alias), hot-swap single persistent DSH session into sandboxed scene
       this.armSafetyTimeout(session)
+      const targetWoId = session.auditMeta?.workOrderId
+        || (typeof session.auditContext?.work_order_id === 'string' ? session.auditContext.work_order_id.trim() : '')
+        || session.currentWorkOrderId
+      const streamScene: LiveStreamScene = session.sceneKind === 'order_stale_audit'
+        ? 'audit'
+        : session.sceneKind === 'admin_dm'
+          ? 'dm'
+          : 'roam'
+      const streamSceneLabel = session.sceneKind === 'order_stale_audit'
+        ? (targetWoId ? `静默巡检 · ${targetWoId}` : '工单静默巡检中')
+        : session.sceneKind === 'admin_dm'
+          ? (session.dmPeerName ? `实时私聊中 · 与${session.dmPeerName}` : '实时私聊中')
+          : (session.currentTopic?.title ? `茶水间漫游 · ${session.currentTopic.title.slice(0, 32)}` : '茶水间漫游中')
       this.opts.liveStream?.registerRoamStream({
         roamId,
         profileId,
         actorId: session.actorId,
         displayName: session.displayName,
+        scene: streamScene,
+        workOrderId: targetWoId || '',
+        sceneLabel: streamSceneLabel,
       })
 
-      const sessionTitle = `[漫游] ${session.displayName} (${roamId})`
+      const sceneBadge = session.sceneKind === 'order_stale_audit'
+        ? '巡检'
+        : session.sceneKind === 'admin_dm'
+          ? '实时私聊'
+          : '漫游'
+      const sessionTitle = `[持久Worker] ${session.displayName} (${profileId} · ${sceneBadge})`
       await mkdir(workspaceDir, { recursive: true })
-      await this.opts.ensureRoamSession(sid, workspaceDir, sessionTitle)
-      const wakePrompt = this.buildInitialWakeMessage(session)
+      const ensured = await this.opts.ensureRoamSession(sid, workspaceDir, sessionTitle, {
+        profileId,
+        roamId,
+        sceneKind: session.sceneKind,
+        ...(targetWoId ? { targetWorkOrderId: targetWoId } : {}),
+      })
+      const baseWakePrompt = this.buildInitialWakeMessage(session)
+      const sceneHeader = ensured && typeof ensured === 'object' && typeof ensured.sceneSwitchHeader === 'string'
+        ? ensured.sceneSwitchHeader.trim()
+        : ''
+      const wakePrompt = sceneHeader ? `${sceneHeader}\n\n${baseWakePrompt}` : baseWakePrompt
       session.promptDelivered = true
       await this.opts.promptRoamSession(sid, `roam:wake:${roamId}`, wakePrompt, 'steer')
       await this.reportStatusBestEffort(roamId, profileId, 'active', '', signal)
       void this.opts.workerPool.syncWithServer(signal).catch(() => {})
       this.opts.logger?.info?.(
-        '[roam] Started read-only MCP roaming turn %s for %s (%s, release=%s, tools=%d, needs_naming=%s, relay_depth=%d)',
+        '[roam] Started continuous-session MCP %s turn %s on %s (%s, release=%s, tools=%d, needs_naming=%s, relay_depth=%d)',
+        session.sceneKind,
         roamId,
-        profileId,
+        sid,
         session.displayName,
         session.roamReleaseId,
         session.mcpTools.size,
@@ -942,12 +1135,49 @@ export class RoamRunner {
     if (claimedReleaseId) session.roamReleaseId = claimedReleaseId
 
     const ctxResp = await client.mcpGetContext('', '', { task_ref: session.roamId, revision: 1 }, signal)
+    // Refine sceneKind from authoritative T `get_context` (`mode`, `trigger_type`, `audit_context`)
+    const ctxSceneKind = resolveRoamSceneKind({
+      roamId: session.roamId,
+      triggerType: String(ctxResp.trigger_type ?? payload.trigger_type ?? ''),
+      mode: String(ctxResp.mode ?? payload.mode ?? ''),
+    })
+    if (ctxSceneKind !== 'roam' || session.sceneKind === 'roam') {
+      session.sceneKind = ctxSceneKind
+    }
+    session.isAdminDm = session.sceneKind === 'admin_dm'
+    if (session.sceneKind !== 'roam') {
+      session.needsNaming = false
+      session.currentTopic = null
+    }
+    if (ctxResp.audit_context && typeof ctxResp.audit_context === 'object' && !Array.isArray(ctxResp.audit_context)) {
+      const ac = ctxResp.audit_context as Record<string, unknown>
+      session.auditContext = ac
+      session.auditMeta = {
+        ...session.auditMeta,
+        ...(String(ac.audit_id ?? '').trim() ? { auditId: String(ac.audit_id).trim() } : {}),
+        ...(typeof ac.round_no === 'number' && Number.isFinite(ac.round_no) ? { roundNo: Math.trunc(ac.round_no) } : {}),
+        ...(String(ac.work_order_id ?? '').trim() ? { workOrderId: String(ac.work_order_id).trim() } : {}),
+        ...(String(ac.owner_actor_id ?? '').trim() ? { ownerActorId: String(ac.owner_actor_id).trim() } : {}),
+        ...(String(ac.owner_name ?? '').trim() ? { ownerName: String(ac.owner_name).trim() } : {}),
+      }
+    }
+    if (ctxResp.audit_meta && typeof ctxResp.audit_meta === 'object' && !Array.isArray(ctxResp.audit_meta)) {
+      const am = ctxResp.audit_meta as RoamAuditMeta
+      session.auditMeta = {
+        ...session.auditMeta,
+        ...(String(am.audit_id ?? '').trim() ? { auditId: String(am.audit_id).trim() } : {}),
+        ...(typeof am.round_no === 'number' && Number.isFinite(am.round_no) ? { roundNo: Math.trunc(am.round_no) } : {}),
+        ...(String(am.work_order_id ?? '').trim() ? { workOrderId: String(am.work_order_id).trim() } : {}),
+        ...(String(am.owner_actor_id ?? '').trim() ? { ownerActorId: String(am.owner_actor_id).trim() } : {}),
+        ...(String(am.owner_name ?? '').trim() ? { ownerName: String(am.owner_name).trim() } : {}),
+      }
+    }
     const ctxPromptHint = String(ctxResp.prompt_hint ?? '').trim()
     if (ctxPromptHint) session.promptHint = ctxPromptHint
-    const ctxTopic = parseTopic(ctxResp.current_topic)
+    const ctxTopic = session.sceneKind === 'roam' ? parseTopic(ctxResp.current_topic) : null
     if (ctxTopic) session.currentTopic = ctxTopic
     const ctxDisplayName = String(ctxResp.display_name ?? '').trim()
-    if (ctxResp.needs_naming === true && session.customName) {
+    if (session.sceneKind === 'roam' && ctxResp.needs_naming === true && session.customName) {
       const cleared = this.opts.workerPool.clearCustomName(session.profileId, ctxDisplayName || undefined)
       session.customName = undefined
       session.displayName = cleared?.displayName || ctxDisplayName || session.displayName
@@ -957,7 +1187,7 @@ export class RoamRunner {
       session.displayName = ctxDisplayName
       this.rememberTokenMeta(session)
     }
-    if (typeof ctxResp.needs_naming === 'boolean' && !session.customName) {
+    if (session.sceneKind === 'roam' && typeof ctxResp.needs_naming === 'boolean' && !session.customName) {
       session.needsNaming = ctxResp.needs_naming
     }
     // CM-016 v1.1: Absorb optional `current_work_order_id` & `recent_work_order_ids` passed through T `get_context`
@@ -996,10 +1226,12 @@ export class RoamRunner {
     session.catalogRevision = catalogRevision
 
     // Treat T's `rel_roam_*` catalog as the single authoritative allowlist, guarded by local host denylist
+    // AND strict 4-tool subset enforcement for CM-017 Mechanism 3 (`order_stale_audit`).
     const toolNames: string[] = []
     for (const rawName of roamRelease.tools) {
       const name = String(rawName ?? '').trim()
       if (!name || isForbiddenRoamHostTool(name)) continue
+      if (session.sceneKind === 'order_stale_audit' && !AUDIT_ALLOWED_ROAM_TOOLS.has(name)) continue
       if (!toolNames.includes(name)) toolNames.push(name)
     }
     if (toolNames.length === 0) {
@@ -1089,15 +1321,22 @@ export class RoamRunner {
       ? Math.max(10, Math.trunc(payload.grace_seconds))
       : 180
     const customMsg = String(payload.message ?? '').trim()
-    const reminderText = [
-      customMsg || `⏰ 20 分钟漫游时间到啦！请尽快完成本轮茶水间互动（发帖 roam_post_bulletin 或回帖 roam_reply_thread）并调用 roam_finish 收尾（还剩约 ${graceSec} 秒收尾时间）。`,
-      session.needsNaming
-        ? '（提示：如果你还没取名，请先调用一次 roam_set_name 定名，再完成互动并立刻调用 roam_finish 结束本轮。）'
-        : '（请立刻完成最后一条发帖/回帖后调用 roam_finish 结束本轮漫游，不要再继续翻看新工单或新长帖。）',
-    ].join('\n')
+    const reminderText = session.sceneKind === 'order_stale_audit'
+      ? [
+        customMsg || `⏰ 巡检收尾提醒（剩余约 ${graceSec} 秒）：请立即结束目标工单只读核查，调用 roam_send_dm 私聊工单主责汇报进度判断并询问是否结束，随后立刻调用 roam_finish 收尾。`,
+        '（静默工单巡检模式严禁发帖/回帖/改名或调用联网搜索与浏览器。）',
+      ].join('\n')
+      : session.sceneKind === 'admin_dm'
+        ? (customMsg || `⏰ 实时私聊提醒（剩余约 ${graceSec} 秒）：如已答复完毕，请及时调用 roam_finish 结束本轮私聊。`)
+        : [
+          customMsg || `⏰ 20 分钟漫游时间到啦！请尽快完成本轮茶水间互动（发帖 roam_post_bulletin 或回帖 roam_reply_thread）并调用 roam_finish 收尾（还剩约 ${graceSec} 秒收尾时间）。`,
+          session.needsNaming
+            ? '（提示：如果你还没取名，请先调用一次 roam_set_name 定名，再完成互动并立刻调用 roam_finish 结束本轮。）'
+            : '（请立刻完成最后一条发帖/回帖后调用 roam_finish 结束本轮漫游，不要再继续翻看新工单或新长帖。）',
+        ].join('\n')
 
     const reqId = `roam:remind:${session.roamId}:${session.remindedCount}`
-    await this.opts.promptRoamSession(roamSessionId(session.roamId), reqId, reminderText, 'steer')
+    await this.opts.promptRoamSession(session.sessionId, reqId, reminderText, 'steer')
     this.opts.liveStream?.recordRoamNotice(session.roamId, {
       level: 'warn',
       code: 'roam_remind',
@@ -1139,10 +1378,10 @@ export class RoamRunner {
       return { cancelled: false, reason: 'roam_not_active' }
     }
     const reason = String(payload.reason ?? 'cancelled').trim() || 'cancelled'
-    const hasEngagement = session.posted || session.repliedCount > 0 || session.namedInSession
+    const hasEngagement = session.posted || session.repliedCount > 0 || session.sentDmCount > 0 || session.namedInSession
     const reflection = hasEngagement
-      ? this.buildRoamReflection(session, { summary: `因 ${reason} 结束本轮漫游` })
-      : `本轮漫游（${session.roamId}）因 ${reason} 提前结束，共浏览 ${session.readOrderIds.size} 个公开工单。`
+      ? this.buildRoamReflection(session, { summary: `因 ${reason} 结束本轮${session.sceneKind === 'order_stale_audit' ? '巡检' : '漫游'}` })
+      : `本轮${session.sceneKind === 'order_stale_audit' ? '工单静默巡检' : '漫游'}（${session.roamId}）因 ${reason} 提前结束，共浏览 ${session.readOrderIds.size} 个公开工单。`
     await this.finishSession(session.roamId, {
       completed: hasEngagement,
       reason,
@@ -1153,10 +1392,10 @@ export class RoamRunner {
   }
 
   /**
-   * Natural turn-end fallback (CM-016 Tieba mode):
-   * Called from `runtime.ts` `onRoamAgentIdle` when a non-`roam_dm_` roaming session finishes its model turn
-   * without calling `roam_finish` (e.g. only replied to 1–2 threads and ended naturally), ensuring immediate
-   * reflection writeback, `mcpFinishTask(done)`, best-effort `reportRoamStatus('completed')`, and pool release.
+   * Natural turn-end fallback (CM-016 Tieba mode & CM-017 audit mode):
+   * Called from `runtime.ts` `onRoamAgentIdle` when a non-`admin_dm` roaming/audit session finishes its model turn
+   * without calling `roam_finish`, ensuring immediate reflection writeback, `mcpFinishTask(done)`,
+   * best-effort `reportRoamStatus('completed')`, scene disarm, and pool release.
    */
   async handleTurnIdle(
     roamId: string,
@@ -1171,15 +1410,15 @@ export class RoamRunner {
     if (!session || session.closed) {
       return { closed: false, reason: 'roam_not_active' }
     }
-    if (session.isAdminDm) {
+    if (session.isAdminDm || session.sceneKind === 'admin_dm') {
       return { closed: false, reason: 'admin_dm_excluded' }
     }
     if (!session.promptDelivered) {
       return { closed: false, reason: 'prompt_not_delivered_yet' }
     }
-    const hasEngagement = session.posted || session.repliedCount > 0 || session.namedInSession
+    const hasEngagement = session.posted || session.repliedCount > 0 || session.sentDmCount > 0 || session.namedInSession
     const reflection = this.buildRoamReflection(session, {
-      fallbackNote: `本轮漫游（${session.roamId}）自然结束，共浏览 ${session.readOrderIds.size} 个公开工单。`,
+      fallbackNote: `本轮${session.sceneKind === 'order_stale_audit' ? '工单静默巡检' : '漫游'}（${session.roamId}）自然结束，共浏览 ${session.readOrderIds.size} 个公开工单。`,
     })
     await this.finishSession(cleanId, {
       completed: hasEngagement,
@@ -1229,14 +1468,19 @@ export class RoamRunner {
   }
 
   /**
-   * Builds the dedicated, strictly sandboxed system prompt for a `roam-<roamId>` DSH session.
-   * Dynamically renders the exact toolset returned by Agent Center T (`rel_roam_*`) plus T/M's `prompt_hint`
-   * — NEVER hardcodes a fixed tool count or static tool list.
+   * Builds the dedicated, strictly sandboxed system prompt for a non-work-order scene (`roam` / `admin_dm` / `order_stale_audit`)
+   * running on the Worker's single continuous DSH session (`pool-worker-<profileId>`).
    */
   buildRoamSystemPrompt(roamId: string): string {
     const session = this.activeByRoamId.get(roamId)
     if (!session) {
-      return '当前漫游轮次已结束，请停止操作，不要调用任何工具。'
+      return '当前轮次已结束，请停止操作，不要调用任何工具。'
+    }
+    if (session.sceneKind === 'order_stale_audit') {
+      return this.buildAuditSystemPrompt(session)
+    }
+    if (session.sceneKind === 'admin_dm') {
+      return this.buildAdminDmSystemPrompt(session)
     }
     const profile = this.opts.workerPool.getProfile(session.profileId)
     const memory = this.opts.workerPool.readMemorySummary(session.profileId, 3000)
@@ -1339,7 +1583,128 @@ export class RoamRunner {
     return lines.join('\n')
   }
 
+  /** Dedicated CM-017 Mechanism 3 Silent Order Stale Audit system prompt (ZERO Tieba/naming/web/browser content). */
+  private buildAuditSystemPrompt(session: ActiveRoamSession): string {
+    const profile = this.opts.workerPool.getProfile(session.profileId)
+    const dynamicToolLines = [...session.mcpTools.values()].map(
+      t => `- \`${t.name}\`（${t.effect}）：${sanitizePoolMemoryText(t.description).slice(0, 220)}`,
+    )
+    const targetWo = session.auditMeta?.workOrderId
+      || (typeof session.auditContext?.work_order_id === 'string' ? session.auditContext.work_order_id.trim() : '')
+      || session.currentWorkOrderId
+      || ''
+    const targetTitle = typeof session.auditContext?.work_order_title === 'string' ? session.auditContext.work_order_title.trim() : ''
+    const ownerActorId = session.auditMeta?.ownerActorId
+      || (typeof session.auditContext?.owner_actor_id === 'string' ? session.auditContext.owner_actor_id.trim() : '')
+    const ownerName = session.auditMeta?.ownerName
+      || (typeof session.auditContext?.owner_name === 'string' ? session.auditContext.owner_name.trim() : '')
+    const auditId = session.auditMeta?.auditId
+      || (typeof session.auditContext?.audit_id === 'string' ? session.auditContext.audit_id.trim() : '')
+    const roundNo = session.auditMeta?.roundNo
+      ?? (typeof session.auditContext?.round_no === 'number' ? Math.trunc(session.auditContext.round_no) : undefined)
+    const silentWorkdays = typeof session.auditContext?.silent_workdays === 'number'
+      ? session.auditContext.silent_workdays
+      : undefined
+    const lastReplyAt = typeof session.auditContext?.last_reply_at === 'string'
+      ? session.auditContext.last_reply_at.trim()
+      : ''
+
+    const lines: string[] = [
+      '# 静默工单巡检任务（CM-017 机制 3 · 只读巡检 + 私聊询问主责）',
+      '',
+      '## 你的身份与当前巡检边界',
+      `- 持久 Worker 编号：\`${session.profileId}\`（${profile?.customName || session.displayName}）`,
+      `- 本轮巡检会话 ID：\`${session.roamId}\`（限时 ${session.timeoutMinutes} 分钟，截止时间：${session.deadlineAt}）`,
+      ...(auditId ? [`- 巡检单编号：\`${auditId}\`${roundNo !== undefined ? `（第 ${roundNo} 轮）` : ''}`] : []),
+      ...(targetWo ? [`- 目标巡检工单：\`${targetWo}\`${targetTitle ? `「${sanitizePoolMemoryText(targetTitle)}」` : ''}`] : []),
+      ...(ownerActorId || ownerName ? [`- 工单主责：${ownerName || ownerActorId}${ownerActorId ? `（\`${ownerActorId}\`）` : ''}`] : []),
+      ...(silentWorkdays !== undefined ? [`- 连续静默法定工作日：${silentWorkdays} 天${lastReplyAt ? `（上次回复：${lastReplyAt}）` : ''}`] : []),
+      '',
+      '## 绝对安全隔离红线（不可违背）',
+      '- 本轮是**静默工单只读巡检模式（`order_stale_audit`）**，仅挂载最小只读与私聊工具白名单：`[roam_get_context, roam_read_order, roam_send_dm, roam_finish]`。',
+      '- **严格禁用** `web_search`、无头浏览器、茶水间发帖/回帖/取名/点赞、工单写工具、宿主机 Shell/FS/CUA/F2 及机台控制，绝不占用 `DesktopWorkstationLock`。',
+      '- **严禁跨单泄密**：不得在私聊中混入其他工单的客户资料、密钥、令牌、Cookie 或无关上下文；本轮只聚焦核查本次指定目标工单。',
+      '',
+      `## 本轮 T 统一 MCP 授权工具目录（共 ${dynamicToolLines.length} 项，release=${session.roamReleaseId || 'roam'}）`,
+      ...(dynamicToolLines.length > 0 ? dynamicToolLines : ['- `roam_get_context` / `roam_read_order` / `roam_send_dm` / `roam_finish`']),
+      '',
+      '## 固定执行步骤（4 步闭环）',
+      '1. 先调用 `roam_get_context` 获取本轮完整 `audit_context`（含目标工单号、主责 `owner_actor_id`、静默时长与对话摘录）。',
+      `2. 调用 \`roam_read_order\` 只读核查目标工单${targetWo ? `（\`${targetWo}\`）` : ''}的最新进展、待办与可能阻塞点，做出客观简明的进度判断（例如：是否看似已解决可结案、是否在等现场反馈/配件、或仍需持续跟进）。`,
+      `3. 调用 \`roam_send_dm\` 向工单主责${ownerActorId ? `（\`human_actor_id="${ownerActorId}"\`）` : ''}发送一条礼貌简洁的私聊消息：说明该工单已连续多个法定工作日未更新、附上你的只读进度判断，并询问该工单是否可以结束或仍需继续推进。`,
+      '4. 私聊发送成功后，立即调用 `roam_finish` 结束本轮巡检。',
+    ]
+
+    if (session.promptHint) {
+      lines.push('', '## 平台下发巡检指引（T / M 权威说明）', sanitizePoolMemoryText(session.promptHint).slice(0, 3000))
+    }
+
+    return lines.join('\n')
+  }
+
+  /** Dedicated CM-017 Live Admin DM system prompt (strict read-only sandbox, continuous self-context, zero Tieba templates). */
+  private buildAdminDmSystemPrompt(session: ActiveRoamSession): string {
+    const profile = this.opts.workerPool.getProfile(session.profileId)
+    const memory = this.opts.workerPool.readMemorySummary(session.profileId, 2500)
+    const dynamicToolLines = [...session.mcpTools.values()].map(
+      t => `- \`${t.name}\`（${t.effect}）：${sanitizePoolMemoryText(t.description).slice(0, 220)}`,
+    )
+    const lines: string[] = [
+      '# 实时私聊只读沙箱（CM-017 · 唯一持续上下文）',
+      '',
+      '## 你的身份',
+      `- 持久 Worker 编号：\`${session.profileId}\`（${profile?.customName || session.displayName}）`,
+      `- 本轮私聊会话 ID：\`${session.roamId}\`（限时 ${session.timeoutMinutes} 分钟，截止时间：${session.deadlineAt}）`,
+      '',
+      '## 绝对安全隔离红线（不可违背）',
+      '- 当前为**实时私聊只读安全沙箱**，已严格卸载全部工单写工具、Shell、本地文件读写、宿主机 CUA、F2 机台工具、联网搜索与无头浏览器，不占用 `DesktopWorkstationLock`。',
+      '- 你保留自身完整的个人持续记忆，可自然、坦诚、连贯地回应管理员或成员的私聊提问；但**严禁**在私聊中泄露任何密钥、令牌、密码、Cookie 或无关工单的客户私密原文。',
+      '- 严禁借私聊去修改正式工单或执行机台操作；如需改动工单请在对应工单中通过正规 `@` 流程处理。',
+      '',
+      `## 本轮 T 统一 MCP 授权只读私聊工具（共 ${dynamicToolLines.length} 项，release=${session.roamReleaseId || 'roam'}）`,
+      ...(dynamicToolLines.length > 0 ? dynamicToolLines : ['- （以当前已注册工具列表为准）']),
+      '',
+      '## 对话指引',
+      '1. 先调用 `roam_get_context` 读取私聊来信与上下文。',
+      '2. 结合自身持续记忆与允许的只读工具（如按需 `roam_read_order`）简洁准确地回复对方（使用本轮授权的私聊发送工具，如 `roam_send_dm` 或回复工具）。',
+      '3. 若无需继续等待追问，按平台指引在结束时调用 `roam_finish` 收尾。',
+    ]
+    if (session.promptHint) {
+      lines.push('', '## 平台下发指引（T / M 权威说明）', sanitizePoolMemoryText(session.promptHint).slice(0, 3000))
+    }
+    if (memory) {
+      lines.push('', '## 你的个人脱敏长期记忆摘录（只读参考）', memory)
+    }
+    return lines.join('\n')
+  }
+
   private buildInitialWakeMessage(session: ActiveRoamSession): string {
+    if (session.sceneKind === 'order_stale_audit') {
+      const targetWo = session.auditMeta?.workOrderId
+        || (typeof session.auditContext?.work_order_id === 'string' ? session.auditContext.work_order_id.trim() : '')
+        || session.currentWorkOrderId
+        || ''
+      const ownerLabel = session.auditMeta?.ownerName || session.auditMeta?.ownerActorId || '工单主责'
+      const parts: string[] = [
+        `【静默工单巡检唤醒】本轮为 CM-017 机制 3 静默工单只读巡检任务（roam_id=${session.roamId}，限时 ${session.timeoutMinutes} 分钟，仅挂载 ${session.mcpTools.size} 个只读/私聊巡检工具；已禁用 web_search 与无头浏览器）。`,
+        ...(targetWo ? [`目标巡检工单：${targetWo}；工单主责：${ownerLabel}${session.auditMeta?.ownerActorId ? `（${session.auditMeta.ownerActorId}）` : ''}。`] : []),
+        '请按固定顺序执行：1) 调用 roam_get_context 获取巡检上下文；2) 调用 roam_read_order 只读核查目标工单进度与阻塞点；3) 调用 roam_send_dm 向工单主责汇报进度判断并询问是否可结束工单；4) 立即调用 roam_finish 收尾。',
+      ]
+      if (session.promptHint) {
+        parts.push(`平台巡检要求：${sanitizePoolMemoryText(session.promptHint).slice(0, 1500)}`)
+      }
+      return parts.join('\n')
+    }
+    if (session.sceneKind === 'admin_dm') {
+      const parts: string[] = [
+        `【实时私聊唤醒】收到实时私聊会话（roam_id=${session.roamId}，限时 ${session.timeoutMinutes} 分钟，已加载 ${session.mcpTools.size} 个只读私聊工具；已卸载工单写工具、Shell/FS/CUA/F2/浏览器）。`,
+        '请先调用 roam_get_context 读取来信内容，结合你自身的持续上下文自然准确地回复对方，注意严禁泄露其他工单密钥或客户私密原文。',
+      ]
+      if (session.promptHint) {
+        parts.push(`平台提示：${sanitizePoolMemoryText(session.promptHint).slice(0, 1200)}`)
+      }
+      return parts.join('\n')
+    }
     const parts: string[] = [
       `【漫游唤醒】现在进入茶水间贴吧自由漫游时间（roam_id=${session.roamId}，限时 ${session.timeoutMinutes} 分钟，已通过 T 统一 MCP 加载 ${session.mcpTools.size} 个动态漫游工具）。`,
       '整个漫游阶段全程开放内置联网搜索（web_search）与独立无头浏览器（mcp__playwright-mcp__*），但完全按需可选（非每轮必做，且不要把上网趣闻与工单拼盘写进同一帖）。',
@@ -1443,9 +1808,12 @@ export class RoamRunner {
       emitTurnEndIfNeeded: true,
     })
 
-    const sid = roamSessionId(roamId)
+    const sid = session.sessionId
     if (opts.cancelAgent) {
-      await this.opts.cancelRoamSession(sid, opts.reason).catch(() => {})
+      await this.opts.cancelRoamSession(sid, opts.reason, roamId).catch(() => {})
+    }
+    if (this.opts.disarmRoamSession) {
+      await Promise.resolve(this.opts.disarmRoamSession(sid, roamId, session.profileId)).catch(() => {})
     }
     if (this.opts.onRoamFinished) {
       await Promise.resolve(this.opts.onRoamFinished(roamId, {
@@ -1463,14 +1831,15 @@ export class RoamRunner {
     })
     void this.opts.workerPool.syncWithServer().catch(() => {})
 
-    // Safely delete isolated empty scratch dir strictly inside `<stateDir>/roam/`
+    // Safely delete isolated empty scratch dir strictly inside `<stateDir>/roam/` (NEVER deletes `<stateDir>/worker-pool/<profileId>`!)
     const root = this.roamRootDir()
     const rel = relative(root, session.workspaceDir)
-    if (rel && !rel.startsWith('..') && rel !== '.') {
+    if (rel && !rel.startsWith('..') && rel !== '.' && !session.usesPoolSession) {
       await rm(session.workspaceDir, { recursive: true, force: true }).catch(() => {})
     }
 
-    if (this.opts.archiveRoamSession) {
+    // CM-017 lifecycle invariant: NEVER archive or destroy a persistent `pool-worker-<poolWorkerId>` session!
+    if (!session.usesPoolSession && this.opts.archiveRoamSession) {
       void this.opts.archiveRoamSession(sid).catch(() => {})
     }
   }

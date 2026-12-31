@@ -423,8 +423,8 @@ describe('CM-016 v1.1: Read-only work-order memory injection for roaming (standb
       expect(text).not.toContain('INTERNAL_REASONING_MUST_NOT_LEAK')
     }
 
-    // Verify ONLY `roam-roam_v11_standby_01` was prompted — NEVER the original `worker-tkt-standby-101` session!
-    expect(promptedSessions.map(p => p.sessionId)).toEqual(['roam-roam_v11_standby_01'])
+    // CM-017: Verify ONLY unified persistent `pool-worker-wpool_01` was prompted — NEVER the legacy `worker-tkt-standby-101` session!
+    expect(promptedSessions.map(p => p.sessionId)).toEqual(['pool-worker-wpool_01'])
     expect(promptedSessions[0]!.text).toContain('WO-20261226-101')
 
     // 2. Idle pool Worker (`wpool_02`) wakes and reads cold archived `.jsonl` on disk!

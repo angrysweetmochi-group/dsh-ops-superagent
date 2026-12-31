@@ -611,9 +611,10 @@ describe('CM-016 AI Collective Memory: Persistent Reusable Worker Pool & Read-On
       '排查要点：先核对光源触发延时。误入凭据 opsbot_secret_abc12345 Bearer top_secret_tok password=SuperSecret99 rhtk_leak_99999',
     )
 
-    // WO-001 temporary workspace is DELETED, single-order session archived, single-order lease not reused
+    // WO-001 temporary workspace is DELETED, while persistent `pool-worker-wpool_01` session is NEVER archived/destroyed (CM-017)
     expect(existsSync(ws1)).toBe(false)
-    expect(h.archivedWorkerSessions).toContain(`worker-${d1.ticketId}`)
+    expect(h.archivedWorkerSessions).not.toContain(`worker-${d1.ticketId}`)
+    expect(h.archivedWorkerSessions).not.toContain('pool-worker-wpool_01')
 
     // Persistent wpool_01 identity & personal memory.md SURVIVE outside <stateDir>/work/
     const profAfterRelease = h.workerPool.getProfile('wpool_01')!
@@ -912,7 +913,7 @@ describe('CM-016 AI Collective Memory: Persistent Reusable Worker Pool & Read-On
       relay_depth: 0,
       current_topic: { topic_id: 'top_1', title: '今日茶水间', description_md: '聊聊你最喜欢的视觉调试小技巧或周末趣事' },
     })
-    expect(wakeRes).toEqual({ accepted: true, status: 'accepted', sessionId: 'roam-roam_sandbox_01' })
+    expect(wakeRes).toEqual({ accepted: true, status: 'accepted', sessionId: 'pool-worker-wpool_01' })
 
     const sessions = new Sessions({
       context: fakeCtx,
@@ -1171,9 +1172,9 @@ describe('CM-016 AI Collective Memory: Persistent Reusable Worker Pool & Read-On
     expect(finishedMcpTasks).toHaveLength(1)
     expect(finishedMcpTasks[0]).toMatchObject({ roamId: 'roam_full_01', outcome: 'done' })
 
-    // 6. After posting: session closed, scratch dir deleted, profile idle, reflection saved in memory.md!
+    // 6. After posting: roam scene closed, persistent pool home dir SURVIVES (CM-017), profile idle, reflection saved in memory.md!
     expect(h.roamRunner.getActiveSession('roam_full_01')).toBeUndefined()
-    expect(existsSync(scratchDir)).toBe(false)
+    expect(existsSync(scratchDir)).toBe(true)
     const profDone = h.workerPool.getProfile('wpool_01')!
     expect(profDone.poolState).toBe('idle')
     expect(profDone.totalRoamsCompleted).toBe(1)
@@ -1272,7 +1273,7 @@ describe('CM-016 AI Collective Memory: Persistent Reusable Worker Pool & Read-On
     })
     const reminds = h.promptedRoamMessages.filter(m => m.requestId.startsWith('roam:remind:'))
     expect(reminds).toHaveLength(1)
-    expect(reminds[0]!.sessionId).toBe(roamSessionId('roam_relay_01'))
+    expect(reminds[0]!.sessionId).toBe('pool-worker-wpool_02')
     expect(reminds[0]!.text).toContain('20 分钟漫游时间到啦')
 
     // roam.cancel via Controller SSE cancels agent, calls finish_task(failed), writes wrap-up note, returns idle
@@ -1294,7 +1295,7 @@ describe('CM-016 AI Collective Memory: Persistent Reusable Worker Pool & Read-On
       },
     })
     expect(h.roamRunner.getActiveSession('roam_relay_01')).toBeUndefined()
-    expect(h.cancelledRoamSessions).toEqual([{ sessionId: roamSessionId('roam_relay_01'), reason: 'timeout' }])
+    expect(h.cancelledRoamSessions).toEqual([{ sessionId: 'pool-worker-wpool_02', reason: 'timeout' }])
     expect(h.workerPool.getProfile('wpool_02')?.poolState).toBe('idle')
     expect(readFileSync(h.workerPool.memoryFilePath('wpool_02'), 'utf8')).toContain('timeout')
     expect(finishedMcpTasks).toContainEqual(expect.objectContaining({ roamId: 'roam_relay_01', outcome: 'failed' }))
@@ -1486,7 +1487,7 @@ srv.serve_forever()
       agent_kind: 'worker',
       needs_naming: true,
     })
-    expect(wakeRes).toEqual({ accepted: true, status: 'accepted', sessionId: 'roam-roam_real_t_01' })
+    expect(wakeRes).toEqual({ accepted: true, status: 'accepted', sessionId: 'pool-worker-wpool_01' })
 
     const liveTools = new Map(roamSessionTools(roamRunner, 'roam_real_t_01').map(t => [t.name, t]))
     expect([...liveTools.keys()].sort()).toEqual([...info.tools].sort())
@@ -2030,7 +2031,7 @@ srv.serve_forever()
       stateDir: dir,
       workerPool,
       masterClient: () => client,
-      ensureRoamSession: async sid => { wokenRoams.push(sid) },
+      ensureRoamSession: async (sid, _cwd, _title, meta) => { wokenRoams.push(`${sid}:${meta?.roamId ?? ''}`) },
       promptRoamSession: async () => {},
       cancelRoamSession: async () => {},
     })
@@ -2072,7 +2073,7 @@ srv.serve_forever()
     })
     expect(resA.immediateReconnect).toBe(false)
     expect(sseRequests[0]).toEqual({ afterId: '0', lastEventIdHeader: '' })
-    expect(wokenRoams).toContain('roam-roam_live_404')
+    expect(wokenRoams).toContain('pool-worker-wpool_30:roam_live_404')
     expect(store.get(KV.ops.controllerEventCursorByEnv('demo'))).toBe(404)
     expect(ackedEventIds).toContain('roam_wake:roam_live_404')
     await roamRunner.stopAll('test_cleanup')
@@ -2104,7 +2105,7 @@ srv.serve_forever()
     expect(resB2.immediateReconnect).toBe(false)
     expect(oobAttempts).toBe(2)
     expect(sseRequests.at(-1)).toEqual({ afterId: '0', lastEventIdHeader: '' })
-    expect(wokenRoams).toContain('roam-roam_recovered_405')
+    expect(wokenRoams).toContain('pool-worker-wpool_30:roam_recovered_405')
     expect(store.get(KV.ops.controllerEventCursorByEnv('demo'))).toBe(405)
     await roamRunner.stopAll('test_cleanup')
 
@@ -2284,8 +2285,8 @@ srv.serve_forever()
     // Closed order was NEVER resurrected and kept status='completed'
     expect(h.leases.getByInstanceKey(closedLease.instanceKey!)?.status).toBe('completed')
     expect(h.calls.some(c => c.path.includes('WO-CLOSED-OLD/dispatch-worker'))).toBe(false)
-    // Expired roam.wake did NOT launch; fresh roam_fresh_406 DID launch!
-    expect(h.ensuredRoamSessions.map(s => s.sessionId)).toEqual(['roam-roam_fresh_406'])
+    // Expired roam.wake did NOT launch; fresh roam_fresh_406 DID launch on persistent `pool-worker-wpool_30`!
+    expect(h.ensuredRoamSessions.map(s => s.sessionId)).toEqual(['pool-worker-wpool_30'])
     expect(h.roamRunner.getActiveSession('roam_fresh_406')).toBeDefined()
   })
 })

@@ -38,6 +38,7 @@ import {
   type OpsArchiveNotifyItem,
   type OpsSteerAbsorbedInfo,
   type WorkerActivityState,
+  type WorkerPoolSpawnIdlePayload,
 } from '../ops/client.ts'
 import type { ContextArchiver } from '../ops/context-archive.ts'
 import {
@@ -51,7 +52,7 @@ import { isPollableUploadApproval, parseGrantSnapshot, parseHoldObject, WorkerMc
 import { WorkerTransferManager } from '../ops/transfers.ts'
 import type { DshLiveStreamService } from '../ops/live-stream.ts'
 import type { RoamCancelPayload, RoamRemindPayload, RoamRunner, RoamWakePayload } from '../ops/roam.ts'
-import type { WorkerPoolManager } from '../ops/worker-pool.ts'
+import { poolWorkerIdOfSession, poolWorkerSessionId, type SpawnIdleWorkerResult, type WorkerPoolManager } from '../ops/worker-pool.ts'
 import {
   buildOpsTokenUsageEvent,
   buildRoamTokenUsageEvent,
@@ -616,10 +617,14 @@ export interface OpsControllerHost {
   autoProgressFirstSilenceMs?: number
   /** Optional silence threshold (ms) between subsequent host auto progress replies during a long turn (default 120s). */
   autoProgressRepeatSilenceMs?: number
-  /** Optional hook to archive a finished Worker DSH session (preserves transcript/logs; never archives Router). */
+  /** Optional hook to archive a finished Worker DSH session (preserves transcript/logs; never archives Router or `pool-worker-*`). */
   archiveWorkerSession?: (sessionId: string) => Promise<'archived' | 'already_archived' | 'not_found' | 'active' | 'unsupported'>
   /** Optional hook returning all currently unarchived `worker-*` DSH session IDs. */
   listUnarchivedWorkerSessions?: () => Promise<string[]>
+  /** Optional hook resolving the DSH session ID for `ticketId` (`pool-worker-<poolWorkerId>` or legacy `worker-<ticketId>`, CM-017). */
+  sessionIdForTicket?: (ticketId: string) => string
+  /** Optional hook disarming the active `work_order` scene on `pool-worker-<poolWorkerId>` without destroying the persistent session (CM-017). */
+  disarmPoolWorkerScene?: (poolWorkerId: string, match?: { ticketId?: string; roamId?: string }) => void
   /** Optional strictly read-only extractor returning real sanitized troubleshooting reflection for `memory.md` (CM-016 v1.1). */
   extractOrderReflection?: (opts: {
     workOrderId: string
@@ -709,6 +714,7 @@ export class OpsWorkOrderController {
   /** Tracks active negotiated `active_hold` per `instanceKey`. */
   private readonly activeHolds = new Map<string, string>()
   private readonly ackedCommands = new Set<string>()
+  private readonly handledSpawnIdleKeys = new Set<string>()
   private readonly inFlightCommands = new Set<string>()
   private readonly deliveredMentionKeys = new Set<string>()
   private readonly inflightDispatches = new Set<string>()
@@ -787,8 +793,11 @@ export class OpsWorkOrderController {
             })
           }
         } else {
-          host.liveStream?.closeWorkerStream(lease.woId, lease.workerActorId, reason)
+          host.liveStream?.closeWorkerStream(lease.woId, lease.workerActorId, reason, {
+            ...(lease.poolWorkerId ? { profileId: lease.poolWorkerId } : {}),
+          })
           if (lease.poolWorkerId) {
+            host.disarmPoolWorkerScene?.(lease.poolWorkerId, lease.ticketId ? { ticketId: lease.ticketId } : undefined)
             const relReason = reason === 'completed' || reason === 'work_order_archived'
               ? 'archived'
               : reason === 'closed' || reason === 'order_closed'
@@ -4410,11 +4419,13 @@ export class OpsWorkOrderController {
         : undefined)
     if (lastCheckpointed === holdSig) return
     await this.host.killResidualJobs(ticketId)
+    const lease = this.host.leases.getByInstanceKey(instanceKey) ?? this.host.leases.getByTicket(ticketId)
     await this.host.archiver.archive(woId, 'hold', {
-      sessionId: workerSessionId(ticketId),
+      sessionId: this.resolveSessionIdForTicket(ticketId),
       ticketId,
       instanceKey,
       contextSummary: `工单进入协商挂起（${holdSig}），本轮分析结束后自动存盘真实上下文并释放并发槽位`,
+      seqRanges: this.seqRangesForLease(lease),
       signal,
     })
     this.host.store.set(KV.ops.holdCheckpointedByInstance(instanceKey), holdSig)
@@ -5407,6 +5418,17 @@ export class OpsWorkOrderController {
       await this.host.roamRunner?.handleCancel(ev.data as unknown as RoamCancelPayload)
       return
     }
+    // CM-017: Auto-scale 1 new idle persistent Worker when Mechanism 3 audit pool is exhausted (`worker_pool.spawn_idle`)
+    if (ev.event === 'worker_pool.spawn_idle') {
+      const dedupKey = ev.eventId
+        || String(ev.data.request_id ?? ev.data.requested_at ?? '').trim()
+        || (ev.seqId > 0 ? `seq:${ev.seqId}` : '')
+      await this.handleSpawnIdleEvent(ev.data as unknown as WorkerPoolSpawnIdlePayload, signal, {
+        dedupKey,
+        eventCreatedAt: ev.createdAt,
+      })
+      return
+    }
 
     const woId = ev.workOrderId || String(ev.data.work_order_id ?? '').trim()
     if (!woId && ev.event !== 'connected') return
@@ -5714,10 +5736,11 @@ export class OpsWorkOrderController {
           if (lease.workerToken && ticketId) {
             try {
               await this.host.archiver.archive(woId, isStop ? 'archive' : 'hold', {
-                sessionId: workerSessionId(ticketId),
+                sessionId: this.resolveSessionIdForTicket(ticketId),
                 ticketId,
                 instanceKey: instKey,
                 contextSummary: isStop ? '收到工程师停止指令，已保存终止前真实上下文并释放槽位' : '收到工程师暂停指令，已保存暂停检查点并等待明确恢复',
+                seqRanges: this.seqRangesForLease(lease),
                 signal,
               })
             } catch { /* Best-effort archive even if lease is being revoked. */ }
@@ -6529,20 +6552,125 @@ export class OpsWorkOrderController {
     return undefined
   }
 
+  /** Resolves the DSH session ID for `ticketId` (`pool-worker-<poolWorkerId>` for persistent pool Workers, else legacy `worker-<ticketId>`). */
+  resolveSessionIdForTicket(ticketId: string): string {
+    if (this.host.sessionIdForTicket) return this.host.sessionIdForTicket(ticketId)
+    const lease = this.host.leases.getByTicket(ticketId)
+    if (lease?.workerRole === 'worker' && lease.poolWorkerId) {
+      return poolWorkerSessionId(lease.poolWorkerId)
+    }
+    return workerSessionId(ticketId)
+  }
+
+  private seqRangesForLease(lease: PersistedWorkerLease | undefined) {
+    if (!lease || lease.workerRole !== 'worker' || !lease.poolWorkerId || !lease.woId) return undefined
+    const ranges = this.host.store.get(KV.ops.poolWorkerOrderSeqRanges(lease.poolWorkerId, lease.woId))
+    return ranges && ranges.length > 0 ? ranges : undefined
+  }
+
   /**
-   * Archives a Worker's local DSH session via `workspaceRegistry.archiveSession` (preserving ALL logs/data)
-   * once its turn is idle; if the turn is still running, persists a deferred marker flushed on agent idle.
+   * Handles M -> T -> D `worker_pool.spawn_idle` (CM-017 Mechanism 3 auto-scale when idle audit pool is exhausted):
+   * - Deduplicates SSE replays and ignores stale backlog requests (>10 min old).
+   * - Delegates capacity check + idle Worker creation + immediate `worker_pool.sync` to `WorkerPoolManager.spawnIdleWorker`.
+   * - Immediately posts synchronous outcome back to T (`payload.result_endpoint` or default `POST /org/worker-pool/spawn-idle-result`).
+   */
+  async handleSpawnIdleEvent(
+    payload: WorkerPoolSpawnIdlePayload,
+    signal?: AbortSignal,
+    opts: { dedupKey?: string; eventCreatedAt?: string } = {},
+  ): Promise<SpawnIdleWorkerResult | { ok: false; code: string; message: string }> {
+    const spawnReqId = String(payload.spawn_request_id ?? payload.request_id ?? '').trim()
+    const dedup = String(opts.dedupKey ?? spawnReqId).trim()
+    if (dedup && this.handledSpawnIdleKeys.has(dedup)) {
+      return { ok: false, code: 'duplicate_spawn_request', message: '重复的 worker_pool.spawn_idle 事件已忽略' }
+    }
+    const rawTs = String(payload.requested_at ?? opts.eventCreatedAt ?? '').trim()
+    if (rawTs) {
+      const tsMs = Date.parse(rawTs)
+      if (Number.isFinite(tsMs) && this.nowTimestampMs() - tsMs > 10 * 60_000) {
+        this.host.logger?.info?.('[worker-pool] Skipping stale worker_pool.spawn_idle (requested_at=%s)', rawTs)
+        return { ok: false, code: 'stale_spawn_request', message: '已过期的历史 worker_pool.spawn_idle 事件已忽略' }
+      }
+    }
+    if (!this.host.workerPool) {
+      return { ok: false, code: 'worker_pool_unavailable', message: '宿主机持久 Worker 池未初始化' }
+    }
+    if (dedup) {
+      this.handledSpawnIdleKeys.add(dedup)
+      while (this.handledSpawnIdleKeys.size > 200) {
+        const oldest = this.handledSpawnIdleKeys.values().next().value
+        if (oldest === undefined) break
+        this.handledSpawnIdleKeys.delete(oldest)
+      }
+    }
+    const res = await this.host.workerPool.spawnIdleWorker(payload, signal)
+    const profiles = this.host.workerPool.listProfiles()
+    const idleCount = profiles.filter(p => p.poolState === 'idle').length
+    const activeCount = profiles.length
+    const client = this.host.masterClient()
+    if (client) {
+      await client.ackSpawnIdleWorker(
+        {
+          ...(res.ok
+            ? {
+              ok: true,
+              status: res.status,
+              pool_worker_id: res.pool_worker_id,
+              cap: res.max_pool_workers,
+              active_count: activeCount,
+              idle_count: idleCount,
+              current_count: res.current_count,
+              max_pool_workers: res.max_pool_workers,
+            }
+            : {
+              ok: false,
+              status: 'rejected',
+              code: res.code,
+              message: res.message,
+              cap: res.max_pool_workers,
+              active_count: activeCount,
+              idle_count: idleCount,
+              current_count: res.current_count,
+              max_pool_workers: res.max_pool_workers,
+            }),
+          ...(spawnReqId ? { spawn_request_id: spawnReqId, request_id: spawnReqId } : {}),
+          ...(payload.work_order_id ? { work_order_id: payload.work_order_id } : {}),
+        },
+        signal,
+        payload.result_endpoint,
+      ).catch(err => {
+        if (!(err instanceof OpsApiError && (err.status === 404 || err.status === 405 || err.status === 501))) {
+          this.host.logger?.warn?.('[worker-pool] ackSpawnIdleWorker failed: %s', err instanceof Error ? err.message : String(err))
+        }
+      })
+    }
+    return res
+  }
+
+  /**
+   * Archives a finished legacy `worker-<ticketId>` session via `workspaceRegistry.archiveSession` (preserving ALL logs).
+   * CM-017 invariant: NEVER archives or destroys persistent `pool-worker-<poolWorkerId>` sessions — only disarms their active scene!
    */
   async scheduleOrArchiveWorkerSession(
     ticketId: string,
     reason: string,
   ): Promise<'archived' | 'already_archived' | 'deferred' | 'not_found' | 'active' | 'skipped'> {
-    if (!ticketId || !this.host.archiveWorkerSession) return 'skipped'
+    if (!ticketId) return 'skipped'
+    const sessionId = this.resolveSessionIdForTicket(ticketId)
+    const poolId = poolWorkerIdOfSession(sessionId)
+    if (poolId) {
+      // CM-017: Persistent continuous Worker session is NEVER archived/destroyed on work-order closure!
+      this.host.store.delete(KV.ops.pendingSessionArchiveByTicket(ticketId))
+      if (!this.host.isTurnRunning(ticketId)) {
+        this.host.disarmPoolWorkerScene?.(poolId, { ticketId })
+      }
+      return 'skipped'
+    }
+    if (!this.host.archiveWorkerSession) return 'skipped'
     if (this.host.isTurnRunning(ticketId)) {
       this.host.store.set(KV.ops.pendingSessionArchiveByTicket(ticketId), reason)
       return 'deferred'
     }
-    const sessionId = workerSessionId(ticketId)
     try {
       const res = await this.host.archiveWorkerSession(sessionId)
       if (res === 'archived' || res === 'already_archived' || res === 'not_found') {
@@ -6971,6 +7099,9 @@ export class OpsWorkOrderController {
     }
     for (const woLease of woLeases) {
       const instKey = leaseKeyOf(woLease)
+      if (woLease.workerRole === 'worker' && woLease.poolWorkerId) {
+        this.host.disarmPoolWorkerScene?.(woLease.poolWorkerId, woLease.ticketId ? { ticketId: woLease.ticketId } : undefined)
+      }
       this.workerMcp.terminateInstance(instKey)
       this.transfers.abortInstanceTransfers(instKey, 'work_order_archived')
       if (woLease.status !== 'completed') {

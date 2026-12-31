@@ -16,7 +16,8 @@ import { basename, extname } from 'node:path'
 import { z } from 'zod'
 import type { Ticket } from '../../core/index.ts'
 import { workerSessionId } from '../../executor/dsh.ts'
-import type { PersistedMachineHold, PersistedWorkerLease } from '../../kv.ts'
+import type { PersistedMachineHold, PersistedSessionSeqRange, PersistedWorkerLease } from '../../kv.ts'
+import { poolWorkerSessionId } from '../../ops/worker-pool.ts'
 import {
   AGENT_LARGE_FILE_APPROVAL_THRESHOLD_BYTES,
   OpsApiError,
@@ -87,6 +88,7 @@ export interface OpsWorkerToolsHost {
   readonly stateDir: string
   cleanupWorkspaceOnClose(): boolean
   largeFileThresholdBytes?: () => number
+  getOrderSeqRanges?: (poolWorkerId: string, woId: string) => readonly PersistedSessionSeqRange[] | undefined
   onKnowledgeSummarySubmitted?: (woId: string, ticketId: string, cleanupDir?: string, reflectionSummary?: string) => void | Promise<void>
   onWorkerChatSpoken?: (ticketId: string, kind: 'reply_progress' | 'post_message') => void
 }
@@ -465,7 +467,9 @@ export function opsWorkerTools(host: OpsWorkerToolsHost, ticket: Ticket): Tool[]
   const woId = initialLease?.woId || metaWo || host.leases.woIdFor(ticketId) || ''
   if (!woId) return []
 
-  const sessionId = workerSessionId(ticketId)
+  const sessionId = initialLease?.workerRole === 'worker' && initialLease.poolWorkerId
+    ? poolWorkerSessionId(initialLease.poolWorkerId)
+    : workerSessionId(ticketId)
   const isInitialKbSummary = initialLease?.workerRole === 'kb_summary' || host.leases.modeOf(ticketId) === 'kb_summary'
   const initialInstKey = initialLease ? leaseKeyOf(initialLease) : undefined
   const initialCachedCatalog = initialInstKey ? host.workerMcp?.getCachedCatalog(initialInstKey) : undefined
@@ -1020,11 +1024,18 @@ export function opsWorkerTools(host: OpsWorkerToolsHost, ticket: Ticket): Tool[]
       }).strict(),
       execute: async (args, signal) => {
         const lease = requireLease(host, ticketId, woId)
+        const archiveSessionId = lease.workerRole === 'worker' && lease.poolWorkerId
+          ? poolWorkerSessionId(lease.poolWorkerId)
+          : sessionId
+        const seqRanges = lease.workerRole === 'worker' && lease.poolWorkerId
+          ? host.getOrderSeqRanges?.(lease.poolWorkerId, woId)
+          : undefined
         return host.archiver.archive(woId, args.checkpoint_reason, {
-          sessionId,
+          sessionId: archiveSessionId,
           ticketId,
           instanceKey: leaseKeyOf(lease),
           contextSummary: args.context_summary,
+          ...(seqRanges && seqRanges.length > 0 ? { seqRanges } : {}),
           signal,
         })
       },

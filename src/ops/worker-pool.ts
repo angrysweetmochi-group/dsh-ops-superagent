@@ -16,13 +16,31 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from '
 import { dirname, join, resolve } from 'node:path'
 import type { Store } from '../app/store.ts'
 import { KV, type PersistedPoolWorkerProfile } from '../kv.ts'
-import { OpsApiError, type OpsApiClient, type WorkerPoolSyncItem } from './client.ts'
+import { OpsApiError, type OpsApiClient, type WorkerPoolSpawnIdlePayload, type WorkerPoolSyncItem } from './client.ts'
 import { redactSecrets } from './context-archive.ts'
 import { redactLiveStreamText } from './live-stream.ts'
 
 export const POOL_WORKER_ID_RE = /^[A-Za-z0-9._-]{1,64}$/
+export const POOL_WORKER_SESSION_PREFIX = 'pool-worker-'
 export const WORKER_POOL_ROAM_PROTOCOL = 'ai-collective-memory/1.0'
+export const DEFAULT_MAX_POOL_WORKERS = 30
 const MAX_MEMORY_FILE_BYTES = 64 * 1024
+
+/** Returns the single persistent continuous DSH Session ID (`pool-worker-<poolWorkerId>`) for a cloud Worker (CM-017). */
+export function poolWorkerSessionId(poolWorkerId: string): string {
+  const clean = String(poolWorkerId ?? '').trim()
+  if (!clean || !POOL_WORKER_ID_RE.test(clean)) {
+    throw new Error(`Invalid pool_worker_id for session ID: ${poolWorkerId}`)
+  }
+  return `${POOL_WORKER_SESSION_PREFIX}${clean}`
+}
+
+/** Extracts `poolWorkerId` from a unified `pool-worker-<poolWorkerId>` DSH Session ID, or `undefined` otherwise. */
+export function poolWorkerIdOfSession(sessionId: string): string | undefined {
+  if (!sessionId || !sessionId.startsWith(POOL_WORKER_SESSION_PREFIX)) return undefined
+  const id = sessionId.slice(POOL_WORKER_SESSION_PREFIX.length).trim()
+  return id && POOL_WORKER_ID_RE.test(id) ? id : undefined
+}
 const MAX_MEMORY_ENTRY_CHARS = 1800
 const DEFAULT_PROMPT_MEMORY_CHARS = 3500
 const DEFAULT_SYNC_SUMMARY_CHARS = 1500
@@ -79,6 +97,24 @@ export interface ReleasePoolWorkerOptions {
   signal?: AbortSignal
 }
 
+export type SpawnIdleWorkerResult =
+  | {
+    ok: true
+    status: 'spawning'
+    pool_worker_id: string
+    display_name: string
+    current_count: number
+    max_pool_workers: number
+    synced: boolean
+  }
+  | {
+    ok: false
+    code: 'pool_cap_reached'
+    message: string
+    current_count: number
+    max_pool_workers: number
+  }
+
 export interface WorkerPoolManagerOptions {
   readonly store: Pick<Store, 'get' | 'set' | 'delete' | 'keys'>
   readonly stateDir: string
@@ -98,7 +134,9 @@ export interface WorkerPoolManagerOptions {
   }) => Promise<string | undefined>
   /** Optional callback invoked when a persistent Worker's authoritative `customName` is updated or cleared by M. */
   readonly onProfileCustomNameChanged?: (poolWorkerId: string, customName: string | undefined, displayName: string) => void
-  /** Optional environment map override (defaults to `process.env`) for `OPS_LEGACY_IDLE_ADOPT_MAX`. */
+  /** Optional configurable soft cap on persistent Workers for `worker_pool.spawn_idle` (defaults to `DSH_OPS_MAX_POOL_WORKERS` or 30). */
+  readonly maxPoolWorkers?: number | (() => number | undefined)
+  /** Optional environment map override (defaults to `process.env`) for `OPS_LEGACY_IDLE_ADOPT_MAX` & `DSH_OPS_MAX_POOL_WORKERS`. */
   readonly env?: NodeJS.ProcessEnv
   readonly nowMs?: () => number
   readonly logger?: {
@@ -271,6 +309,41 @@ export class WorkerPoolManager {
   /** Returns `<stateDir>/worker-pool`. */
   poolRootDir(): string {
     return resolve(join(this.opts.stateDir, 'worker-pool'))
+  }
+
+  /**
+   * Returns and ensures `<stateDir>/worker-pool/<pool_worker_id>` — the permanent home workspace directory
+   * for this Worker's single continuous DSH Session (`pool-worker-<pool_worker_id>`, CM-017).
+   */
+  poolWorkerHomeDir(poolWorkerId: string): string {
+    const clean = normalizePoolWorkerId(poolWorkerId)
+    if (!clean) {
+      throw new Error(`Invalid pool_worker_id: ${poolWorkerId}`)
+    }
+    const root = this.poolRootDir()
+    const dir = resolve(join(root, clean))
+    if (!dir.startsWith(root)) {
+      throw new Error(`Resolved home dir escaped worker-pool root: ${dir}`)
+    }
+    mkdirSync(dir, { recursive: true })
+    return dir
+  }
+
+  /** Resolves the configured soft cap for `worker_pool.spawn_idle` (option -> env -> DEFAULT_MAX_POOL_WORKERS). */
+  maxPoolWorkers(): number {
+    const rawOpt = typeof this.opts.maxPoolWorkers === 'function'
+      ? this.opts.maxPoolWorkers()
+      : this.opts.maxPoolWorkers
+    if (typeof rawOpt === 'number' && Number.isFinite(rawOpt) && rawOpt >= 1) {
+      return Math.trunc(rawOpt)
+    }
+    const env = this.opts.env ?? process.env
+    const rawEnv = String(env.DSH_OPS_MAX_POOL_WORKERS ?? env.OPS_WORKER_POOL_MAX_WORKERS ?? '').trim()
+    if (/^\d+$/.test(rawEnv)) {
+      const parsed = Number.parseInt(rawEnv, 10)
+      if (parsed >= 1) return parsed
+    }
+    return DEFAULT_MAX_POOL_WORKERS
   }
 
   /** Returns the validated personal long-term memory file path `<stateDir>/worker-pool/<pool_worker_id>/memory.md`. */
@@ -959,6 +1032,7 @@ export class WorkerPoolManager {
         {
           host_id: this.opts.hostId(),
           full_snapshot: true,
+          max_pool_workers: this.maxPoolWorkers(),
           workers: payloadWorkers,
         },
         signal,
@@ -1182,6 +1256,64 @@ export class WorkerPoolManager {
       currentWorkOrderId: woId,
     })
     return { reused: false, source: 'local', profile: created }
+  }
+
+  /**
+   * Handles M -> T -> D `worker_pool.spawn_idle` (CM-017 Mechanism 3 auto-scale when idle audit pool is exhausted):
+   * - Checks current persistent pool size against configurable soft cap (`maxPoolWorkers()`).
+   * - When at/above cap, returns `{ ok: false, code: 'pool_cap_reached', message }` without creating a Worker.
+   * - When under cap, immediately creates 1 new `idle` persistent Worker (`wpool_XX`), initializes its home dir &
+   *   `memory.md`, immediately pushes `worker_pool.sync` to T/M, and returns `{ ok: true, status: 'spawning', pool_worker_id }`.
+   */
+  async spawnIdleWorker(
+    payload: WorkerPoolSpawnIdlePayload = {},
+    signal?: AbortSignal,
+  ): Promise<SpawnIdleWorkerResult> {
+    const cap = this.maxPoolWorkers()
+    const existingProfiles = this.listProfiles()
+    if (existingProfiles.length >= cap) {
+      this.opts.logger?.warn?.(
+        '[worker-pool] spawn_idle rejected: pool cap reached (%d/%d, reason=%s, wo=%s)',
+        existingProfiles.length,
+        cap,
+        String(payload.reason ?? ''),
+        String(payload.work_order_id ?? ''),
+      )
+      return {
+        ok: false,
+        code: 'pool_cap_reached',
+        message: `已达宿主机 Worker 数量上限（${existingProfiles.length}/${cap}）`,
+        current_count: existingProfiles.length,
+        max_pool_workers: cap,
+      }
+    }
+
+    const preferred = normalizePoolWorkerId(payload.preferred_pool_worker_id)
+    const nextId = preferred && !this.getProfile(preferred) ? preferred : this.nextLocalPoolWorkerId()
+    this.poolWorkerHomeDir(nextId)
+    const created = this.createLocalProfile(nextId, {
+      poolState: 'idle',
+    })
+    const syncRes = await this.syncWithServer(signal)
+    const totalCount = this.listProfiles().length
+    this.opts.logger?.info?.(
+      '[worker-pool] spawn_idle created new idle persistent Worker %s (%d/%d, synced=%s, reason=%s, wo=%s)',
+      created.poolWorkerId,
+      totalCount,
+      cap,
+      String(syncRes.synced),
+      String(payload.reason ?? ''),
+      String(payload.work_order_id ?? ''),
+    )
+    return {
+      ok: true,
+      status: 'spawning',
+      pool_worker_id: created.poolWorkerId,
+      display_name: created.displayName,
+      current_count: totalCount,
+      max_pool_workers: cap,
+      synced: syncRes.synced,
+    }
   }
 
   /** Associates a server-assigned `pool_worker_id` (and optional `custom_name`) with a work order and instanceKey. */
@@ -1421,9 +1553,9 @@ export class WorkerPoolManager {
       ? `你的专属自取名是「${profile.customName}」（持久身份编号 \`${profile.poolWorkerId}\`，已累计服务 ${profile.totalOrdersServed} 单）`
       : `你的持久身份编号是 \`${profile.poolWorkerId}\`（当前默认代号「${profile.displayName}」，已累计服务 ${profile.totalOrdersServed} 单；你将在后续漫游轮次中获得自主取名机会，普通工单轮次不可自行改名）`
     const lines = [
-      '## 持久 Worker 身份与个人长期记忆（严禁跨单串流隔离守则）',
+      '## 持久 Worker 身份与唯一持续上下文（CM-017 · 严禁跨单串流隔离守则）',
       `- ${nameLine}。`,
-      '- **跨单安全铁律**：当前工单使用完全独立的新工作区、新会话与新单工单授权；个人长期记忆仅作为通用排查经验参考，**绝不可**引用、泄露或沿用上一单的客户文件、私密数据或机台授权。',
+      '- **跨场景/跨单安全铁律**：你在工单、实时私聊、茶水间漫游与静默巡检间复用同一条个人持续上下文，但每轮工具与权限均已动态热切换为当前工单专属独立作用域与独立工作目录；历史经验仅作通用排查参考，**绝不可**把上一单/私聊/茶水间的客户文件、私密数据、密钥或旧机台授权带入本单。',
     ]
     if (memory) {
       lines.push('', '### 个人脱敏长期记忆摘录（只读参考）', memory)

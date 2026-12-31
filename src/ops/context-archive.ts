@@ -9,6 +9,7 @@ import { rm } from 'node:fs/promises'
 import { relative, resolve } from 'node:path'
 import { readSessionEvents } from '../app/model-catalog.ts'
 import { workRoot } from '../infra/environment.ts'
+import type { PersistedSessionSeqRange } from '../kv.ts'
 import type { WorkerLeaseManager } from './leases.ts'
 
 const SECRET_PATTERNS: ReadonlyArray<RegExp> = [
@@ -96,6 +97,19 @@ function renderBlocks(content: unknown): { text: string; tools: string[] } {
   return { text: parts.join('\n').trim(), tools }
 }
 
+/** Filters session events strictly to those whose numeric `seq` falls inside one of `seqRanges` (CM-017 cross-order archive isolation). */
+export function filterEventsBySeqRanges<T extends { seq?: unknown }>(
+  events: readonly T[],
+  seqRanges?: readonly PersistedSessionSeqRange[],
+): T[] {
+  if (!seqRanges || seqRanges.length === 0) return [...events]
+  return events.filter(ev => {
+    const seq = typeof ev?.seq === 'number' && Number.isFinite(ev.seq) ? ev.seq : Number.NaN
+    if (!Number.isFinite(seq)) return false
+    return seqRanges.some(r => seq >= r.fromSeq && (r.toSeq === undefined || seq <= r.toSeq))
+  })
+}
+
 /** Extracts, redacts, archives, and cleans up per-work-order Worker conversation transcripts and workspaces. */
 export class ContextArchiver {
   constructor(
@@ -103,8 +117,14 @@ export class ContextArchiver {
     private readonly leases: WorkerLeaseManager,
   ) {}
 
-  async extractSnapshot(sessionId: string): Promise<ArchivedSessionSnapshot> {
-    const rawEvents = await readSessionEvents(this.ctx, sessionId as SessionId)
+  async extractSnapshot(
+    sessionId: string,
+    opts: { seqRanges?: readonly PersistedSessionSeqRange[] } = {},
+  ): Promise<ArchivedSessionSnapshot> {
+    const allEvents = await readSessionEvents(this.ctx, sessionId as SessionId)
+    const rawEvents = opts.seqRanges && opts.seqRanges.length > 0
+      ? filterEventsBySeqRanges(allEvents as ReadonlyArray<{ seq?: unknown }>, opts.seqRanges)
+      : allEvents
 
     const entries: ArchivedMessageEntry[] = []
     let toolCallsCount = 0
@@ -162,12 +182,19 @@ export class ContextArchiver {
   async archive(
     woId: string,
     checkpointReason: 'hold' | 'archive' | 'handoff' | 'manual',
-    opts: { sessionId: string; ticketId?: string; instanceKey?: string; contextSummary?: string; signal?: AbortSignal },
+    opts: {
+      sessionId: string
+      ticketId?: string
+      instanceKey?: string
+      contextSummary?: string
+      seqRanges?: readonly PersistedSessionSeqRange[]
+      signal?: AbortSignal
+    },
   ): Promise<Record<string, unknown>> {
     const lease = (opts.instanceKey ? this.leases.getByInstanceKey(opts.instanceKey) : undefined)
       ?? (opts.ticketId ? this.leases.getByTicket(opts.ticketId) : undefined)
       ?? this.leases.get(woId)
-    const snapshot = await this.extractSnapshot(opts.sessionId)
+    const snapshot = await this.extractSnapshot(opts.sessionId, { seqRanges: opts.seqRanges })
     const summary = redactSecrets(
       opts.contextSummary?.trim()
       || `DSH Worker (${opts.sessionId}) ${checkpointReason} 检查点：共 ${snapshot.eventCount} 条对话、${snapshot.toolCallsCount} 次工具调用`,

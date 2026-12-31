@@ -47,8 +47,19 @@ const SAFE_KEY_PART_RE = /^[A-Za-z0-9._:-]{1,96}$/
 const STREAM_KEY_RE = /^[A-Za-z0-9._:-]{1,128}$/
 const MACHINE_UUID_RE = /^[A-Za-z0-9_.:-]{1,128}$/
 
+export type LiveStreamScene = 'work_order' | 'dm' | 'roam' | 'audit' | 'idle'
+
+export interface LiveStreamMeta {
+  profile_id: string
+  scene: LiveStreamScene
+  work_order_id: string
+  roam_id: string
+  scene_label: string
+}
+
 export type LiveStreamEventType =
   | 'stream.hello'
+  | 'scene.switch'
   | 'turn.start'
   | 'thinking.delta'
   | 'text.delta'
@@ -57,6 +68,7 @@ export type LiveStreamEventType =
   | 'tool.end'
   | 'subagent.state'
   | 'turn.end'
+  | 'turn.completed'
   | 'stream.notice'
   | 'stream.heartbeat'
 
@@ -70,6 +82,7 @@ export interface LiveStreamEnvelope {
   actor_id: string
   turn_id: string
   replay: boolean
+  meta?: LiveStreamMeta
   payload: Record<string, unknown>
 }
 
@@ -126,6 +139,7 @@ export interface VerifiedStreamGrantClaims {
   instance_id?: string
   run_id?: string
   stream_key: string
+  unified_stream_key?: string
   viewer_role?: string
   viewer_id?: string
   stream_session_id?: string
@@ -137,9 +151,27 @@ export interface ResolvedWorkerStreamTarget {
   actorId: string
   ticketId: string
   sessionId: string
+  /** Persistent Worker pool ID (`wpool_XX`, CM-017 v2); when set, routes into unified `agent:<profileId>` buffer. */
+  profileId?: string
+  displayName?: string
+  scene?: LiveStreamScene
+  roamId?: string
+  sceneLabel?: string
   runId?: string
   instanceId?: string
   status: 'active' | 'paused'
+  running: boolean
+}
+
+export interface ResolvedAgentStreamTarget {
+  profileId: string
+  streamKey: string
+  actorId: string
+  displayName?: string
+  scene: LiveStreamScene
+  workOrderId: string
+  roamId: string
+  sceneLabel: string
   running: boolean
 }
 
@@ -174,6 +206,8 @@ export interface DshLiveStreamServiceOptions {
   resolveWorkerByStreamKey: (streamKey: string) => ResolvedWorkerStreamTarget | undefined
   /** Resolves a Worker `ticketId` to its active/paused `(workOrderId, actorId, streamKey)` identity. */
   resolveWorkerByTicketId: (ticketId: string) => ResolvedWorkerStreamTarget | undefined
+  /** Resolves a persistent Worker `profile_id` (`wpool_XX`) to its CM-017 v2 unified `agent:<profile_id>` target. */
+  resolveAgentByProfileId?: (profileId: string) => ResolvedAgentStreamTarget | undefined
   /** Fetches fresh host-scoped HS256 verify keys from Agent Center T (`GET /org/stream/verify-keys`). */
   fetchVerifyKeys?: (hostMachineUuid: string, signal?: AbortSignal) => Promise<StreamVerifyKeyBundle | undefined>
   /** Optional current environment scope (`prod` or `demo`) for strict `env_scope` claim enforcement. */
@@ -266,6 +300,47 @@ export function parseRoamStreamKey(streamKey: string): { roamId: string } | null
   if (!match) return null
   const roamId = match[1]!.trim()
   return roamId ? { roamId } : null
+}
+
+/** Builds the canonical CM-017 v2 unified single-Worker `stream_key` (`agent:{profile_id}`). */
+export function makeAgentStreamKey(profileId: string): string {
+  const pid = String(profileId ?? '').trim()
+  if (!SAFE_KEY_PART_RE.test(pid)) {
+    throw new Error(`Invalid agent stream_key component: profile_id=${pid}`)
+  }
+  const key = `agent:${pid}`
+  if (!STREAM_KEY_RE.test(key)) {
+    throw new Error(`Generated agent stream_key exceeds allowed format: ${key}`)
+  }
+  return key
+}
+
+/** Parses a canonical CM-017 v2 unified single-Worker `stream_key` (`agent:{profile_id}`). */
+export function parseAgentStreamKey(streamKey: string): { profileId: string } | null {
+  const raw = String(streamKey ?? '').trim()
+  if (!STREAM_KEY_RE.test(raw)) return null
+  const match = /^agent:([A-Za-z0-9._:-]+)$/.exec(raw)
+  if (!match) return null
+  const profileId = match[1]!.trim()
+  return profileId ? { profileId } : null
+}
+
+function defaultSceneLabel(scene: LiveStreamScene, workOrderId?: string, roamId?: string): string {
+  const wo = String(workOrderId ?? '').trim()
+  const rid = String(roamId ?? '').trim()
+  switch (scene) {
+    case 'work_order':
+      return wo ? `工单协作 · ${wo}` : '工单协作中'
+    case 'dm':
+      return '实时私聊中'
+    case 'roam':
+      return '茶水间漫游中'
+    case 'audit':
+      return wo ? `静默巡检 · ${wo}` : '工单静默巡检中'
+    case 'idle':
+    default:
+      return wo ? `工单待命 · ${wo}` : (rid ? `待命 · ${rid}` : '空闲待命')
+  }
 }
 
 /** Resolves the stream-providers discovery directory (`OPS_STREAM_PROVIDER_DIR` or platform default). */
@@ -696,9 +771,23 @@ export function verifyStreamGrantToken(input: VerifyStreamGrantTokenInput): Stre
     return { ok: false, status: 403, code: 'forbidden', message: 'Token stream_key 与请求路径不匹配' }
   }
   const claimWo = String(payload.work_order_id ?? '').trim()
+  const parsedAgentKey = parseAgentStreamKey(input.expectedStreamKey)
   const parsedWorkerKey = parseWorkerStreamKey(input.expectedStreamKey)
   const parsedRoamKey = parseRoamStreamKey(input.expectedStreamKey)
-  if (parsedRoamKey) {
+  if (parsedAgentKey) {
+    // CM-017 v2 unified single-Agent stream (`stream_key = "agent:{profile_id}"`):
+    const claimSessionKind = String(payload.session_kind ?? '').trim().toLowerCase()
+    if (claimSessionKind && claimSessionKind !== 'agent') {
+      return { ok: false, status: 403, code: 'forbidden', message: 'Token session_kind 与统一流 stream_key 不一致' }
+    }
+    const claimProfileId = String(payload.profile_id ?? '').trim()
+    if (claimProfileId && claimProfileId !== parsedAgentKey.profileId) {
+      return { ok: false, status: 403, code: 'forbidden', message: 'Token profile_id 与统一流 stream_key 不一致' }
+    }
+    if (claimWo && claimWo !== `AGENT:${parsedAgentKey.profileId}` && claimWo !== parsedAgentKey.profileId) {
+      return { ok: false, status: 403, code: 'forbidden', message: 'Token work_order_id 与统一流 stream_key 不一致' }
+    }
+  } else if (parsedRoamKey) {
     // CM-016 roaming stream (`stream_key = "roam:{roam_id}"`):
     // Enforce strict exact stream_key (already checked above), optional roam_id match, and ensure work_order_id
     // (when present) belongs strictly to this roam (`ROAM:{roam_id}` or `{roam_id}` — NEVER a real `WO-*` order!).
@@ -711,7 +800,7 @@ export function verifyStreamGrantToken(input: VerifyStreamGrantTokenInput): Stre
     }
   } else {
     if (expectedProvider === LIVE_STREAM_PROVIDER && !parsedWorkerKey) {
-      return { ok: false, status: 403, code: 'forbidden', message: 'stream_key 非合法 Worker 或 Roam 格式' }
+      return { ok: false, status: 403, code: 'forbidden', message: 'stream_key 非合法 Agent、Worker 或 Roam 格式' }
     }
     if (!claimWo || (parsedWorkerKey && claimWo !== parsedWorkerKey.workOrderId)) {
       return { ok: false, status: 403, code: 'forbidden', message: 'Token work_order_id 与 stream_key 不一致' }
@@ -760,7 +849,13 @@ interface PendingDeltaBucket {
 
 interface ActiveSubscriber {
   id: string
+  /** Canonical backing channel key (`agent:<profile_id>` or legacy `wo:*`/`roam:*`). */
   streamKey: string
+  /** Exact stream_key requested on the HTTP URL (`agent:*`, `wo:*`, or `roam:*`). */
+  requestedStreamKey: string
+  requestKind: 'agent' | 'work_order' | 'roam'
+  roamId?: string
+  profileId?: string
   res: ServerResponse
   heartbeatTimer?: ReturnType<typeof setInterval>
   backpressureTimer?: ReturnType<typeof setTimeout>
@@ -775,6 +870,13 @@ interface StreamChannelState {
   streamKey: string
   workOrderId: string
   actorId: string
+  /** Non-empty when this channel is a CM-017 v2 unified persistent Worker stream (`agent:<profileId>`). */
+  profileId?: string
+  displayName?: string
+  /** Current active scene metadata stamped onto every published frame of a unified `agent:<profileId>` channel. */
+  sceneMeta?: LiveStreamMeta
+  /** Dedup marker ensuring `turn.completed` is emitted at most once per `admin_dm` `roam_id`. */
+  dmCompletedRoamId?: string
   nextSeq: number
   currentTurnId: string
   currentTurnNumber: number
@@ -792,12 +894,18 @@ interface StreamChannelState {
 }
 
 interface RoamStreamSlot {
+  /** Legacy alias stream_key (`roam:{roam_id}`). */
   streamKey: string
+  /** Backing channel key (`agent:{profile_id}` for persistent pool Workers; `roam:{roam_id}` fallback if unbound). */
+  channelKey: string
   roamId: string
   profileId: string
   actorId: string
   displayName: string
   workOrderId: string
+  boundWorkOrderId: string
+  scene: LiveStreamScene
+  sceneLabel: string
   state: 'running' | 'ended'
   cleanupTimer?: ReturnType<typeof setTimeout>
 }
@@ -899,8 +1007,10 @@ export class DshLiveStreamService {
   private readonly roamRetentionMs: number
 
   private readonly channels = new Map<string, StreamChannelState>()
-  /** Ephemeral pure-memory roaming stream slots keyed by `roamId` (auto-destroyed after retention window). */
+  /** Roaming alias slots keyed by `roamId` (mapped to unified `agent:{profile_id}` when `profileId` is present). */
   private readonly roamSlots = new Map<string, RoamStreamSlot>()
+  /** Work-order alias map (`wo:{wo}:worker:{actor}` -> `profileId`) pointing into unified `agent:{profile_id}`. */
+  private readonly workerAliasToProfile = new Map<string, string>()
   /** Pure in-memory HS256 verify keys keyed by `kid` (NEVER written to disk or logged!). */
   private readonly verifyKeys = new Map<string, Buffer>()
   private activeKeyKid = ''
@@ -978,14 +1088,70 @@ export class DshLiveStreamService {
     return total
   }
 
-  /** Number of connected SSE viewers for one exact `stream_key`. */
+  /** Number of connected SSE viewers for one exact `stream_key` (canonical `agent:*` returns total viewers on the unified buffer). */
   subscriberCountFor(streamKey: string): number {
-    return this.channels.get(streamKey)?.subscribers.size ?? 0
+    const direct = this.channels.get(streamKey)
+    if (direct) return direct.subscribers.size
+    const resolved = this.resolveCanonicalChannelKey(streamKey)
+    if (!resolved) return 0
+    const ch = this.channels.get(resolved)
+    if (!ch) return 0
+    let count = 0
+    for (const sub of ch.subscribers) {
+      if (sub.requestedStreamKey === streamKey) count++
+    }
+    return count
   }
 
-  /** Pure in-memory ring snapshot count for diagnostics/tests (never writes to disk). */
+  /** Pure in-memory ring snapshot for diagnostics/tests (resolves active `wo:*` / `roam:*` aliases to `agent:<profileId>`). */
   ringSnapshot(streamKey: string): readonly LiveStreamEnvelope[] {
-    return (this.channels.get(streamKey)?.ring ?? []).map(r => r.envelope)
+    const direct = this.channels.get(streamKey)
+    if (direct) return direct.ring.map(r => r.envelope)
+    const resolved = this.resolveCanonicalChannelKey(streamKey)
+    if (!resolved) return []
+    return (this.channels.get(resolved)?.ring ?? []).map(r => r.envelope)
+  }
+
+  /** Returns the current scene metadata of a unified `agent:<profileId>` stream (if initialized). */
+  getAgentSceneMeta(profileId: string): LiveStreamMeta | undefined {
+    const pid = String(profileId ?? '').trim()
+    if (!pid) return undefined
+    let key = ''
+    try {
+      key = makeAgentStreamKey(pid)
+    } catch {
+      return undefined
+    }
+    const meta = this.channels.get(key)?.sceneMeta
+    return meta ? { ...meta } : undefined
+  }
+
+  private resolveCanonicalChannelKey(requestedKey: string): string | undefined {
+    if (this.channels.has(requestedKey)) return requestedKey
+    const parsedRoam = parseRoamStreamKey(requestedKey)
+    if (parsedRoam) {
+      return this.roamSlots.get(parsedRoam.roamId)?.channelKey
+    }
+    const mappedProfile = this.workerAliasToProfile.get(requestedKey)
+    if (mappedProfile) {
+      try {
+        return makeAgentStreamKey(mappedProfile)
+      } catch {
+        return undefined
+      }
+    }
+    const parsedWorker = parseWorkerStreamKey(requestedKey)
+    if (parsedWorker) {
+      const target = this.opts.resolveWorkerByStreamKey(requestedKey)
+      if (target?.profileId) {
+        try {
+          return makeAgentStreamKey(target.profileId)
+        } catch {
+          return undefined
+        }
+      }
+    }
+    return undefined
   }
 
   /** Starts the loopback-only HTTP server on `127.0.0.1`, writes `dsh-worker.json`, and resolves host UUID. */
@@ -1086,6 +1252,7 @@ export class DshLiveStreamService {
       }
     }
     this.roamSlots.clear()
+    this.workerAliasToProfile.clear()
 
     for (const ch of this.channels.values()) {
       if (ch.pendingDelta?.timer) {
@@ -1227,6 +1394,121 @@ export class DshLiveStreamService {
 
   // ==================== DSH Runtime Event Ingestion Hooks ====================
 
+  /**
+   * Updates the active scene metadata on a persistent Worker's single unified stream (`agent:<profileId>`),
+   * flushing any pending delta from the previous scene first and emitting a `scene.switch` frame when changed.
+   */
+  setAgentScene(
+    profileId: string,
+    opts: {
+      scene: LiveStreamScene
+      workOrderId?: string
+      roamId?: string
+      sceneLabel?: string
+      actorId?: string
+      displayName?: string
+      emitSwitch?: boolean
+    },
+  ): string {
+    const pid = String(profileId ?? '').trim()
+    const streamKey = makeAgentStreamKey(pid)
+    const woId = String(opts.workOrderId ?? '').trim()
+    const roamId = String(opts.roamId ?? '').trim()
+    const sceneLabel = String(opts.sceneLabel ?? '').trim() || defaultSceneLabel(opts.scene, woId, roamId)
+    const nextMeta: LiveStreamMeta = {
+      profile_id: pid,
+      scene: opts.scene,
+      work_order_id: woId,
+      roam_id: roamId,
+      scene_label: sceneLabel,
+    }
+    const actorId = String(opts.actorId ?? '').trim() || this.channels.get(streamKey)?.actorId || `worker_pool:${pid}`
+    const envWoId = woId || (roamId ? `ROAM:${roamId}` : `AGENT:${pid}`)
+    const ch = this.ensureChannel({
+      streamKey,
+      workOrderId: envWoId,
+      actorId,
+      profileId: pid,
+      displayName: String(opts.displayName ?? '').trim() || this.channels.get(streamKey)?.displayName || pid,
+    })
+    const prevMeta = ch.sceneMeta
+    const changed = !prevMeta
+      || prevMeta.scene !== nextMeta.scene
+      || prevMeta.work_order_id !== nextMeta.work_order_id
+      || prevMeta.roam_id !== nextMeta.roam_id
+      || prevMeta.scene_label !== nextMeta.scene_label
+    if (changed) {
+      // Flush trailing delta under the PREVIOUS scene's metadata before switching!
+      this.flushPendingDelta(ch)
+    }
+    ch.sceneMeta = nextMeta
+    ch.workOrderId = envWoId
+    if (opts.actorId && opts.actorId.trim()) ch.actorId = opts.actorId.trim()
+    if (opts.displayName && opts.displayName.trim()) ch.displayName = opts.displayName.trim()
+    if (opts.scene !== 'idle') {
+      ch.lastTurnEnded = false
+    }
+    if (opts.emitSwitch !== false && changed) {
+      this.publishEvent(ch, 'scene.switch', {
+        profile_id: pid,
+        from_scene: prevMeta?.scene ?? 'idle',
+        scene: nextMeta.scene,
+        work_order_id: nextMeta.work_order_id,
+        roam_id: nextMeta.roam_id,
+        scene_label: nextMeta.scene_label,
+      })
+    }
+    return streamKey
+  }
+
+  /** Flushes any pending coalesced deltas on a persistent Worker's unified `agent:<profileId>` stream. */
+  flushAgent(profileId: string): void {
+    const pid = String(profileId ?? '').trim()
+    if (!pid) return
+    let key = ''
+    try {
+      key = makeAgentStreamKey(pid)
+    } catch {
+      return
+    }
+    const ch = this.channels.get(key)
+    if (ch) this.flushPendingDelta(ch)
+  }
+
+  private resolveChannelForWorkerTarget(target: ResolvedWorkerStreamTarget): StreamChannelState {
+    const profileId = String(target.profileId ?? '').trim()
+    if (profileId) {
+      this.workerAliasToProfile.set(target.streamKey, profileId)
+      const scene: LiveStreamScene = target.scene ?? 'work_order'
+      const roamId = String(target.roamId ?? '').trim()
+      const sceneLabel = String(target.sceneLabel ?? '').trim() || defaultSceneLabel(scene, target.workOrderId, roamId)
+      const agentKey = makeAgentStreamKey(profileId)
+      const existing = this.channels.get(agentKey)
+      const needsSceneUpdate = !existing
+        || !existing.sceneMeta
+        || existing.sceneMeta.scene !== scene
+        || existing.sceneMeta.work_order_id !== target.workOrderId
+        || existing.sceneMeta.roam_id !== roamId
+      if (needsSceneUpdate) {
+        this.setAgentScene(profileId, {
+          scene,
+          workOrderId: target.workOrderId,
+          roamId,
+          sceneLabel,
+          actorId: target.actorId,
+          displayName: target.displayName,
+          emitSwitch: true,
+        })
+      } else if (existing) {
+        existing.workOrderId = target.workOrderId
+        existing.actorId = target.actorId
+        if (target.displayName) existing.displayName = target.displayName
+      }
+      return this.channels.get(agentKey)!
+    }
+    return this.ensureChannel(target)
+  }
+
   /** Handles live `agent/assistant-stream` frames for a Worker (or its subagent). */
   recordAssistantStreamFrame(
     ticketId: string,
@@ -1241,16 +1523,22 @@ export class DshLiveStreamService {
     if (this.stopped || meta.subagent) return
     const target = this.opts.resolveWorkerByTicketId(ticketId)
     if (!target) return
-    const ch = this.ensureChannel(target)
+    const ch = this.resolveChannelForWorkerTarget(target)
     this.ingestAssistantStreamFrame(ch, frame)
   }
 
-  /** Registers an isolated temporary pure-memory `roam:{roam_id}` stream slot (zero disk writes, zero wo:* mixing). */
+  /**
+   * Registers a `roam:{roam_id}` alias slot pointing into the persistent Worker's unified `agent:{profile_id}`
+   * ring buffer (CM-017 v2; falls back to isolated `roam:{roam_id}` only when `profileId` is absent).
+   */
   registerRoamStream(opts: {
     roamId: string
     profileId: string
     actorId?: string
     displayName?: string
+    scene?: LiveStreamScene
+    workOrderId?: string
+    sceneLabel?: string
   }): string {
     const streamKey = makeRoamStreamKey(opts.roamId)
     const existing = this.roamSlots.get(opts.roamId)
@@ -1258,27 +1546,82 @@ export class DshLiveStreamService {
       clearTimeout(existing.cleanupTimer)
       existing.cleanupTimer = undefined
     }
-    const actorId = String(opts.actorId ?? '').trim() || `worker_pool:${opts.profileId}`
+    const profileId = String(opts.profileId ?? '').trim()
+    const actorId = String(opts.actorId ?? '').trim() || `worker_pool:${profileId || opts.roamId}`
+    const displayName = String(opts.displayName ?? '').trim() || profileId || opts.roamId
+    const inferredScene: LiveStreamScene = opts.scene
+      ?? (opts.roamId.startsWith('roam_dm_') ? 'dm' : opts.roamId.startsWith('roam_audit_') ? 'audit' : 'roam')
+    const boundWorkOrderId = String(opts.workOrderId ?? '').trim()
+    const sceneLabel = String(opts.sceneLabel ?? '').trim() || defaultSceneLabel(inferredScene, boundWorkOrderId, opts.roamId)
+    const channelKey = profileId ? makeAgentStreamKey(profileId) : streamKey
+
     const slot: RoamStreamSlot = {
       streamKey,
+      channelKey,
       roamId: opts.roamId,
-      profileId: opts.profileId,
+      profileId,
       actorId,
-      displayName: String(opts.displayName ?? '').trim() || opts.profileId,
+      displayName,
       workOrderId: `ROAM:${opts.roamId}`,
+      boundWorkOrderId,
+      scene: inferredScene,
+      sceneLabel,
       state: 'running',
     }
     this.roamSlots.set(opts.roamId, slot)
-    this.ensureChannel(slot)
-    return streamKey
+    if (profileId) {
+      this.setAgentScene(profileId, {
+        scene: inferredScene,
+        workOrderId: boundWorkOrderId,
+        roamId: opts.roamId,
+        sceneLabel,
+        actorId,
+        displayName,
+        emitSwitch: true,
+      })
+    } else {
+      this.ensureChannel(slot)
+    }
+    return channelKey
   }
 
-  /** Returns true while an isolated `roam:{roam_id}` slot exists in memory (running or in 60s tail retention). */
+  /** Returns true while a `roam:{roam_id}` alias slot exists in memory (running or in retention window). */
   hasRoamStream(roamId: string): boolean {
     return this.roamSlots.has(roamId)
   }
 
-  /** Handles live `agent/assistant-stream` frames for an isolated `roam-{roamId}` session. */
+  private resolveChannelForRoamSlot(slot: RoamStreamSlot): StreamChannelState {
+    if (slot.profileId) {
+      const ch = this.channels.get(slot.channelKey)
+      if (ch) {
+        if (!ch.sceneMeta || ch.sceneMeta.roam_id !== slot.roamId || ch.sceneMeta.scene !== slot.scene) {
+          this.setAgentScene(slot.profileId, {
+            scene: slot.scene,
+            workOrderId: slot.boundWorkOrderId,
+            roamId: slot.roamId,
+            sceneLabel: slot.sceneLabel,
+            actorId: slot.actorId,
+            displayName: slot.displayName,
+            emitSwitch: false,
+          })
+        }
+        return this.channels.get(slot.channelKey)!
+      }
+      this.setAgentScene(slot.profileId, {
+        scene: slot.scene,
+        workOrderId: slot.boundWorkOrderId,
+        roamId: slot.roamId,
+        sceneLabel: slot.sceneLabel,
+        actorId: slot.actorId,
+        displayName: slot.displayName,
+        emitSwitch: false,
+      })
+      return this.channels.get(slot.channelKey)!
+    }
+    return this.ensureChannel(slot)
+  }
+
+  /** Handles live `agent/assistant-stream` frames for a roam / live-DM / audit turn. */
   recordRoamAssistantStreamFrame(
     roamId: string,
     frame: {
@@ -1291,11 +1634,11 @@ export class DshLiveStreamService {
     if (this.stopped) return
     const slot = this.roamSlots.get(roamId)
     if (!slot) return
-    const ch = this.ensureChannel(slot)
+    const ch = this.resolveChannelForRoamSlot(slot)
     this.ingestAssistantStreamFrame(ch, frame)
   }
 
-  /** Handles durable `session/event` callbacks for an isolated `roam-{roamId}` session. */
+  /** Handles durable `session/event` callbacks for a roam / live-DM / audit turn. */
   recordRoamSessionEvent(
     roamId: string,
     eventType: string,
@@ -1304,11 +1647,11 @@ export class DshLiveStreamService {
     if (this.stopped) return
     const slot = this.roamSlots.get(roamId)
     if (!slot) return
-    const ch = this.ensureChannel(slot)
+    const ch = this.resolveChannelForRoamSlot(slot)
     this.ingestSessionEvent(ch, eventType, data)
   }
 
-  /** Emits a redacted `stream.notice` into an isolated `roam:{roam_id}` slot. */
+  /** Emits a redacted `stream.notice` into a roam / live-DM / audit turn on the Worker's unified stream. */
   recordRoamNotice(
     roamId: string,
     notice: { level?: 'info' | 'warn' | 'error'; code: string; message: string },
@@ -1316,7 +1659,7 @@ export class DshLiveStreamService {
     if (this.stopped) return
     const slot = this.roamSlots.get(roamId)
     if (!slot) return
-    const ch = this.ensureChannel(slot)
+    const ch = this.resolveChannelForRoamSlot(slot)
     this.flushPendingDelta(ch)
     this.publishEvent(ch, 'stream.notice', {
       level: notice.level ?? 'info',
@@ -1326,8 +1669,10 @@ export class DshLiveStreamService {
   }
 
   /**
-   * Marks a roaming stream slot finished, flushes pending deltas, guarantees a final `turn.end` frame,
-   * retains the in-memory tail ring for `roamRetentionMs` (default 60s), and then destroys the slot completely.
+   * Marks a roaming/DM/audit turn finished, flushes pending deltas, guarantees final `turn.end`
+   * (plus `turn.completed` with `roam_id` for `scene === 'dm'` so M auto-persists into `direct_messages`),
+   * NEVER destroys the persistent `agent:<profile_id>` ring buffer, and schedules cleanup of the legacy
+   * `roam:{roam_id}` alias after `roamRetentionMs`.
    */
   finishRoamStream(
     roamId: string,
@@ -1335,19 +1680,46 @@ export class DshLiveStreamService {
   ): void {
     const slot = this.roamSlots.get(roamId)
     if (!slot) return
-    const ch = this.channels.get(slot.streamKey)
+    const ch = this.channels.get(slot.channelKey)
     if (ch) {
       this.flushPendingDelta(ch)
+      const statusReason = opts.reason || 'completed'
+      const turnNum = ch.currentTurnNumber > 0 ? ch.currentTurnNumber : 1
+      ch.currentTurnNumber = turnNum
+      ch.currentTurnId = ch.currentTurnId || `turn-${turnNum}`
+      // Temporarily ensure sceneMeta reflects this finishing roam/dm turn so M captures `roam_id` accurately
+      const prevMeta = ch.sceneMeta
+      if (slot.profileId && (!ch.sceneMeta || ch.sceneMeta.roam_id !== roamId)) {
+        ch.sceneMeta = {
+          profile_id: slot.profileId,
+          scene: slot.scene,
+          work_order_id: slot.boundWorkOrderId,
+          roam_id: roamId,
+          scene_label: slot.sceneLabel,
+        }
+      }
       if (opts.emitTurnEndIfNeeded !== false && !ch.lastTurnEnded) {
-        const turnNum = ch.currentTurnNumber > 0 ? ch.currentTurnNumber : 1
-        ch.currentTurnNumber = turnNum
-        ch.currentTurnId = ch.currentTurnId || `turn-${turnNum}`
         ch.lastTurnEnded = true
         this.publishEvent(ch, 'turn.end', {
           turn: turnNum,
           turn_id: ch.currentTurnId,
-          reason: opts.reason || 'completed',
+          roam_id: roamId,
+          reason: statusReason,
+          status: statusReason,
         })
+      }
+      if (slot.scene === 'dm' && ch.dmCompletedRoamId !== roamId) {
+        ch.dmCompletedRoamId = roamId
+        this.publishEvent(ch, 'turn.completed', {
+          turn: turnNum,
+          turn_id: ch.currentTurnId,
+          roam_id: roamId,
+          reason: statusReason,
+          status: statusReason,
+        })
+      }
+      if (prevMeta && prevMeta.roam_id && prevMeta.roam_id !== roamId) {
+        ch.sceneMeta = prevMeta
       }
     }
     slot.state = 'ended'
@@ -1358,7 +1730,10 @@ export class DshLiveStreamService {
     slot.cleanupTimer.unref?.()
   }
 
-  /** Immediately destroys a `roam:{roam_id}` memory slot and disconnects any remaining subscribers. */
+  /**
+   * Releases the temporary `roam:{roam_id}` alias and disconnects ONLY viewers subscribed via that alias.
+   * CM-017 v2 invariant: NEVER destroys a persistent `agent:<profile_id>` ring buffer or its canonical viewers!
+   */
   destroyRoamStream(roamId: string): void {
     const slot = this.roamSlots.get(roamId)
     if (!slot) return
@@ -1367,21 +1742,42 @@ export class DshLiveStreamService {
       slot.cleanupTimer = undefined
     }
     this.roamSlots.delete(roamId)
-    const ch = this.channels.get(slot.streamKey)
+    const ch = this.channels.get(slot.channelKey)
     if (!ch) return
     this.flushPendingDelta(ch)
-    if (ch.subscribers.size > 0) {
-      this.publishEvent(ch, 'stream.notice', {
-        level: 'info',
-        code: 'roam_stream_expired',
-        message: '本轮漫游实时流尾帧缓冲已到期并释放',
-      })
-      for (const sub of [...ch.subscribers]) {
+
+    const aliasSubs = [...ch.subscribers].filter(sub => sub.requestedStreamKey === slot.streamKey)
+    if (aliasSubs.length > 0) {
+      const noticeEnv: LiveStreamEnvelope = {
+        v: 1,
+        seq: ch.nextSeq,
+        ts: this.nowIso(),
+        type: 'stream.notice',
+        source: 'worker',
+        work_order_id: slot.workOrderId,
+        actor_id: slot.actorId,
+        turn_id: ch.currentTurnId,
+        replay: false,
+        ...(ch.sceneMeta ? { meta: { ...ch.sceneMeta } } : {}),
+        payload: {
+          level: 'info',
+          code: 'roam_stream_expired',
+          message: '本轮漫游实时流尾帧缓冲已到期并释放',
+        },
+      }
+      const nCap = enforceFrameSizeCap(noticeEnv, this.maxFrameBytes)
+      const frame = formatSseFrame(nCap.envelope, nCap.json)
+      for (const sub of aliasSubs) {
+        this.writeToSubscriber(sub, frame)
         sub.cleanup()
         try { sub.res.end() } catch { /* ignore */ }
       }
     }
-    this.channels.delete(slot.streamKey)
+
+    // Legacy non-pool roam channel (no `profileId`): delete channel completely; persistent `agent:*` stays alive!
+    if (!ch.profileId && slot.channelKey === slot.streamKey) {
+      this.channels.delete(slot.streamKey)
+    }
   }
 
   private ingestAssistantStreamFrame(
@@ -1489,7 +1885,7 @@ export class DshLiveStreamService {
     if (this.stopped || meta.subagent) return
     const target = this.opts.resolveWorkerByTicketId(ticketId)
     if (!target) return
-    const ch = this.ensureChannel(target)
+    const ch = this.resolveChannelForWorkerTarget(target)
     this.ingestSessionEvent(ch, eventType, data)
   }
 
@@ -1525,13 +1921,28 @@ export class DshLiveStreamService {
       const reasonKind = String(reasonObj?.kind ?? rec.reason ?? 'completed').trim() || 'completed'
       const errObj = reasonObj?.error && typeof reasonObj.error === 'object' ? (reasonObj.error as Record<string, unknown>) : undefined
       const errMsg = errObj?.message ? redactLiveStreamText(String(errObj.message)) : undefined
+      const roamId = ch.sceneMeta?.roam_id || ''
       ch.lastTurnEnded = true
       this.publishEvent(ch, 'turn.end', {
         turn: turnNum,
         turn_id: ch.currentTurnId || `turn-${turnNum}`,
         reason: reasonKind,
+        status: reasonKind,
+        ...(roamId ? { roam_id: roamId } : {}),
         ...(errMsg ? { error_message: errMsg } : {}),
       })
+      // CM-017 v2: For live-DM (`scene === 'dm'`), also emit `turn.completed` with `roam_id` so M persists the reply into `direct_messages` without destroying `agent:<profileId>`.
+      if (ch.sceneMeta?.scene === 'dm' && roamId && ch.dmCompletedRoamId !== roamId) {
+        ch.dmCompletedRoamId = roamId
+        this.publishEvent(ch, 'turn.completed', {
+          turn: turnNum,
+          turn_id: ch.currentTurnId || `turn-${turnNum}`,
+          roam_id: roamId,
+          reason: reasonKind,
+          status: reasonKind,
+          ...(errMsg ? { error_message: errMsg } : {}),
+        })
+      }
       ch.streamedSteps.clear()
       return
     }
@@ -1552,6 +1963,7 @@ export class DshLiveStreamService {
       this.publishEvent(ch, 'tool.start', {
         call_id: callId,
         tool_name: toolName,
+        tool: toolName,
         ...(typeof rec.step === 'number' ? { step: rec.step } : {}),
         ...(argsPreview ? { args_preview: argsPreview } : {}),
       })
@@ -1570,10 +1982,13 @@ export class DshLiveStreamService {
       const errRec = rec.error && typeof rec.error === 'object' ? (rec.error as Record<string, unknown>) : undefined
       const errorCode = errRec?.code ? String(errRec.code) : undefined
       const errorReason = errRec?.reason ? redactLiveStreamText(String(errRec.reason)) : undefined
+      const isErr = info.isError || Boolean(errRec)
       this.publishEvent(ch, 'tool.end', {
         call_id: callId,
         tool_name: toolName,
-        is_error: info.isError || Boolean(errRec),
+        tool: toolName,
+        is_error: isErr,
+        ok: !isErr,
         ...(durationMs !== undefined ? { duration_ms: durationMs } : {}),
         ...(info.preview ? { result_preview: info.preview } : {}),
         ...(errorCode ? { error_code: errorCode } : {}),
@@ -1621,7 +2036,7 @@ export class DshLiveStreamService {
     if (this.stopped || !delta.text) return
     const target = this.opts.resolveWorkerByTicketId(ticketId)
     if (!target) return
-    const ch = this.ensureChannel(target)
+    const ch = this.resolveChannelForWorkerTarget(target)
     this.enqueueCoalescedDelta(ch, {
       type: 'tool.delta',
       text: delta.text,
@@ -1639,7 +2054,7 @@ export class DshLiveStreamService {
     if (this.stopped || !subagentSessionId) return
     const target = this.opts.resolveWorkerByTicketId(ticketId)
     if (!target) return
-    const ch = this.ensureChannel(target)
+    const ch = this.resolveChannelForWorkerTarget(target)
     this.flushPendingDelta(ch)
     this.publishEvent(ch, 'subagent.state', {
       subagent_id: subagentSessionId,
@@ -1656,7 +2071,7 @@ export class DshLiveStreamService {
     if (this.stopped) return
     const target = this.opts.resolveWorkerByTicketId(ticketId)
     if (!target) return
-    const ch = this.ensureChannel(target)
+    const ch = this.resolveChannelForWorkerTarget(target)
     this.flushPendingDelta(ch)
     this.publishEvent(ch, 'stream.notice', {
       level: notice.level ?? 'info',
@@ -1669,21 +2084,83 @@ export class DshLiveStreamService {
   flushWorker(ticketId: string): void {
     const target = this.opts.resolveWorkerByTicketId(ticketId)
     if (!target) return
+    if (target.profileId) {
+      this.flushAgent(target.profileId)
+      return
+    }
     const ch = this.channels.get(target.streamKey)
     if (ch) this.flushPendingDelta(ch)
   }
 
   /**
-   * Immediately notifies & disconnects all active viewers for a stopped/revoked/archived Worker
-   * and releases its in-memory ring buffer.
+   * Immediately notifies & disconnects work-order alias viewers (`wo:{wo}:worker:{actor}`) for a stopped/released Worker.
+   * For persistent pool Workers (CM-017 v2), preserves the unified `agent:<profile_id>` ring buffer & canonical viewers,
+   * transitioning the agent stream to `idle` instead of destroying it!
    */
-  closeWorkerStream(workOrderId: string, actorId: string, reason = 'worker_stopped'): void {
+  closeWorkerStream(
+    workOrderId: string,
+    actorId: string,
+    reason = 'worker_stopped',
+    opts: { profileId?: string } = {},
+  ): void {
     let streamKey = ''
     try {
       streamKey = makeWorkerStreamKey(workOrderId, actorId)
     } catch {
       return
     }
+    const profileId = String(opts.profileId ?? '').trim() || this.workerAliasToProfile.get(streamKey) || ''
+    this.workerAliasToProfile.delete(streamKey)
+
+    if (profileId) {
+      let agentKey = ''
+      try {
+        agentKey = makeAgentStreamKey(profileId)
+      } catch {
+        return
+      }
+      const ch = this.channels.get(agentKey)
+      if (!ch) return
+      this.flushPendingDelta(ch)
+      const aliasSubs = [...ch.subscribers].filter(sub => sub.requestedStreamKey === streamKey)
+      if (aliasSubs.length > 0) {
+        const noticeEnv: LiveStreamEnvelope = {
+          v: 1,
+          seq: ch.nextSeq,
+          ts: this.nowIso(),
+          type: 'stream.notice',
+          source: 'worker',
+          work_order_id: workOrderId,
+          actor_id: actorId,
+          turn_id: ch.currentTurnId,
+          replay: false,
+          ...(ch.sceneMeta ? { meta: { ...ch.sceneMeta } } : {}),
+          payload: {
+            level: 'info',
+            code: reason,
+            message: '该 Worker 已停止或移出工单，实时输出流已关闭',
+          },
+        }
+        const nCap = enforceFrameSizeCap(noticeEnv, this.maxFrameBytes)
+        const frame = formatSseFrame(nCap.envelope, nCap.json)
+        for (const sub of aliasSubs) {
+          this.writeToSubscriber(sub, frame)
+          sub.cleanup()
+          try { sub.res.end() } catch { /* ignore */ }
+        }
+      }
+      if (ch.sceneMeta?.scene === 'work_order' && ch.sceneMeta.work_order_id === workOrderId) {
+        this.setAgentScene(profileId, {
+          scene: 'idle',
+          workOrderId: '',
+          roamId: '',
+          sceneLabel: '空闲待命',
+          emitSwitch: true,
+        })
+      }
+      return
+    }
+
     const ch = this.channels.get(streamKey)
     if (!ch) return
     this.flushPendingDelta(ch)
@@ -1703,13 +2180,21 @@ export class DshLiveStreamService {
 
   // ==================== Internal Buffering, Coalescing & Fanout ====================
 
-  private ensureChannel(target: { streamKey: string; workOrderId: string; actorId: string }): StreamChannelState {
+  private ensureChannel(target: {
+    streamKey: string
+    workOrderId: string
+    actorId: string
+    profileId?: string
+    displayName?: string
+  }): StreamChannelState {
     let ch = this.channels.get(target.streamKey)
     if (!ch) {
       ch = {
         streamKey: target.streamKey,
         workOrderId: target.workOrderId,
         actorId: target.actorId,
+        ...(target.profileId ? { profileId: target.profileId } : {}),
+        ...(target.displayName ? { displayName: target.displayName } : {}),
         nextSeq: 0,
         currentTurnId: '',
         currentTurnNumber: 0,
@@ -1724,6 +2209,8 @@ export class DshLiveStreamService {
     } else {
       ch.workOrderId = target.workOrderId
       ch.actorId = target.actorId
+      if (target.profileId) ch.profileId = target.profileId
+      if (target.displayName) ch.displayName = target.displayName
     }
     return ch
   }
@@ -1851,6 +2338,7 @@ export class DshLiveStreamService {
       actor_id: ch.actorId,
       turn_id: ch.currentTurnId,
       replay: false,
+      ...(ch.sceneMeta ? { meta: { ...ch.sceneMeta } } : {}),
       payload: safePayload,
     }
     const capped = enforceFrameSizeCap(rawEnvelope, this.maxFrameBytes)
@@ -2075,17 +2563,76 @@ export class DshLiveStreamService {
       return
     }
 
+    const parsedAgent = parseAgentStreamKey(streamKey)
     const parsedRoam = parseRoamStreamKey(streamKey)
     const claims = verified.claims
     let streamTarget: {
-      streamKey: string
+      channelKey: string
+      requestedStreamKey: string
+      requestKind: 'agent' | 'work_order' | 'roam'
       workOrderId: string
       actorId: string
+      profileId?: string
+      displayName?: string
       running: boolean
       roamSlot?: RoamStreamSlot
+      agentTarget?: ResolvedAgentStreamTarget
+      workerTarget?: ResolvedWorkerStreamTarget
     }
 
-    if (parsedRoam) {
+    const resolveAgentTarget = (profileId: string): ResolvedAgentStreamTarget | undefined => {
+      const fromHost = this.opts.resolveAgentByProfileId?.(profileId)
+      if (fromHost) return fromHost
+      let agentKey = ''
+      try {
+        agentKey = makeAgentStreamKey(profileId)
+      } catch {
+        return undefined
+      }
+      const existingCh = this.channels.get(agentKey)
+      if (!existingCh) return undefined
+      const meta = existingCh.sceneMeta
+      let running = false
+      if (meta?.roam_id) {
+        running = this.roamSlots.get(meta.roam_id)?.state === 'running'
+      } else if (meta?.scene && meta.scene !== 'idle') {
+        running = !existingCh.lastTurnEnded
+      }
+      return {
+        profileId,
+        streamKey: agentKey,
+        actorId: existingCh.actorId || `worker_pool:${profileId}`,
+        displayName: existingCh.displayName || profileId,
+        scene: meta?.scene ?? 'idle',
+        workOrderId: meta?.work_order_id ?? '',
+        roamId: meta?.roam_id ?? '',
+        sceneLabel: meta?.scene_label ?? defaultSceneLabel(meta?.scene ?? 'idle', meta?.work_order_id, meta?.roam_id),
+        running,
+      }
+    }
+
+    if (parsedAgent) {
+      const agentTarget = resolveAgentTarget(parsedAgent.profileId)
+      if (!agentTarget) {
+        sendJsonResponse(res, 404, {
+          ok: false,
+          code: 'target_not_found',
+          message: '目标持久 Worker 不存在或未在线',
+        })
+        return
+      }
+      streamTarget = {
+        channelKey: agentTarget.streamKey,
+        requestedStreamKey: streamKey,
+        requestKind: 'agent',
+        workOrderId: `AGENT:${agentTarget.profileId}`,
+        actorId: agentTarget.actorId,
+        profileId: agentTarget.profileId,
+        displayName: agentTarget.displayName,
+        running: agentTarget.running,
+        agentTarget,
+      }
+    } else if (parsedRoam) {
       const slot = this.roamSlots.get(parsedRoam.roamId)
       if (!slot) {
         sendJsonResponse(res, 404, {
@@ -2096,9 +2643,13 @@ export class DshLiveStreamService {
         return
       }
       streamTarget = {
-        streamKey: slot.streamKey,
+        channelKey: slot.channelKey,
+        requestedStreamKey: streamKey,
+        requestKind: 'roam',
         workOrderId: slot.workOrderId,
         actorId: slot.actorId,
+        profileId: slot.profileId || undefined,
+        displayName: slot.displayName,
         running: slot.state === 'running',
         roamSlot: slot,
       }
@@ -2125,11 +2676,21 @@ export class DshLiveStreamService {
         })
         return
       }
+      const mappedProfile = String(target.profileId ?? '').trim()
+      const channelKey = mappedProfile ? makeAgentStreamKey(mappedProfile) : target.streamKey
+      if (mappedProfile) {
+        this.workerAliasToProfile.set(target.streamKey, mappedProfile)
+      }
       streamTarget = {
-        streamKey: target.streamKey,
+        channelKey,
+        requestedStreamKey: streamKey,
+        requestKind: 'work_order',
         workOrderId: target.workOrderId,
         actorId: target.actorId,
+        profileId: mappedProfile || undefined,
+        displayName: target.displayName,
         running: target.running,
+        workerTarget: target,
       }
     }
 
@@ -2145,7 +2706,47 @@ export class DshLiveStreamService {
       : this.maxRingEvents
 
     const streamSessionId = String(req.headers['x-stream-session-id'] ?? claims.stream_session_id ?? '').trim()
-    const ch = this.ensureChannel(streamTarget)
+    let ch = this.channels.get(streamTarget.channelKey)
+    if (!ch) {
+      ch = this.ensureChannel({
+        streamKey: streamTarget.channelKey,
+        workOrderId: streamTarget.workOrderId,
+        actorId: streamTarget.actorId,
+        profileId: streamTarget.profileId,
+        displayName: streamTarget.displayName,
+      })
+    } else {
+      if (streamTarget.profileId && !ch.profileId) ch.profileId = streamTarget.profileId
+      if (streamTarget.displayName && !ch.displayName) ch.displayName = streamTarget.displayName
+    }
+    if (streamTarget.profileId && !ch.sceneMeta) {
+      if (streamTarget.agentTarget) {
+        ch.sceneMeta = {
+          profile_id: streamTarget.agentTarget.profileId,
+          scene: streamTarget.agentTarget.scene,
+          work_order_id: streamTarget.agentTarget.workOrderId,
+          roam_id: streamTarget.agentTarget.roamId,
+          scene_label: streamTarget.agentTarget.sceneLabel,
+        }
+      } else if (streamTarget.roamSlot) {
+        ch.sceneMeta = {
+          profile_id: streamTarget.profileId,
+          scene: streamTarget.roamSlot.scene,
+          work_order_id: streamTarget.roamSlot.boundWorkOrderId,
+          roam_id: streamTarget.roamSlot.roamId,
+          scene_label: streamTarget.roamSlot.sceneLabel,
+        }
+      } else if (streamTarget.workerTarget) {
+        const sc: LiveStreamScene = streamTarget.workerTarget.scene ?? 'work_order'
+        ch.sceneMeta = {
+          profile_id: streamTarget.profileId,
+          scene: sc,
+          work_order_id: streamTarget.workerTarget.workOrderId,
+          roam_id: streamTarget.workerTarget.roamId ?? '',
+          scene_label: streamTarget.workerTarget.sceneLabel || defaultSceneLabel(sc, streamTarget.workerTarget.workOrderId, streamTarget.workerTarget.roamId),
+        }
+      }
+    }
     // Flush any pending coalesced delta into the ring so the newly opened viewer sees the freshest text cleanly
     this.flushPendingDelta(ch)
 
@@ -2164,7 +2765,11 @@ export class DshLiveStreamService {
     const subId = `sub_${++this.subscriberSeq}`
     const sub: ActiveSubscriber = {
       id: subId,
-      streamKey,
+      streamKey: ch.streamKey,
+      requestedStreamKey: streamKey,
+      requestKind: streamTarget.requestKind,
+      ...(streamTarget.roamSlot ? { roamId: streamTarget.roamSlot.roamId } : {}),
+      ...(streamTarget.profileId ? { profileId: streamTarget.profileId } : {}),
       res,
       backpressured: false,
       pendingChunks: [],
@@ -2205,6 +2810,7 @@ export class DshLiveStreamService {
     req.on('aborted', onClose)
 
     // 1. Send `stream.hello` immediately (idle/standby Workers & ended roam slots report `session_state: "idle"`)
+    const helloMeta = ch.sceneMeta ? { ...ch.sceneMeta } : undefined
     const helloEnvelope: LiveStreamEnvelope = {
       v: 1,
       seq: ch.nextSeq,
@@ -2215,16 +2821,27 @@ export class DshLiveStreamService {
       actor_id: streamTarget.actorId,
       turn_id: ch.currentTurnId,
       replay: false,
+      ...(helloMeta ? { meta: helloMeta } : {}),
       payload: {
         protocol: LIVE_STREAM_PROTOCOL,
         provider: LIVE_STREAM_PROVIDER,
         stream_key: streamKey,
+        ...(ch.profileId ? { unified_stream_key: ch.streamKey, profile_id: ch.profileId } : {}),
         ...(streamSessionId ? { stream_session_id: streamSessionId } : {}),
+        ...(streamTarget.requestKind === 'agent' ? {
+          session_kind: 'agent',
+          ...(streamTarget.displayName ? { display_name: streamTarget.displayName } : {}),
+        } : {}),
         ...(streamTarget.roamSlot ? {
           session_kind: 'roam',
           roam_id: streamTarget.roamSlot.roamId,
           profile_id: streamTarget.roamSlot.profileId,
           display_name: streamTarget.roamSlot.displayName,
+        } : {}),
+        ...(helloMeta ? {
+          scene: helloMeta.scene,
+          scene_label: helloMeta.scene_label,
+          ...(helloMeta.roam_id ? { roam_id: helloMeta.roam_id } : {}),
         } : {}),
         session_state: streamTarget.running ? 'running' : 'idle',
         latest_seq: ch.nextSeq,
@@ -2246,12 +2863,17 @@ export class DshLiveStreamService {
     if (!sub.closed) {
       sub.heartbeatTimer = setInterval(() => {
         if (sub.closed) return
-        const freshTarget = parsedRoam
+        const freshTarget = parsedAgent
           ? (() => {
-            const s = this.roamSlots.get(parsedRoam.roamId)
-            return s ? { workOrderId: s.workOrderId, actorId: s.actorId, running: s.state === 'running' } : undefined
+            const ag = resolveAgentTarget(parsedAgent.profileId)
+            return ag ? { workOrderId: `AGENT:${ag.profileId}`, actorId: ag.actorId, running: ag.running } : undefined
           })()
-          : this.opts.resolveWorkerByStreamKey(streamKey)
+          : parsedRoam
+            ? (() => {
+              const s = this.roamSlots.get(parsedRoam.roamId)
+              return s ? { workOrderId: s.workOrderId, actorId: s.actorId, running: s.state === 'running' } : undefined
+            })()
+            : this.opts.resolveWorkerByStreamKey(streamKey)
         if (!freshTarget) {
           const noticeEnv: LiveStreamEnvelope = {
             v: 1,
@@ -2263,10 +2885,15 @@ export class DshLiveStreamService {
             actor_id: streamTarget.actorId,
             turn_id: ch.currentTurnId,
             replay: false,
+            ...(ch.sceneMeta ? { meta: { ...ch.sceneMeta } } : {}),
             payload: {
               level: 'info',
               code: 'target_closed',
-              message: parsedRoam ? '目标漫游轮次已结束，流已关闭' : '目标工单 Worker 已结束，流已关闭',
+              message: parsedAgent
+                ? '目标持久 Worker 已下线，流已关闭'
+                : parsedRoam
+                  ? '目标漫游轮次已结束，流已关闭'
+                  : '目标工单 Worker 已结束，流已关闭',
             },
           }
           const nCap = enforceFrameSizeCap(noticeEnv, this.maxFrameBytes)
@@ -2275,6 +2902,7 @@ export class DshLiveStreamService {
           try { sub.res.end() } catch { /* ignore */ }
           return
         }
+        const hbMeta = ch.sceneMeta ? { ...ch.sceneMeta } : undefined
         const hbEnv: LiveStreamEnvelope = {
           v: 1,
           seq: ch.nextSeq,
@@ -2285,8 +2913,10 @@ export class DshLiveStreamService {
           actor_id: freshTarget.actorId,
           turn_id: ch.currentTurnId,
           replay: false,
+          ...(hbMeta ? { meta: hbMeta } : {}),
           payload: {
             session_state: freshTarget.running ? 'running' : 'idle',
+            ...(hbMeta ? { scene: hbMeta.scene, scene_label: hbMeta.scene_label } : {}),
             latest_seq: ch.nextSeq,
             active_subscribers: ch.subscribers.size,
           },

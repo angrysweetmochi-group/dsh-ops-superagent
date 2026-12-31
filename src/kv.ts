@@ -260,7 +260,7 @@ export interface LegacyMigrationConflict {
   }
 }
 
-/** Durable persistent reusable Worker pool profile (`wpool_01`, `wpool_02`, ...) surviving work-order archival (CM-016). */
+/** Durable persistent reusable Worker pool profile (`wpool_01`, `wpool_02`, ...) surviving work-order archival (CM-016 / CM-017). */
 export interface PersistedPoolWorkerProfile {
   poolWorkerId: string
   defaultCode: string
@@ -278,6 +278,29 @@ export interface PersistedPoolWorkerProfile {
   lastSyncedAt?: string
   createdAt: string
   updatedAt: string
+}
+
+/** Records one-time lossless legacy `worker-*` / `memory.md` seed migration into `pool-worker-<poolWorkerId>` (CM-017). */
+export interface PersistedPoolWorkerSeedState {
+  seededAt: string
+  sourceOrders: string[]
+  memoryChars: number
+}
+
+/** Records the last scene executed on `pool-worker-<poolWorkerId>` to emit accurate `[SCENE_SWITCH: ...]` markers (CM-017). */
+export interface PersistedPoolWorkerSceneRecord {
+  kind: 'work_order' | 'admin_dm' | 'roam' | 'order_stale_audit'
+  refId: string
+  label: string
+  updatedAt: string
+}
+
+/** Session event `seq` slice (`[fromSeq, toSeq]`) belonging strictly to one work order inside a unified `pool-worker-*` session (CM-017). */
+export interface PersistedSessionSeqRange {
+  fromSeq: number
+  toSeq?: number
+  openedAt: string
+  closedAt?: string
 }
 
 /** Persisted single-instance Worker lease record managed by WorkerLeaseManager. */
@@ -386,6 +409,12 @@ export const KV = {
     leaseByKey: family<PersistedWorkerLease, [instanceKey: string]>('ops-inst-lease:'),
     /** Persistent reusable Worker pool profiles (`wpool_01`, ...) surviving work-order archival (CM-016). */
     workerPoolProfileById: family<PersistedPoolWorkerProfile, [poolWorkerId: string]>('ops-pool-worker:'),
+    /** One-time lossless legacy `worker-*` / `memory.md` seed migration marker for `pool-worker-<poolWorkerId>` (CM-017). */
+    poolWorkerSeeded: family<PersistedPoolWorkerSeedState, [poolWorkerId: string]>('ops-pool-seeded:'),
+    /** Last executed scene per `pool_worker_id` for `[SCENE_SWITCH: from -> to]` injection (CM-017). */
+    poolWorkerLastScene: family<PersistedPoolWorkerSceneRecord, [poolWorkerId: string]>('ops-pool-last-scene:'),
+    /** Per-(poolWorkerId, woId) session `seq` slices so work-order context archival never leaks other orders/DMs/roams (CM-017). */
+    poolWorkerOrderSeqRanges: family<PersistedSessionSeqRange[], [poolWorkerId: string, woId: string]>('ops-pool-wo-seq:'),
     /** One-time migration marker recording when historical terminal legacy Workers were adopted into the idle pool (CM-016). */
     workerPoolLegacyIdleAdoptedAt: record<string>('ops-pool-legacy-idle-adopted'),
     instanceKeyByTicket: family<string, [ticketId: string]>('ops-ticket-inst:'),

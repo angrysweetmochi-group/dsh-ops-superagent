@@ -45,10 +45,17 @@ import { WorkerLeaseManager } from '../ops/leases.ts'
 import { WorkerTransferManager } from '../ops/transfers.ts'
 import { WorkerMcpSessionManager } from '../ops/worker-mcp.ts'
 import { LocalF2Router, resolveTrustedF2LocalEntry } from '../ops/f2-local.ts'
-import { DshLiveStreamService, makeWorkerStreamKey, type ResolvedWorkerStreamTarget } from '../ops/live-stream.ts'
+import {
+  DshLiveStreamService,
+  makeAgentStreamKey,
+  makeWorkerStreamKey,
+  type LiveStreamScene,
+  type ResolvedAgentStreamTarget,
+  type ResolvedWorkerStreamTarget,
+} from '../ops/live-stream.ts'
 import { RoamRunner } from '../ops/roam.ts'
 import { WorkerMemoryExtractor } from '../ops/worker-memory.ts'
-import { WorkerPoolManager } from '../ops/worker-pool.ts'
+import { poolWorkerSessionId, WorkerPoolManager } from '../ops/worker-pool.ts'
 import { Sessions } from './sessions.ts'
 import { roamSessionTools } from './tools/roam.ts'
 import { DesktopEscMonitor } from './desktop-esc-monitor.ts'
@@ -153,6 +160,18 @@ export class Runtime extends Service implements SourceHost {
       const links: LinkHost = { store, links: this.sourceLinks, commands, sources, lifetime: this.lifetime }
       const link = (trigger: Trigger, signal?: AbortSignal) => sourceLink(links, trigger, signal)
       const environment = (ticket: Ticket) => this.ticketEnvironment(ticket)
+      const leases = this.leases = new WorkerLeaseManager(store, () => {
+        const c = this.opsClient()
+        if (!c) throw new Error('OpsApiClient is not configured yet')
+        return c
+      })
+      const resolveSessionIdForTicket = (ticketId: string): string => {
+        const lease = leases.getByTicket(ticketId)
+        if (lease?.workerRole === 'worker' && lease.poolWorkerId) {
+          return poolWorkerSessionId(lease.poolWorkerId)
+        }
+        return workerSessionId(ticketId)
+      }
       const resources: ResourceHost = {
         store,
         pages: new TextCache(4_000_000),
@@ -160,16 +179,11 @@ export class Runtime extends Service implements SourceHost {
         commands,
         masterId,
         context: ctx,
+        sessionIdForTicket: resolveSessionIdForTicket,
         promptVersion: id => this.sessions.promptVersion(id),
         mayRead: (id, revision) => this.sessions.mayRead(id, revision),
         sourceLink: link,
       }
-
-      const leases = this.leases = new WorkerLeaseManager(store, () => {
-        const c = this.opsClient()
-        if (!c) throw new Error('OpsApiClient is not configured yet')
-        return c
-      })
       const workerMcp = this.workerMcp = new WorkerMcpSessionManager(store, leases)
       const transfers = this.transfers = new WorkerTransferManager()
       const archiver = this.archiver = new ContextArchiver(ctx, leases)
@@ -195,11 +209,65 @@ export class Runtime extends Service implements SourceHost {
           workOrderId: lease.woId,
           actorId: lease.workerActorId,
           ticketId: lease.ticketId,
-          sessionId: workerSessionId(lease.ticketId),
+          sessionId: resolveSessionIdForTicket(lease.ticketId),
+          ...(lease.poolWorkerId ? { profileId: lease.poolWorkerId } : {}),
+          ...(lease.workerDisplayName ? { displayName: lease.workerDisplayName } : {}),
           ...(lease.runId ? { runId: lease.runId } : {}),
           ...(lease.instanceId ? { instanceId: lease.instanceId } : {}),
           status: lease.status,
           running: Boolean(runtime.executor?.isTurnRunning(lease.ticketId)),
+        }
+      }
+      const resolveAgentStreamTarget = (profileId: string): ResolvedAgentStreamTarget | undefined => {
+        const profile = this.workerPool?.getProfile(profileId)
+        if (!profile) return undefined
+        let streamKey = ''
+        try {
+          streamKey = makeAgentStreamKey(profileId)
+        } catch {
+          return undefined
+        }
+        const activeScene = this.sessions?.getActivePoolScene(profileId)
+        const roamSess = activeScene && activeScene.kind !== 'work_order'
+          ? this.roamRunner?.getActiveSession(activeScene.roamId)
+          : undefined
+        const scope = resolveEnvScope()
+        const boundLease = (profile.currentInstanceKey ? leases.getByInstanceKey(profile.currentInstanceKey) : undefined)
+          ?? leases.listActive(scope).find(l => l.workerRole === 'worker' && l.poolWorkerId === profileId && !l.removedFromOrder && !l.adminOverrideStopped)
+        let scene: LiveStreamScene = 'idle'
+        let workOrderId = boundLease?.woId || profile.currentWorkOrderId || ''
+        let roamId = ''
+        let sceneLabel = workOrderId ? `工单待命 · ${workOrderId}` : '空闲待命'
+        if (activeScene?.kind === 'work_order') {
+          scene = 'work_order'
+          workOrderId = activeScene.woId
+          sceneLabel = `工单协作 · ${activeScene.woId}`
+        } else if (activeScene?.kind === 'admin_dm') {
+          scene = 'dm'
+          roamId = activeScene.roamId
+          sceneLabel = roamSess?.dmPeerName ? `实时私聊中 · 与${roamSess.dmPeerName}` : '实时私聊中'
+        } else if (activeScene?.kind === 'order_stale_audit') {
+          scene = 'audit'
+          roamId = activeScene.roamId
+          workOrderId = activeScene.targetWorkOrderId || roamSess?.auditMeta?.workOrderId || workOrderId
+          sceneLabel = workOrderId ? `静默巡检 · ${workOrderId}` : '工单静默巡检中'
+        } else if (activeScene?.kind === 'roam') {
+          scene = 'roam'
+          roamId = activeScene.roamId
+          sceneLabel = roamSess?.currentTopic?.title
+            ? `茶水间漫游 · ${roamSess.currentTopic.title.slice(0, 32)}`
+            : '茶水间漫游中'
+        }
+        return {
+          profileId,
+          streamKey,
+          actorId: boundLease?.workerActorId || roamSess?.actorId || `worker_pool:${profileId}`,
+          displayName: profile.customName || profile.displayName || profileId,
+          scene,
+          workOrderId,
+          roamId,
+          sceneLabel,
+          running: Boolean(this.sessions?.isPoolWorkerTurnRunning(profileId)),
         }
       }
       const skipGlobalProviderFileInVitest = Boolean(process.env.VITEST) && !String(process.env.OPS_STREAM_PROVIDER_DIR ?? '').trim()
@@ -213,6 +281,7 @@ export class Runtime extends Service implements SourceHost {
           return undefined
         },
         resolveWorkerByTicketId: ticketId => toWorkerStreamTarget(leases.getByTicket(ticketId)),
+        resolveAgentByProfileId: resolveAgentStreamTarget,
         fetchVerifyKeys: async (hostUuid, signal) => {
           const client = this.opsClient()
           if (!client) return undefined
@@ -243,6 +312,7 @@ export class Runtime extends Service implements SourceHost {
         listLeases: () => leases.listAll(resolveEnvScope()),
         getTicket: ticketId => store.tickets.get(ticketId),
         getProfile: poolWorkerId => this.workerPool?.getProfile(poolWorkerId),
+        getOrderSeqRanges: (poolWorkerId, woId) => store.get(KV.ops.poolWorkerOrderSeqRanges(poolWorkerId, woId)),
         extraJsonlDirs: () => [join(machine.stateDir, 'sessions'), join(homedir(), '.dsh', 'sessions')],
       })
       const workerPool = this.workerPool = new WorkerPoolManager({
@@ -276,14 +346,27 @@ export class Runtime extends Service implements SourceHost {
         liveStream,
         closing: () => this.closing(),
         paused: () => this.paused(),
-        ensureRoamSession: async (sessionId, cwd, title) => {
+        isPoolWorkerRunningTurn: profileId => this.sessions.isPoolWorkerTurnRunning(profileId),
+        ensureRoamSession: async (sessionId, cwd, title, meta) => {
+          if (meta?.profileId) {
+            return await this.sessions.activatePoolRoamScene(meta.profileId, {
+              roamId: meta.roamId,
+              sceneKind: meta.sceneKind,
+              title,
+              cwd,
+              targetWorkOrderId: meta.targetWorkOrderId,
+            })
+          }
           await this.sessions.ensure(sessionId, cwd, title, 'roam')
         },
         promptRoamSession: async (sessionId, requestId, text, mode) => {
           await this.sessions.prompt(sessionId, requestId, text, mode)
         },
-        cancelRoamSession: async sessionId => {
-          await this.sessions.cancelRoamSession(sessionId)
+        cancelRoamSession: async (sessionId, _reason, roamId) => {
+          await this.sessions.cancelRoamSession(sessionId, roamId)
+        },
+        disarmRoamSession: (_sessionId, roamId, profileId) => {
+          this.sessions.disarmPoolWorkerScene(profileId, { roamId })
         },
         archiveRoamSession: async sessionId => {
           await this.sessions.archiveRoamSession(sessionId)
@@ -436,6 +519,79 @@ export class Runtime extends Service implements SourceHost {
         roamPrompt: roamId => roamRunner.buildRoamSystemPrompt(roamId),
         roamTools: roamId => roamSessionTools(roamRunner, roamId),
         roamAllowedTools: roamId => roamRunner.allowedToolsFor(roamId),
+        roamSceneKind: roamId => roamRunner.getSceneKind(roamId),
+        poolWorkerHomeDir: poolWorkerId => workerPool.poolWorkerHomeDir(poolWorkerId),
+        sessionIdForTicket: resolveSessionIdForTicket,
+        loadLegacyPoolSeed: async poolWorkerId => {
+          const profile = workerPool.getProfile(poolWorkerId)
+          const memSummary = workerPool.readMemorySummary(poolWorkerId, 3500)
+          const loaded = await workerMemory.buildRoamWorkOrderMemory({
+            profileId: poolWorkerId,
+            currentWorkOrderId: profile?.currentWorkOrderId,
+            recentWorkOrderIds: profile?.recentWorkOrderIds ?? [],
+            signal: AbortSignal.timeout(6_000),
+          }).catch(() => undefined)
+          const sections: string[] = []
+          if (memSummary) {
+            sections.push(`## 历史长期记忆文件（memory.md · 只读种子）\n\n${memSummary}`)
+          }
+          if (loaded?.markdown) {
+            sections.push(`## 历史工单上下文摘录（旧 worker-* 一次性平滑迁移 · 只读脱敏）\n\n${loaded.markdown}`)
+          }
+          if (sections.length === 0) return undefined
+          return {
+            text: [
+              `【CM-017 单 Worker 唯一持续上下文一次性平滑种子（${poolWorkerId}）】`,
+              '以下为你升级至唯一持续上下文前沉淀的脱敏历史经验与工单摘录（仅一次性种子注入，后续全量记忆由 DSH Harness 持续维护与自动压缩）。严禁跨工单或向茶水间泄露任何私密信息。',
+              '',
+              ...sections,
+            ].join('\n\n'),
+            sourceOrders: loaded?.workOrderIds ?? [],
+          }
+        },
+        onPoolSceneActivated: scene => {
+          if (scene.kind === 'work_order') {
+            const lease = leases.getByTicket(scene.ticketId)
+            const profile = workerPool.getProfile(scene.poolWorkerId)
+            liveStream.setAgentScene(scene.poolWorkerId, {
+              scene: 'work_order',
+              workOrderId: scene.woId,
+              roamId: '',
+              sceneLabel: `工单协作 · ${scene.woId}`,
+              actorId: lease?.workerActorId || `worker_pool:${scene.poolWorkerId}`,
+              displayName: profile?.customName || profile?.displayName || lease?.workerDisplayName || scene.poolWorkerId,
+              emitSwitch: true,
+            })
+          }
+        },
+        onPoolSceneDeactivating: scene => {
+          liveStream.flushAgent(scene.poolWorkerId)
+          if (scene.kind === 'work_order') {
+            liveStream.flushWorker(scene.ticketId)
+          }
+        },
+        onPoolSceneDisarmed: (poolWorkerId, prevScene) => {
+          const profile = workerPool.getProfile(poolWorkerId)
+          const scope = resolveEnvScope()
+          const activeBoundLease = leases.listActive(scope).find(
+            l => l.workerRole === 'worker'
+              && l.poolWorkerId === poolWorkerId
+              && !l.removedFromOrder
+              && !l.adminOverrideStopped
+              && (prevScene.kind !== 'work_order' || l.ticketId !== prevScene.ticketId),
+          )
+          const boundWoId = activeBoundLease?.woId || (prevScene.kind !== 'work_order' ? profile?.currentWorkOrderId || '' : '')
+          liveStream.setAgentScene(poolWorkerId, {
+            scene: 'idle',
+            workOrderId: boundWoId,
+            roamId: '',
+            sceneLabel: boundWoId ? `工单待命 · ${boundWoId}` : '空闲待命',
+            actorId: activeBoundLease?.workerActorId || `worker_pool:${poolWorkerId}`,
+            displayName: profile?.customName || profile?.displayName || poolWorkerId,
+            emitSwitch: true,
+          })
+          this.passes?.request()
+        },
         onRoamAssistantStream: (roamId, _sessionId, frame) => {
           liveStream.recordRoamAssistantStreamFrame(
             roamId,
@@ -497,6 +653,24 @@ export class Runtime extends Service implements SourceHost {
         environment,
         sourceLink: link,
         repliedTo: trigger => repliedTo({ store, sources }, trigger),
+        sessionIdForTicket: resolveSessionIdForTicket,
+        activeTicketForSession: sessionId => sessions.activeTicketForSession(sessionId),
+        prepareWorkOrderSession: async ticket => {
+          const lease = leases.getByTicket(ticket.id)
+          if (lease?.workerRole === 'worker' && lease.poolWorkerId) {
+            const profile = workerPool.getProfile(lease.poolWorkerId)
+            const label = profile?.customName || profile?.displayName || lease.poolWorkerId
+            const res = await sessions.activatePoolWorkOrderScene(lease.poolWorkerId, ticket, {
+              woId: lease.woId,
+              title: `[持久Worker] ${label} (${lease.poolWorkerId} · ${lease.woId})`,
+              cwd: workerPool.poolWorkerHomeDir(lease.poolWorkerId),
+            })
+            return { sessionId: res.sessionId, sceneSwitchHeader: res.sceneSwitchHeader }
+          }
+          const sid = workerSessionId(ticket.id)
+          await sessions.ensure(sid, ticket.execution?.directory ?? '', ticket.title, 'worker')
+          return { sessionId: sid }
+        },
         onWorkerIdle: async ticketId => {
           this.sessions.releaseDesktopWorkstation(ticketId, 'inputs')
           await this.opsController.handleWorkerIdle(ticketId, this.lifetime)
@@ -556,7 +730,11 @@ export class Runtime extends Service implements SourceHost {
         },
         killResidualJobs: ticketId => executor.killResidualJobs(ticketId),
         steerWorkerTurn: async (ticketId, requestId, text) => {
-          await this.sessions.prompt(workerSessionId(ticketId), requestId, text, 'steer')
+          await this.sessions.prompt(resolveSessionIdForTicket(ticketId), requestId, text, 'steer')
+        },
+        sessionIdForTicket: resolveSessionIdForTicket,
+        disarmPoolWorkerScene: (poolWorkerId, match) => {
+          this.sessions.disarmPoolWorkerScene(poolWorkerId, match)
         },
         archiveWorkerSession: sessionId => this.sessions.archiveWorkerSession(sessionId),
         listUnarchivedWorkerSessions: () => this.sessions.listUnarchivedWorkerSessionIds(),
@@ -634,6 +812,7 @@ export class Runtime extends Service implements SourceHost {
             const srcCfg = this.opsConfig()
             return srcCfg ? srcCfg.cleanupWorkspaceOnClose : readCleanupFlag(machine.cleanupWorkspaceOnClose)
           },
+          getOrderSeqRanges: (poolWorkerId, woId) => store.get(KV.ops.poolWorkerOrderSeqRanges(poolWorkerId, woId)),
           onKnowledgeSummarySubmitted: (woId, ticketId, cleanupDir, reflectionSummary) => {
             return this.opsController.markArchiveJobCompleted(woId, cleanupDir, ticketId, reflectionSummary)
           },
@@ -779,8 +958,12 @@ export class Runtime extends Service implements SourceHost {
     this.stopped.abort()
     try {
       this.assessor.stop()
-      const ids = [this.masterId, ...this.store.tickets.list().map(ticket => workerSessionId(ticket.id))]
-      const agents = ids.map(id => this.ctx.agents.get(id as SessionId)).filter((agent): agent is Agent => agent !== undefined)
+      const idSet = new Set<string>([
+        this.masterId,
+        ...this.workerPool.listProfiles().map(p => poolWorkerSessionId(p.poolWorkerId)),
+        ...this.store.tickets.list().flatMap(ticket => [workerSessionId(ticket.id), this.opsController.resolveSessionIdForTicket(ticket.id)]),
+      ])
+      const agents = [...idSet].map(id => this.ctx.agents.get(id as SessionId)).filter((agent): agent is Agent => agent !== undefined)
       for (const agent of agents) agent.cancel({ kind: 'user' }, { keepInbox: true })
       await Promise.allSettled([passes, this.effects.drain(), ...agents.map(agent => agent.whenIdle())])
       await this.executor.shutdown()
