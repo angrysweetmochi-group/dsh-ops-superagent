@@ -7,7 +7,7 @@ import type { ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
 import type { MessageId } from '@deepseek-ai/dsh-llm'
 import { scopeParentOf } from '@deepseek-ai/dsh-scope'
 import type { SessionEvent, SessionId } from '@deepseek-ai/dsh-session'
-import { dirname } from 'node:path'
+import { basename, dirname } from 'node:path'
 import { z } from 'zod'
 import { key, liveTicket, type Ticket } from '../core/index.ts'
 import { mandateInstructions, ticketOfSession, workerSessionId } from '../executor/dsh.ts'
@@ -26,7 +26,8 @@ import type { Variable } from './execution-environment.ts'
 import type { SessionUsageEventLike } from '../ops/token-usage.ts'
 import { RetryHealth } from './retry-health.ts'
 import { initializeRoleModel } from './role-models.ts'
-import { bundledSkills, scanExternalSkills } from './skill-files.ts'
+import { bundledSkills, scanExternalSkills, type LoadedSkill } from './skill-files.ts'
+import type { F2LocalMode } from '../ops/f2-local.ts'
 import { SKILL_PREFIX, type PromptVersion, type Prompts } from './prompts.ts'
 import type { Store } from './store.ts'
 import { KV, type PersistedPoolWorkerSceneRecord } from '../kv.ts'
@@ -200,6 +201,8 @@ export interface SessionsHost {
   suppressLegacyLocalPyccdMcp?: () => boolean
   /** Returns true when direct online knowledge MCP tools must be suppressed because online knowledge is explicitly routed via F2. */
   suppressLegacyOnlineKnowledgeMcp?: () => boolean
+  /** Optional current local F2 router mode (`f2` / `f2_unavailable` / `disabled` / `unconfigured`) for dynamic system prompt guidance. */
+  f2LocalMode?: () => F2LocalMode
   /** Optional persistent Worker identity & sanitized `memory.md` prompt section injected into work-order Worker sessions (CM-016). */
   workerIdentityPrompt?: (ticketId: string) => string | undefined
   /** Returns true when `roamId` corresponds to an active read-only roaming session (`roam-<roamId>`, CM-016). */
@@ -309,6 +312,55 @@ export function isLegacyLocalPyccdMcpTool(name: string): boolean {
 export function isLegacyOnlineKnowledgeMcpTool(name: string): boolean {
   const n = name.trim().toLowerCase()
   return n.startsWith('mcp__pyccd-online-knowledge__') || n.startsWith('mcp__pyccd_online_knowledge__')
+}
+
+const PYCCD_DYNAMIC_ENTRY_HEADER_RE = /<!--\s*pyccd\.dynamic-entry\//i
+
+/**
+ * Returns true for legacy static local PyCCD external skills in `<skillsDir>` (`pyccd-flow-debugger`,
+ * `pyccd_flow_debugger`, or any external Skill carrying a `<!-- pyccd.dynamic-entry/` header) that must be
+ * filtered out when the cloud F2 unified entry is active or `f2_unavailable` (preventing hardcoded CLI paths/ports
+ * and `suite_mismatch`). Strictly preserves independent `pyccd-online-knowledge` and unrelated third-party skills.
+ */
+export function isLegacyLocalPyccdExternalSkill(
+  skill: Pick<LoadedSkill, 'name' | 'path' | 'content'>,
+): boolean {
+  const normName = String(skill.name ?? '').trim().toLowerCase()
+  if (normName === 'pyccd-online-knowledge' || normName === 'pyccd_online_knowledge') return false
+  if (normName === 'pyccd-flow-debugger' || normName === 'pyccd_flow_debugger') return true
+  const rawPath = String(skill.path ?? '').trim().replaceAll('\\', '/')
+  if (rawPath) {
+    const fileBase = basename(rawPath).toLowerCase()
+    const slug = fileBase === 'skill.md'
+      ? basename(dirname(rawPath)).toLowerCase()
+      : fileBase.replace(/\.md$/i, '')
+    if (slug === 'pyccd-online-knowledge' || slug === 'pyccd_online_knowledge') return false
+    if (slug === 'pyccd-flow-debugger' || slug === 'pyccd_flow_debugger') return true
+  }
+  return PYCCD_DYNAMIC_ENTRY_HEADER_RE.test(String(skill.content ?? ''))
+}
+
+/**
+ * Builds runtime dynamic cloud-host F2 guidance injected into Router and Worker system prompts when F2 is active
+ * or `f2_unavailable`. Intentionally contains ZERO hardcoded PyCCD installation paths or local ports.
+ */
+export function buildDynamicF2Guidance(mode: F2LocalMode): string | undefined {
+  if (mode === 'f2') {
+    return [
+      '## 云端本机 F2 统一入口动态引导',
+      '- 云端本机软件能力已由 F2 统一入口接管，共享外置目录中的旧静态 PyCCD 技能已自动过滤，避免旧固定路径/端口导致 `suite_mismatch`。',
+      '- 调用云端本机 PyCCD 或其他软件前，**必须先执行 `f2_discover(op="catalog")`** 动态获取当前在线目标清单，再按需对指定 `target` 调用 `f2_discover(op="catalog" | "describe" | "skill.read" | "resource.read")` 读取实时动作表与活体技能正文，最后通过 `f2_call` 执行。',
+      '- **严禁写死、假设或沿用任何历史本机安装路径、CLI 路径或固定端口**；存在多个在线实例时务必显式传 `target` 锁定目标；若 `f2_call` 返回 `result_unknown`（结果未确认且未自动重试），严禁盲目重放或跨实例切换。',
+    ].join('\n')
+  }
+  if (mode === 'f2_unavailable') {
+    return [
+      '## 云端本机 F2 统一入口状态提示',
+      '- 当前已要求启用云端 F2 统一入口，但本地 F2 运行件暂不可用（`f2_unavailable`）；宿主已拦截旧直连本地 PyCCD MCP 并过滤共享外置目录中的旧静态 PyCCD 技能。',
+      '- 严禁猜测或硬编码历史本地 PyCCD 路径/端口绕行；请明确提示检查本机 `f2-router.json` 与 F2 运行件状态。',
+    ].join('\n')
+  }
+  return undefined
 }
 
 /** Filters a denylist down to tools actually present in the parent scope (DSH `restrict` refuses unknown names). */
@@ -1100,10 +1152,12 @@ export class Sessions {
       const version = this.promptFor(agent, context.signal !== undefined)
       const current = ticket && host.store.tickets.get(ticket.id)
       const composed = host.prompts.compose(version.config, master ? 'orchestrator' : 'worker', current ? host.environment(current) : undefined)
+      const f2GuidanceBlock = this.f2LocalGuidanceBlock(master, current?.id)
       const identityBlock = !master && current ? host.workerIdentityPrompt?.(current.id) : undefined
       return [
         `[dsh-superagent prompt revision ${version.revision}]`,
         composed,
+        ...(f2GuidanceBlock ? [f2GuidanceBlock] : []),
         ...(identityBlock ? [identityBlock] : []),
         ...(current ? [mandateInstructions(current.mandate)] : []),
       ].filter(Boolean).join('\n\n')
@@ -1175,6 +1229,7 @@ export class Sessions {
         const version = this.promptFor(agent, context.signal !== undefined)
         const current = host.store.tickets.get(ticket.id)
         const composed = host.prompts.compose(version.config, 'worker', current ? host.environment(current) : undefined)
+        const f2GuidanceBlock = this.f2LocalGuidanceBlock(false, current?.id)
         const identityBlock = current ? host.workerIdentityPrompt?.(current.id) : undefined
         const workspaceHint = scene.workspaceDir
           ? `## 当前工单独立工作目录\n- 本单（\`${scene.woId}\`）专属临时工作目录：\`${scene.workspaceDir}\`（所有下载/产物/脚本请严格限定在此目录内，绝不读写其他工单目录）。`
@@ -1182,6 +1237,7 @@ export class Sessions {
         return [
           `[dsh-superagent prompt revision ${version.revision}]`,
           composed,
+          ...(f2GuidanceBlock ? [f2GuidanceBlock] : []),
           ...(workspaceHint ? [workspaceHint] : []),
           ...(identityBlock ? [identityBlock] : []),
           ...(current ? [mandateInstructions(current.mandate)] : []),
@@ -1448,13 +1504,39 @@ export class Sessions {
     const snapshot = typeof agent.session.snapshotEvents === 'function' ? agent.session.snapshotEvents() : []
     this.host.onWorkerSessionBound?.(ticketId, agent.id, snapshot)
   }
+  private f2LocalGuidanceBlock(master: boolean, ticketId?: string): string | undefined {
+    const mode: F2LocalMode = this.host.f2LocalMode?.()
+      ?? (this.host.suppressLegacyLocalPyccdMcp?.() ? 'f2' : 'unconfigured')
+    if (mode === 'f2' && !master && ticketId && this.host.canUseLocalF2?.(ticketId, 'f2_discover')) {
+      return undefined
+    }
+    return buildDynamicF2Guidance(mode)
+  }
   /** Register built-in, team, and operator-installed external `<skillsDir>` skills into the agent's skill scope (hot-reloading when `<skillsDir>` changes). */
   private bindSkills(binding: SessionBinding, version: PromptVersion): void {
     const { scope, skills: previous } = binding
     if (!scope) return
-    const external = this.host.skillsDir ? scanExternalSkills(this.host.skillsDir) : []
-    const externalKey = external.map(s => `${s.name}:${s.path}:${s.content.length}:${s.description}`).join('|')
+    const suppressLegacyPyccd = this.host.suppressLegacyLocalPyccdMcp?.() === true
+    const allExternal = this.host.skillsDir ? scanExternalSkills(this.host.skillsDir) : []
+    const suppressed: LoadedSkill[] = []
+    const external = suppressLegacyPyccd
+      ? allExternal.filter(s => {
+        if (isLegacyLocalPyccdExternalSkill(s)) {
+          suppressed.push(s)
+          return false
+        }
+        return true
+      })
+      : allExternal
+    const externalKey = `f2pyccd:${suppressLegacyPyccd ? '1' : '0'}|${external.map(s => `${s.name}:${s.path}:${s.content.length}:${s.description}`).join('|')}`
     if (previous?.revision === version.revision && previous.externalKey === externalKey) return
+    if (suppressed.length > 0) {
+      this.ctx.logger.info(
+        'dsh-ops-superagent: filtered %d legacy external PyCCD skill(s) [%s] while cloud F2 local entry suppresses legacy local PyCCD MCP (use f2_discover/f2_call dynamically).',
+        suppressed.length,
+        suppressed.map(s => `${s.name} (${s.path})`).join(', '),
+      )
+    }
     previous?.dispose()
     const disposers: (() => void)[] = []
     const registered = new Set<string>()

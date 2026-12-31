@@ -426,6 +426,7 @@ export class Runtime extends Service implements SourceHost {
         desktopSlot,
         suppressLegacyLocalPyccdMcp: () => f2Local.isSuppressingLegacyPyccdMcp(),
         suppressLegacyOnlineKnowledgeMcp: () => f2Local.isSuppressingLegacyOnlineKnowledgeMcp(),
+        f2LocalMode: () => f2Local.entry().mode,
         canUseLocalF2: (ticketId) => {
           const lease = leases.getByTicket(ticketId)
           if (!lease) return undefined

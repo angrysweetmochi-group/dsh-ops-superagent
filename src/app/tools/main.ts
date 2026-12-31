@@ -10,7 +10,7 @@ import { ticketCard } from '../cards.ts'
 import { PromptConfigSchema, savePrompts, type Prompts } from '../prompts.ts'
 import { readResource, type MainResourceHost, type ResourceHost } from '../resources.ts'
 import { scanExternalSkills } from '../skill-files.ts'
-import type { Sessions } from '../sessions.ts'
+import { isLegacyLocalPyccdExternalSkill, type Sessions } from '../sessions.ts'
 import type { Settings } from '../settings.ts'
 import type { Store } from '../store.ts'
 import type { OpsApiClient } from '../../ops/client.ts'
@@ -335,15 +335,23 @@ export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
     }),
     tool({
       name: 'ops_list_external_skills',
-      description: '列出共享外部 Skill 目录（<skillsDir>）中已安装的全部外置 Skill（主控与全部 Worker 自动继承加载）。',
+      description: '列出共享外部 Skill 目录（<skillsDir>）中已安装的全部外置 Skill（主控与全部 Worker 自动继承加载；启用云端 F2 统一入口时旧静态 PyCCD Skill 会自动过滤并标记 suppressed_by_f2）。',
       schema: z.object({}).strict(),
       execute: async () => {
         const dir = host.skillsDir ?? ''
         const skills = scanExternalSkills(dir)
+        const suppressLegacy = host.f2Local?.isSuppressingLegacyPyccdMcp() === true
+        const items = skills.map(s => ({
+          name: s.name,
+          description: s.description,
+          path: s.path,
+          suppressed_by_f2: Boolean(suppressLegacy && isLegacyLocalPyccdExternalSkill(s)),
+        }))
         return {
           skills_dir: dir,
-          count: skills.length,
-          skills: skills.map(s => ({ name: s.name, description: s.description, path: s.path })),
+          count: items.length,
+          suppressed_by_f2_count: items.filter(i => i.suppressed_by_f2).length,
+          skills: items,
         }
       },
     }),

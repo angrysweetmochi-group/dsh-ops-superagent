@@ -17,7 +17,7 @@
  *    in-flight call during config reloads (defers reload until idle).
  */
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
-import { existsSync, lstatSync, readFileSync } from 'node:fs'
+import { accessSync, constants as fsConstants, existsSync, lstatSync, readFileSync } from 'node:fs'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
 import type { HealthEntry } from '../infra/health.ts'
 import { isAbsolutePath, packageRoot } from '../infra/paths.ts'
@@ -44,6 +44,8 @@ export interface ResolvedF2LocalEntry {
   mcpArgs: string[]
   cwd: string
   nativePyccdCli: string
+  /** Set when a configured `nativePyccdCli` was ignored because the target binary is missing/invalid/empty. */
+  ignoredNativePyccdCli?: string
   onlineKnowledgeViaF2: boolean
   providersRoot: string
 }
@@ -133,7 +135,7 @@ export interface LocalF2RouterOptions {
 
 function isSafeAbsoluteFile(
   rawPath: unknown,
-  opts: { requireExe?: boolean; platform?: NodeJS.Platform } = {},
+  opts: { requireExe?: boolean; requireNonEmpty?: boolean; platform?: NodeJS.Platform } = {},
 ): boolean {
   if (typeof rawPath !== 'string') return false
   const trimmed = rawPath.trim()
@@ -145,10 +147,25 @@ function isSafeAbsoluteFile(
   }
   try {
     const st = lstatSync(trimmed)
-    return !st.isSymbolicLink() && st.isFile()
+    if (st.isSymbolicLink() || !st.isFile()) return false
+    if (opts.requireNonEmpty && st.size <= 0) return false
+    accessSync(trimmed, fsConstants.R_OK)
+    return true
   } catch {
     return false
   }
+}
+
+/**
+ * Validates whether a configured `nativePyccdCli` path points to a real, non-empty, readable local executable
+ * (`.exe` on Windows, never relative/UNC/symlink/directory/0-byte). Invalid or moved paths return `false` so
+ * F2 degrades cleanly without injecting a broken `F2_PYCCD_CLI` environment variable.
+ */
+export function isValidNativePyccdCli(
+  rawPath: unknown,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  return isSafeAbsoluteFile(rawPath, { requireExe: true, requireNonEmpty: true, platform })
 }
 
 function isSafeAbsoluteDir(rawPath: unknown): boolean {
@@ -308,7 +325,7 @@ function buildResolvedEntry(input: {
 
   const resolvedCmd = resolve(cleanCommand)
   const rawNative = String(input.nativePyccdCli ?? '').trim()
-  const validNativeCli = isSafeAbsoluteFile(rawNative, { requireExe: true, platform }) ? resolve(rawNative) : ''
+  const validNativeCli = isValidNativePyccdCli(rawNative, platform) ? resolve(rawNative) : ''
 
   return {
     active: true,
@@ -323,6 +340,7 @@ function buildResolvedEntry(input: {
     mcpArgs: [...cleanArgs, ...cleanMcpArgs],
     cwd: cleanCwd ? resolve(cleanCwd) : dirname(resolvedCmd),
     nativePyccdCli: validNativeCli,
+    ...(rawNative && !validNativeCli ? { ignoredNativePyccdCli: rawNative } : {}),
     onlineKnowledgeViaF2: Boolean(input.onlineKnowledgeViaF2),
     providersRoot: cleanProvidersRoot ? resolve(cleanProvidersRoot) : '',
   }
@@ -610,7 +628,7 @@ export function buildF2LocalChildEnv(
     childEnv.LOCALAPPDATA = absRoot
     childEnv.XDG_DATA_HOME = absRoot
   }
-  if (entry.nativePyccdCli && isSafeAbsoluteFile(entry.nativePyccdCli, { requireExe: true, platform })) {
+  if (entry.nativePyccdCli && isValidNativePyccdCli(entry.nativePyccdCli, platform)) {
     childEnv.F2_PYCCD_CLI = resolve(entry.nativePyccdCli)
   }
   if (entry.onlineKnowledgeViaF2 === true) {
@@ -729,7 +747,17 @@ export class LocalF2Router {
     this.discoverTimeoutMs = opts.discoverTimeoutMs ?? DEFAULT_DISCOVER_TIMEOUT_MS
     this.callTimeoutMs = opts.callTimeoutMs ?? DEFAULT_CALL_TIMEOUT_MS
     this.currentEntry = opts.resolveEntry()
+    this.logIgnoredNativeCli(this.currentEntry)
     this.updateHealth()
+  }
+
+  private logIgnoredNativeCli(entry: ResolvedF2LocalEntry): void {
+    if (entry.mode === 'f2' && entry.ignoredNativePyccdCli) {
+      this.opts.logger?.warn?.(
+        'dsh-ops-superagent/f2-local: ignored unavailable/invalid nativePyccdCli "%s"; degrading gracefully without F2_PYCCD_CLI so F2 dynamic discovery remains active.',
+        entry.ignoredNativePyccdCli,
+      )
+    }
   }
 
   /** Returns the currently active resolved F2 entry. */
@@ -763,7 +791,9 @@ export class LocalF2Router {
       pendingReload: this.pendingEntry !== null,
       command: this.currentEntry.command,
       cwd: this.currentEntry.cwd,
-      nativePyccdCli: this.currentEntry.nativePyccdCli,
+      nativePyccdCli: isValidNativePyccdCli(this.currentEntry.nativePyccdCli, this.platform)
+        ? this.currentEntry.nativePyccdCli
+        : '',
       onlineKnowledgeViaF2: this.currentEntry.onlineKnowledgeViaF2,
       tools: [...this.advertisedTools],
     }
@@ -798,6 +828,7 @@ export class LocalF2Router {
     this.stopChild('config_reloaded')
     this.currentEntry = next
     this.pendingEntry = null
+    this.logIgnoredNativeCli(this.currentEntry)
     this.updateHealth()
     return {
       changed: true,
@@ -858,7 +889,19 @@ export class LocalF2Router {
         this.stopChild('deferred_config_reloaded')
         this.currentEntry = this.pendingEntry
         this.pendingEntry = null
+        this.logIgnoredNativeCli(this.currentEntry)
         this.updateHealth()
+      }
+      if (
+        this.inFlightCount === 0
+        && this.currentEntry.active
+        && this.currentEntry.nativePyccdCli
+        && !isValidNativePyccdCli(this.currentEntry.nativePyccdCli, this.platform)
+      ) {
+        const staleCli = this.currentEntry.nativePyccdCli
+        this.stopChild('native_cli_unavailable')
+        this.currentEntry = { ...this.currentEntry, nativePyccdCli: '', ignoredNativePyccdCli: staleCli }
+        this.logIgnoredNativeCli(this.currentEntry)
       }
       if (!this.currentEntry.active) {
         return {
