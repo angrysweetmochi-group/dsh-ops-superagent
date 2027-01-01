@@ -2833,7 +2833,36 @@ export class WorkerMcpSessionManager {
 
     const coalesceKey = `${instanceKey}|${operationId}`
     const inflight = this.inFlightLookups.get(coalesceKey)
-    if (inflight) return inflight
+    if (inflight) {
+      const callerSignal = opts.signal
+      if (!callerSignal) return inflight
+      if (callerSignal.aborted) {
+        return Promise.reject(callerSignal.reason ?? new DOMException('Aborted', 'AbortError'))
+      }
+      return new Promise<AgentMcpLookupOperationResult>((resolve, reject) => {
+        let settled = false
+        const onAbort = () => {
+          if (settled) return
+          settled = true
+          reject(callerSignal.reason ?? new DOMException('Aborted', 'AbortError'))
+        }
+        callerSignal.addEventListener('abort', onAbort, { once: true })
+        inflight.then(
+          val => {
+            if (settled) return
+            settled = true
+            callerSignal.removeEventListener('abort', onAbort)
+            resolve(val)
+          },
+          err => {
+            if (settled) return
+            settled = true
+            callerSignal.removeEventListener('abort', onAbort)
+            reject(err)
+          },
+        )
+      })
+    }
 
     const runQuery = (async (): Promise<AgentMcpLookupOperationResult> => {
       const client = this.leases.clientForInstance(instanceKey)

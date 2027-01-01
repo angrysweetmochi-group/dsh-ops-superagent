@@ -20,6 +20,7 @@ export const DEFAULT_API_TIMEOUT_MS = 30_000
 export const DEFAULT_MCP_READ_TIMEOUT_MS = 60_000
 export const DEFAULT_MCP_EXECUTE_TIMEOUT_MS = 75_000
 export const MAX_MCP_EXECUTE_TIMEOUT_MS = 90_000
+export const DEFAULT_TRANSFER_STALL_TIMEOUT_MS = 60_000
 
 /**
  * Computes tiered read timeout (60–90s) for `hub_execute` aligned with CM-060/CM-066 transparent forwarding budgets.
@@ -286,22 +287,89 @@ async function writeChunkWithBackpressure(ws: WriteStream, chunk: Uint8Array, si
   })
 }
 
-async function closeWriteStreamAndWaitFd(ws: WriteStream): Promise<void> {
+function abortReasonError(signal: AbortSignal, fallbackMessage: string): unknown {
+  if (signal.reason !== undefined) return signal.reason
+  return new DOMException(fallbackMessage, 'AbortError')
+}
+
+async function racePromiseWithSignal<T>(
+  promise: Promise<T>,
+  signal: AbortSignal | undefined,
+  fallbackMessage: string,
+  onAbort?: () => void,
+): Promise<T> {
+  if (!signal) return promise
+  if (signal.aborted) {
+    try { onAbort?.() } catch { /* ignore */ }
+    promise.catch(() => {})
+    throw abortReasonError(signal, fallbackMessage)
+  }
+  return new Promise<T>((resolve, reject) => {
+    let settled = false
+    const onSigAbort = () => {
+      if (settled) return
+      settled = true
+      try { onAbort?.() } catch { /* ignore */ }
+      promise.catch(() => {})
+      reject(abortReasonError(signal, fallbackMessage))
+    }
+    signal.addEventListener('abort', onSigAbort, { once: true })
+    promise.then(
+      val => {
+        if (settled) return
+        settled = true
+        signal.removeEventListener('abort', onSigAbort)
+        resolve(val)
+      },
+      err => {
+        if (settled) return
+        settled = true
+        signal.removeEventListener('abort', onSigAbort)
+        reject(err)
+      },
+    )
+  })
+}
+
+async function readResponseTextWithSignal(resp: Response, signal?: AbortSignal): Promise<string> {
+  return racePromiseWithSignal(
+    resp.text(),
+    signal,
+    'HTTP response text read aborted',
+    () => { void resp.body?.cancel?.().catch(() => {}) },
+  )
+}
+
+async function readResponseBufferWithSignal(resp: Response, signal?: AbortSignal): Promise<Buffer> {
+  const ab = await racePromiseWithSignal(
+    resp.arrayBuffer(),
+    signal,
+    'HTTP response body read aborted',
+    () => { void resp.body?.cancel?.().catch(() => {}) },
+  )
+  return Buffer.from(ab)
+}
+
+async function closeWriteStreamAndWaitFd(ws: WriteStream, timeoutMs = 15_000): Promise<void> {
   if (ws.closed) return
   await new Promise<void>((resolve, reject) => {
     let settled = false
-    const onErr = (err: Error) => {
+    const finish = (err?: Error) => {
       if (settled) return
       settled = true
-      ws.off('close', onClose)
-      reject(err)
-    }
-    const onClose = () => {
-      if (settled) return
-      settled = true
+      clearTimeout(timer)
       ws.off('error', onErr)
-      resolve()
+      ws.off('close', onClose)
+      if (err) reject(err)
+      else resolve()
     }
+    const timer = setTimeout(() => {
+      try { ws.destroy() } catch { /* ignore */ }
+      finish(new Error(`download write stream close timed out after ${timeoutMs}ms`))
+    }, timeoutMs)
+    timer.unref?.()
+    const onErr = (err: Error) => finish(err)
+    const onClose = () => finish()
     ws.once('error', onErr)
     ws.once('close', onClose)
     if (!ws.writableEnded && !ws.destroyed) ws.end()
@@ -309,10 +377,19 @@ async function closeWriteStreamAndWaitFd(ws: WriteStream): Promise<void> {
   })
 }
 
-async function destroyWriteStreamAndWaitFd(ws: WriteStream): Promise<void> {
+async function destroyWriteStreamAndWaitFd(ws: WriteStream, timeoutMs = 5_000): Promise<void> {
   if (ws.closed) return
   await new Promise<void>(resolve => {
-    const done = () => resolve()
+    let settled = false
+    const done = () => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      ws.off('close', done)
+      resolve()
+    }
+    const timer = setTimeout(done, timeoutMs)
+    timer.unref?.()
     ws.once('close', done)
     ws.destroy()
   })
@@ -374,6 +451,8 @@ export interface StreamUploadTicketOptions {
   woId?: string
   transferId?: string
   maxRetries?: number
+  /** Idle/header stall timeout in ms per attempt (default 60s; resets on every uploaded chunk). */
+  stallTimeoutMs?: number
   onProgress?: (sample: TransferProgressSample) => void
   signal?: AbortSignal
 }
@@ -382,6 +461,8 @@ export interface StreamDownloadTicketOptions {
   expectedSizeBytes?: number
   expectedSha256?: string
   maxRetries?: number
+  /** Idle/header stall timeout in ms per attempt (default 60s; resets on every downloaded chunk). */
+  stallTimeoutMs?: number
   onProgress?: (sample: TransferProgressSample) => void
   signal?: AbortSignal
 }
@@ -1354,7 +1435,7 @@ export class OpsApiClient {
       body: hasBody ? JSON.stringify(options.body) : undefined,
       signal,
     })
-    const raw = await resp.text()
+    const raw = await readResponseTextWithSignal(resp, signal)
     let parsed: Record<string, unknown> = {}
     if (raw.trim()) {
       try {
@@ -1437,7 +1518,7 @@ export class OpsApiClient {
       const raw = await resp.text().catch(() => '')
       throw new OpsApiError(resp.status, 'download_not_ready', raw || `Unexpected download HTTP ${resp.status}`)
     }
-    const buf = Buffer.from(await resp.arrayBuffer())
+    const buf = await readResponseBufferWithSignal(resp, signal)
     const sha256 = createHash('sha256').update(buf).digest('hex')
     const expectedRaw = (resp.headers.get('x-file-sha256') ?? '').trim().toLowerCase()
     const expectedSha256 = /^[0-9a-f]{64}$/.test(expectedRaw) ? expectedRaw : undefined
@@ -1880,7 +1961,7 @@ export class OpsApiClient {
       body: JSON.stringify(body),
       signal: mergedSignal,
     })
-    const raw = await resp.text()
+    const raw = await readResponseTextWithSignal(resp, mergedSignal)
     let parsed: Record<string, unknown> = {}
     if (raw.trim()) {
       try {
@@ -2004,6 +2085,7 @@ export class OpsApiClient {
       throw new OpsApiError(422, 'empty_file', `待上传文件为空：${basename(filePath)}`)
     }
     const maxRetries = Math.max(0, Math.trunc(opts.maxRetries ?? 4))
+    const stallTimeoutMs = Math.max(50, Math.trunc(opts.stallTimeoutMs ?? DEFAULT_TRANSFER_STALL_TIMEOUT_MS))
     let offset = 0
     let attempt = 0
     let computedFullSha256: string | undefined
@@ -2032,6 +2114,24 @@ export class OpsApiClient {
       const inlineHasher = offset === 0 ? createHash('sha256') : undefined
       let sentThisAttempt = 0
       const startedAt = Date.now()
+      const attemptAbort = new AbortController()
+      let stalled = false
+      let stallTimer: ReturnType<typeof setTimeout> | undefined
+      const armStallTimer = () => {
+        if (stallTimer !== undefined) clearTimeout(stallTimer)
+        stallTimer = setTimeout(() => {
+          stalled = true
+          const err = new OpsApiError(504, 'upload_stall_timeout', `流式上传停滞超过 ${stallTimeoutMs}ms，已中断本次连接`)
+          try { attemptAbort.abort(err) } catch { /* ignore */ }
+        }, stallTimeoutMs)
+        stallTimer.unref?.()
+      }
+      const clearStallTimer = () => {
+        if (stallTimer !== undefined) {
+          clearTimeout(stallTimer)
+          stallTimer = undefined
+        }
+      }
       const nodeStream = createReadStream(filePath, {
         start: offset,
         end: totalBytes - 1,
@@ -2039,6 +2139,7 @@ export class OpsApiClient {
       })
       const meter = new Transform({
         transform(chunk, _enc, cb) {
+          armStallTimer()
           const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
           sentThisAttempt += buf.length
           if (inlineHasher) inlineHasher.update(buf)
@@ -2058,11 +2159,18 @@ export class OpsApiClient {
         if (!nodeStream.destroyed) nodeStream.destroy()
       })
       nodeStream.pipe(meter)
-      const onAbort = () => {
+      const onAttemptStop = () => {
         nodeStream.destroy()
         meter.destroy()
       }
-      opts.signal?.addEventListener('abort', onAbort, { once: true })
+      const onExternalAbort = () => {
+        try { attemptAbort.abort(opts.signal?.reason) } catch { /* ignore */ }
+        onAttemptStop()
+      }
+      attemptAbort.signal.addEventListener('abort', onAttemptStop, { once: true })
+      opts.signal?.addEventListener('abort', onExternalAbort, { once: true })
+      const attemptSignal = opts.signal ? AbortSignal.any([opts.signal, attemptAbort.signal]) : attemptAbort.signal
+      armStallTimer()
 
       try {
         const reqHeaders = this.transferDataHeaders({
@@ -2076,11 +2184,18 @@ export class OpsApiClient {
           method: 'PUT',
           headers: reqHeaders,
           body: webStream as BodyInit,
-          signal: opts.signal,
+          signal: attemptSignal,
           duplex: 'half',
         }
-        const resp = await this.fetchImpl(safeUrl, init)
-        const raw = await resp.text()
+        const resp = await racePromiseWithSignal(
+          this.fetchImpl(safeUrl, init),
+          attemptSignal,
+          'Upload fetch aborted',
+          onAttemptStop,
+        )
+        armStallTimer()
+        const raw = await readResponseTextWithSignal(resp, attemptSignal)
+        clearStallTimer()
         let parsed: Record<string, unknown> = {}
         if (raw.trim()) {
           try {
@@ -2122,10 +2237,15 @@ export class OpsApiClient {
           }
         }
         throw apiErr
-      } catch (err) {
-        onAbort()
-        if (opts.signal?.aborted) throw err
-        const isRetryable = !(err instanceof OpsApiError)
+      } catch (rawErr) {
+        clearStallTimer()
+        onAttemptStop()
+        if (opts.signal?.aborted) throw rawErr
+        const err = stalled
+          ? new OpsApiError(504, 'upload_stall_timeout', `流式上传停滞超过 ${stallTimeoutMs}ms，已中断本次连接`)
+          : rawErr
+        const isRetryable = stalled
+          || !(err instanceof OpsApiError)
           || err.status >= 500
           || err.status === 408
           || err.status === 429
@@ -2183,7 +2303,9 @@ export class OpsApiClient {
           }
         }
       } finally {
-        opts.signal?.removeEventListener('abort', onAbort)
+        clearStallTimer()
+        attemptAbort.signal.removeEventListener('abort', onAttemptStop)
+        opts.signal?.removeEventListener('abort', onExternalAbort)
         if (!nodeStream.destroyed) nodeStream.destroy()
         if (!meter.destroyed) meter.destroy()
       }
@@ -2205,6 +2327,7 @@ export class OpsApiClient {
     await mkdir(dirname(partPath), { recursive: true })
     await mkdir(dirname(destPath), { recursive: true })
     const maxRetries = Math.max(0, Math.trunc(opts.maxRetries ?? 4))
+    const stallTimeoutMs = Math.max(50, Math.trunc(opts.stallTimeoutMs ?? DEFAULT_TRANSFER_STALL_TIMEOUT_MS))
     let attempt = 0
     let usedResume = false
     let knownTotalSize = typeof opts.expectedSizeBytes === 'number' && opts.expectedSizeBytes > 0
@@ -2235,15 +2358,49 @@ export class OpsApiClient {
           ...(existingSize > 0 ? { Range: `bytes=${existingSize}-` } : {}),
         })
         this.onRequest?.('GET', safeUrl)
+        const attemptAbort = new AbortController()
+        let stalled = false
+        let stallTimer: ReturnType<typeof setTimeout> | undefined
+        const armStallTimer = () => {
+          if (stallTimer !== undefined) clearTimeout(stallTimer)
+          stallTimer = setTimeout(() => {
+            stalled = true
+            const err = new OpsApiError(504, 'download_stall_timeout', `流式下载停滞超过 ${stallTimeoutMs}ms，已中断本次连接`)
+            try { attemptAbort.abort(err) } catch { /* ignore */ }
+          }, stallTimeoutMs)
+          stallTimer.unref?.()
+        }
+        const clearStallTimer = () => {
+          if (stallTimer !== undefined) {
+            clearTimeout(stallTimer)
+            stallTimer = undefined
+          }
+        }
+        const onExternalAbort = () => {
+          try { attemptAbort.abort(opts.signal?.reason) } catch { /* ignore */ }
+        }
+        opts.signal?.addEventListener('abort', onExternalAbort, { once: true })
+        const attemptSignal = opts.signal ? AbortSignal.any([opts.signal, attemptAbort.signal]) : attemptAbort.signal
+        armStallTimer()
+
         let resp: Response
         try {
-          resp = await this.fetchImpl(safeUrl, {
-            method: 'GET',
-            headers: reqHeaders,
-            signal: opts.signal,
-          })
+          resp = await racePromiseWithSignal(
+            this.fetchImpl(safeUrl, {
+              method: 'GET',
+              headers: reqHeaders,
+              signal: attemptSignal,
+            }),
+            attemptSignal,
+            'Download fetch aborted',
+          )
         } catch (netErr) {
-          if (opts.signal?.aborted || attempt >= maxRetries) throw netErr
+          clearStallTimer()
+          opts.signal?.removeEventListener('abort', onExternalAbort)
+          const effectiveErr = stalled
+            ? new OpsApiError(504, 'download_stall_timeout', `流式下载响应头超时（${stallTimeoutMs}ms）`)
+            : netErr
+          if (opts.signal?.aborted || attempt >= maxRetries) throw effectiveErr
           attempt++
           await delay(Math.min(400 * attempt, 3000), undefined, { signal: opts.signal }).catch(() => {})
           continue
@@ -2251,7 +2408,9 @@ export class OpsApiClient {
 
         // HTTP 202 archive_recall_pending is a wait state, NEVER file bytes!
         if (resp.status === 202) {
-          const raw = await resp.text().catch(() => '')
+          const raw = await readResponseTextWithSignal(resp, attemptSignal).catch(() => '')
+          clearStallTimer()
+          opts.signal?.removeEventListener('abort', onExternalAbort)
           let parsed: Record<string, unknown> = {}
           if (raw.trim()) {
             try {
@@ -2275,6 +2434,8 @@ export class OpsApiClient {
         }
 
         if (resp.status === 416) {
+          clearStallTimer()
+          opts.signal?.removeEventListener('abort', onExternalAbort)
           const cr = resp.headers.get('content-range') ?? ''
           const m = /bytes\s+\*\/(\d+)/i.exec(cr)
           const totalFrom416 = m ? Number(m[1]) : 0
@@ -2292,7 +2453,9 @@ export class OpsApiClient {
         }
 
         if (!resp.ok) {
-          const raw = await resp.text().catch(() => '')
+          const raw = await readResponseTextWithSignal(resp, attemptSignal).catch(() => '')
+          clearStallTimer()
+          opts.signal?.removeEventListener('abort', onExternalAbort)
           let parsed: Record<string, unknown> = {}
           if (raw.trim()) {
             try {
@@ -2311,7 +2474,9 @@ export class OpsApiClient {
         }
 
         if (resp.status !== 200 && resp.status !== 206) {
-          const raw = await resp.text().catch(() => '')
+          const raw = await readResponseTextWithSignal(resp, attemptSignal).catch(() => '')
+          clearStallTimer()
+          opts.signal?.removeEventListener('abort', onExternalAbort)
           throw new OpsApiError(resp.status, 'download_not_ready', raw || `Unexpected download HTTP ${resp.status}`)
         }
 
@@ -2322,6 +2487,8 @@ export class OpsApiClient {
           if (mCr) {
             const crStart = Number(mCr[1])
             if (crStart !== existingSize) {
+              clearStallTimer()
+              opts.signal?.removeEventListener('abort', onExternalAbort)
               // Server range offset mismatch -> restart cleanly from 0
               await unlink(partPath).catch(() => {})
               if (attempt >= maxRetries) {
@@ -2367,14 +2534,21 @@ export class OpsApiClient {
             const reader = resp.body.getReader()
             try {
               while (true) {
-                if (opts.signal?.aborted) {
+                if (attemptSignal.aborted) {
                   await reader.cancel().catch(() => {})
-                  throw opts.signal.reason ?? new DOMException('Download aborted', 'AbortError')
+                  throw attemptSignal.reason ?? new DOMException('Download aborted', 'AbortError')
                 }
-                const { done, value } = await reader.read()
+                armStallTimer()
+                const { done, value } = await racePromiseWithSignal(
+                  reader.read(),
+                  attemptSignal,
+                  'Download chunk read aborted',
+                  () => { void reader.cancel().catch(() => {}) },
+                )
                 if (done) break
                 if (value && value.byteLength > 0) {
-                  await writeChunkWithBackpressure(ws, value, opts.signal)
+                  armStallTimer()
+                  await writeChunkWithBackpressure(ws, value, attemptSignal)
                   if (inlineHasher) inlineHasher.update(value)
                   streamedThisResp += value.byteLength
                   if (opts.onProgress) {
@@ -2392,10 +2566,16 @@ export class OpsApiClient {
               reader.releaseLock()
             }
           }
+          clearStallTimer()
           await closeWriteStreamAndWaitFd(ws)
         } catch (err) {
-          streamFailed = err
+          streamFailed = stalled
+            ? new OpsApiError(504, 'download_stall_timeout', `流式下载分块读取停滞超过 ${stallTimeoutMs}ms`)
+            : err
           await destroyWriteStreamAndWaitFd(ws).catch(() => {})
+        } finally {
+          clearStallTimer()
+          opts.signal?.removeEventListener('abort', onExternalAbort)
         }
 
         if (streamFailed) {
@@ -2511,7 +2691,7 @@ export class OpsApiClient {
       ...(bodyStream instanceof Uint8Array ? {} : { duplex: 'half' }),
     }
     const resp = await this.fetchImpl(url, init)
-    const raw = await resp.text()
+    const raw = await readResponseTextWithSignal(resp, mergedSignal)
     let parsed: Record<string, unknown> = {}
     if (raw) {
       try {
@@ -3558,62 +3738,108 @@ export class OpsApiClient {
     afterId: number,
     signal: AbortSignal,
     onEvent: (envelope: ControlEventEnvelope) => void | Promise<void>,
-    opts: { heartbeatSec?: number; maxDurationSec?: number } = {},
+    opts: { heartbeatSec?: number; maxDurationSec?: number; idleTimeoutMs?: number } = {},
   ): Promise<void> {
     const safeAfter = Number.isFinite(afterId) && afterId > 0 ? Math.trunc(afterId) : 0
+    const heartbeatSec = opts.heartbeatSec ?? 15
+    const maxDurationSec = opts.maxDurationSec ?? 300
+    const idleTimeoutMs = Math.max(50, Math.trunc(opts.idleTimeoutMs ?? Math.max(heartbeatSec * 3, 45) * 1000))
+    const totalCapMs = Math.max(idleTimeoutMs, (maxDurationSec + 30) * 1000)
     const url = this.buildUrl('/events/stream', {
       after_id: safeAfter,
-      heartbeat_sec: opts.heartbeatSec ?? 15,
-      max_duration_sec: opts.maxDurationSec ?? 300,
+      heartbeat_sec: heartbeatSec,
+      max_duration_sec: maxDurationSec,
     })
     this.onRequest?.('GET', url)
-    const resp = await this.fetchImpl(url, {
-      method: 'GET',
-      headers: this.headers({
-        Accept: 'text/event-stream',
-        ...(safeAfter > 0 ? { 'Last-Event-ID': String(safeAfter) } : {}),
-      }),
-      signal,
-    })
-    if (!resp.ok || !resp.body) {
-      const raw = await resp.text().catch(() => '')
-      let parsed: Record<string, unknown> = {}
-      if (raw.trim()) {
-        try {
-          const j = JSON.parse(raw)
-          if (j && typeof j === 'object') parsed = j as Record<string, unknown>
-        } catch { /* ignore */ }
-      }
-      if (parsed.error || parsed.code) {
-        throw this.parseErrorPayload(resp.status || 502, raw, parsed)
-      }
-      throw new OpsApiError(resp.status || 502, 'sse_connect_failed', raw || `SSE HTTP ${resp.status}`)
+
+    const streamAbort = new AbortController()
+    let idleTimer: ReturnType<typeof setTimeout> | undefined
+    let totalTimer: ReturnType<typeof setTimeout> | undefined
+    const armIdleTimer = (ms = idleTimeoutMs) => {
+      if (idleTimer !== undefined) clearTimeout(idleTimer)
+      idleTimer = setTimeout(() => {
+        try { streamAbort.abort(new OpsApiError(504, 'sse_idle_timeout', `SSE 事件流静默超过 ${ms}ms，自动断开重连`)) } catch { /* ignore */ }
+      }, ms)
+      idleTimer.unref?.()
     }
-    const reader = resp.body.getReader()
-    const decoder = new TextDecoder('utf-8')
-    let carry = ''
+    const clearTimers = () => {
+      if (idleTimer !== undefined) { clearTimeout(idleTimer); idleTimer = undefined }
+      if (totalTimer !== undefined) { clearTimeout(totalTimer); totalTimer = undefined }
+    }
+    const onExternalAbort = () => {
+      try { streamAbort.abort(signal.reason) } catch { /* ignore */ }
+    }
+    signal.addEventListener('abort', onExternalAbort, { once: true })
+    const effectiveSignal = AbortSignal.any([signal, streamAbort.signal])
+    totalTimer = setTimeout(() => {
+      try { streamAbort.abort(new OpsApiError(504, 'sse_max_duration_timeout', `SSE 事件流超过总时长上限 ${totalCapMs}ms，自动断开重连`)) } catch { /* ignore */ }
+    }, totalCapMs)
+    totalTimer.unref?.()
+    armIdleTimer(Math.min(30_000, idleTimeoutMs))
+
     try {
-      while (!signal.aborted) {
-        const { done, value } = await reader.read()
-        if (done) break
-        carry += decoder.decode(value, { stream: true })
-        const parts = carry.split(/\r?\n\r?\n/)
-        carry = parts.pop() ?? ''
-        for (const block of parts) {
-          if (!block.trim()) continue
-          const frames = parseSseLines([`${block}\n\n`], this.envScope)
-          for (const frame of frames) {
+      const resp = await racePromiseWithSignal(
+        this.fetchImpl(url, {
+          method: 'GET',
+          headers: this.headers({
+            Accept: 'text/event-stream',
+            ...(safeAfter > 0 ? { 'Last-Event-ID': String(safeAfter) } : {}),
+          }),
+          signal: effectiveSignal,
+        }),
+        effectiveSignal,
+        'SSE connect aborted',
+      )
+      if (!resp.ok || !resp.body) {
+        const raw = await readResponseTextWithSignal(resp, effectiveSignal).catch(() => '')
+        let parsed: Record<string, unknown> = {}
+        if (raw.trim()) {
+          try {
+            const j = JSON.parse(raw)
+            if (j && typeof j === 'object') parsed = j as Record<string, unknown>
+          } catch { /* ignore */ }
+        }
+        if (parsed.error || parsed.code) {
+          throw this.parseErrorPayload(resp.status || 502, raw, parsed)
+        }
+        throw new OpsApiError(resp.status || 502, 'sse_connect_failed', raw || `SSE HTTP ${resp.status}`)
+      }
+      const reader = resp.body.getReader()
+      const decoder = new TextDecoder('utf-8')
+      let carry = ''
+      try {
+        while (!effectiveSignal.aborted) {
+          armIdleTimer(idleTimeoutMs)
+          const { done, value } = await racePromiseWithSignal(
+            reader.read(),
+            effectiveSignal,
+            'SSE read aborted',
+            () => { void reader.cancel().catch(() => {}) },
+          )
+          if (done) break
+          armIdleTimer(idleTimeoutMs)
+          carry += decoder.decode(value, { stream: true })
+          const parts = carry.split(/\r?\n\r?\n/)
+          carry = parts.pop() ?? ''
+          for (const block of parts) {
+            if (!block.trim()) continue
+            const frames = parseSseLines([`${block}\n\n`], this.envScope)
+            for (const frame of frames) {
+              await onEvent(extractControlEvent(frame))
+            }
+          }
+        }
+        if (carry.trim()) {
+          for (const frame of parseSseLines([`${carry}\n\n`], this.envScope)) {
             await onEvent(extractControlEvent(frame))
           }
         }
-      }
-      if (carry.trim()) {
-        for (const frame of parseSseLines([`${carry}\n\n`], this.envScope)) {
-          await onEvent(extractControlEvent(frame))
-        }
+      } finally {
+        reader.releaseLock()
       }
     } finally {
-      reader.releaseLock()
+      clearTimers()
+      signal.removeEventListener('abort', onExternalAbort)
     }
   }
 }

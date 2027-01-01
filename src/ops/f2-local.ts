@@ -876,7 +876,22 @@ export class LocalF2Router {
     timeoutMs: number,
     signal?: AbortSignal,
   ): Promise<F2McpCallResult> {
+    let cancelledBeforeRun = false
     const run = async (): Promise<F2McpCallResult> => {
+      if (cancelledBeforeRun || signal?.aborted) {
+        return {
+          ok: false,
+          isError: true,
+          envelope: {
+            ok: false,
+            error: {
+              code: 'f2_aborted',
+              message: '云端 F2 请求在排队等待期间已取消或超时，未实际派发。',
+            },
+          },
+          images: [],
+        }
+      }
       if (this.disposed) {
         return {
           ok: false,
@@ -986,9 +1001,75 @@ export class LocalF2Router {
       }
     }
 
-    const next = this.queue.then(run, run)
+    const prevQueue = this.queue
+    const next = prevQueue.then(run, run)
     this.queue = next.then(() => undefined, () => undefined)
-    return next
+    const queueBudgetMs = Math.max(timeoutMs, 30_000)
+    return new Promise<F2McpCallResult>((resolve, reject) => {
+      let settled = false
+      const cleanup = () => {
+        clearTimeout(queueTimer)
+        signal?.removeEventListener('abort', onAbort)
+      }
+      const onAbort = () => {
+        if (settled) return
+        settled = true
+        cancelledBeforeRun = true
+        cleanup()
+        next.catch(() => {})
+        resolve({
+          ok: false,
+          isError: true,
+          envelope: {
+            ok: false,
+            error: {
+              code: 'f2_aborted',
+              message: '云端 F2 调用等待期间被取消。',
+            },
+          },
+          images: [],
+        })
+      }
+      const queueTimer = setTimeout(() => {
+        if (settled) return
+        settled = true
+        cancelledBeforeRun = true
+        cleanup()
+        next.catch(() => {})
+        resolve({
+          ok: false,
+          isError: true,
+          envelope: {
+            ok: false,
+            error: {
+              code: toolName === 'f2_call' ? 'result_unknown' : 'f2_queue_timeout',
+              message: `云端 F2 本地调用排队或执行超过 ${queueBudgetMs}ms 上限，已主动返回。`,
+              ...(toolName === 'f2_call' ? { outcome: 'unknown', automatic_retry: false } : {}),
+            },
+          },
+          images: [],
+        })
+      }, queueBudgetMs + 5_000)
+      queueTimer.unref?.()
+      if (signal) {
+        if (signal.aborted) { onAbort(); return }
+        signal.addEventListener('abort', onAbort, { once: true })
+      }
+      next.then(
+        val => {
+          if (settled) return
+          settled = true
+          cleanup()
+          resolve(val)
+        },
+        err => {
+          if (settled) return
+          settled = true
+          cleanup()
+          reject(err)
+        },
+      )
+    })
   }
 
   private async ensureConnected(signal?: AbortSignal): Promise<void> {
@@ -1169,12 +1250,24 @@ export class LocalF2Router {
     this.stdoutBuf = Buffer.alloc(0)
     this.failAllPending(new Error(`F2 stdio process stopped (${reason})`))
     if (!child) return
+    const pid = child.pid
     try { child.stdin.end() } catch { /* ignore */ }
     try {
       if (child.exitCode === null && !child.killed) {
         child.kill()
       }
     } catch { /* ignore */ }
+    // On Windows, also terminate any hung sub-CLI process tree spawned by f2.exe so stdio pipes never linger.
+    if (this.platform === 'win32' && typeof pid === 'number' && Number.isInteger(pid) && pid > 0) {
+      try {
+        const killer = spawn('taskkill', ['/PID', String(pid), '/T', '/F'], {
+          windowsHide: true,
+          stdio: 'ignore',
+        })
+        killer.on('error', () => {})
+        killer.unref?.()
+      } catch { /* best-effort tree cleanup */ }
+    }
   }
 
   private updateHealth(): void {

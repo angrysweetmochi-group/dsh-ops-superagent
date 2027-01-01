@@ -129,12 +129,12 @@ describe('DSH browser-use integration (Playwright MCP)', () => {
     expect(resolveBrowserMcpConfig(
       { mode: 'launch', headless: false, executablePath: 'D:\\custom\\browser.exe' },
       { platform: 'win32', env: {}, exists: () => true },
-    )).toEqual({ mode: 'launch', headless: false, executablePath: 'D:\\custom\\browser.exe' })
+    )).toEqual({ mode: 'launch', headless: false, executablePath: 'D:\\custom\\browser.exe', toolCallTimeoutMs: 90000 })
 
     expect(resolveBrowserMcpConfig(
       { mode: 'attach', endpoint: 'http://127.0.0.1:9222' },
       { platform: 'win32', env: {}, exists: () => true },
-    )).toEqual({ mode: 'attach', endpoint: 'http://127.0.0.1:9222' })
+    )).toEqual({ mode: 'attach', endpoint: 'http://127.0.0.1:9222', toolCallTimeoutMs: 90000 })
   })
 
   it('classifies browser-use tools separately from desktop CUA and maps plain-Chinese activity labels', () => {

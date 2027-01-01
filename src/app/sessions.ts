@@ -41,6 +41,11 @@ import {
 } from '../ops/roam.ts'
 import { poolWorkerIdOfSession, poolWorkerSessionId } from '../ops/worker-pool.ts'
 import type { RoamDynamicTool } from './tools/roam.ts'
+import {
+  buildToolTimeoutResult,
+  executeWithHardTimeout,
+  resolveToolHardTimeoutMs,
+} from './tools/timeout.ts'
 import type { RegisterTool, Tool } from './tools/tool.ts'
 
 /** Active execution scene bound to a persistent cloud Worker's single continuous DSH Session (`pool-worker-<poolWorkerId>`, CM-017). */
@@ -246,6 +251,8 @@ export interface SessionsHost {
   onRoamSessionDisposed?: (roamId: string, sessionId: string) => void
   /** Optional observer for roaming agent runtime errors routed strictly to `roam:{roam_id}` (CM-016 supplement). */
   onRoamAgentError?: (roamId: string, sessionId: string, error: unknown) => void
+  /** Optional outer hard-timeout resolver override (primarily for tests; defaults to {@link resolveToolHardTimeoutMs}). */
+  toolTimeoutMs?: (toolName: string, args?: unknown) => number
 }
 
 /**
@@ -399,6 +406,8 @@ export class Sessions {
   private readonly activePoolScenes = new Map<string, PoolWorkerActiveScene>()
   /** Per-Worker serial lock chaining scene transitions on `pool-worker-<poolWorkerId>` (CM-017). */
   private readonly poolSceneLocks = new Map<string, Promise<void>>()
+  /** Tool names already wrapped directly by {@link registerTool} or {@link installRoamSandbox} with {@link executeWithHardTimeout}. */
+  private readonly selfWrappedToolNames = new Set<string>()
   private readonly retryHealth = new RetryHealth()
   private readonly ctx: Context
   readonly desktopSlot: DesktopWorkstationLock
@@ -595,6 +604,61 @@ export class Sessions {
         }
       }
     })
+    // Unbypassable global safety net on `tools/execute` covering EVERY tool executed by managed agents
+    // (including built-in `pwsh`/`bash`, `cua_run_code`, `web_search`, `mcp__*`, `read`/`write`, and `subagent`).
+    ctx.on('tools/execute', async (exec, next) => {
+      if (!exec.agent || !this.bindings.has(exec.agent)) return next()
+      const baseTimeoutMs = this.resolveHardTimeout(exec.name, exec.arguments)
+      // Give self-wrapped tools (`registerTool` / `installRoamSandbox`) +5s grace so their structured JSON
+      // `ToolTimeoutResult` settles first, while built-in/inherited tools enforce `baseTimeoutMs` directly.
+      const effectiveCapMs = this.selfWrappedToolNames.has(exec.name) ? baseTimeoutMs + 5_000 : baseTimeoutMs
+      const prevSignal = exec.signal
+      if (prevSignal.aborted) return next()
+      const localAbort = new AbortController()
+      const onPrevAbort = () => {
+        try { localAbort.abort(prevSignal.reason) } catch { /* ignore */ }
+      }
+      prevSignal.addEventListener('abort', onPrevAbort, { once: true })
+      exec.signal = AbortSignal.any([prevSignal, localAbort.signal])
+      let timer: ReturnType<typeof setTimeout> | undefined
+      let timedOut = false
+      try {
+        const nextPromise = Promise.resolve().then(() => next())
+        return await new Promise<Awaited<ReturnType<typeof next>>>((resolve, reject) => {
+          timer = setTimeout(() => {
+            timedOut = true
+            const payload = buildToolTimeoutResult(exec.name, effectiveCapMs)
+            try { localAbort.abort(new Error(payload.message)) } catch { /* ignore */ }
+            nextPromise.catch(() => {})
+            reject(new Error(JSON.stringify(payload)))
+          }, effectiveCapMs)
+          timer.unref?.()
+          nextPromise.then(
+            res => {
+              if (timedOut) return
+              if (timer !== undefined) { clearTimeout(timer); timer = undefined }
+              resolve(res)
+            },
+            err => {
+              if (timedOut) return
+              if (timer !== undefined) { clearTimeout(timer); timer = undefined }
+              reject(err)
+            },
+          )
+        })
+      } finally {
+        if (timer !== undefined) clearTimeout(timer)
+        prevSignal.removeEventListener('abort', onPrevAbort)
+        exec.signal = prevSignal
+      }
+    })
+  }
+  private resolveHardTimeout(toolName: string, args?: unknown): number {
+    const custom = this.host.toolTimeoutMs?.(toolName, args)
+    if (typeof custom === 'number' && Number.isFinite(custom) && custom > 0) {
+      return Math.trunc(custom)
+    }
+    return resolveToolHardTimeoutMs(toolName, args)
   }
   /**
    * Releases the exclusive host desktop workstation slot held by `ticketId` (if any) and best-effort
@@ -1082,7 +1146,10 @@ export class Sessions {
   /** Returns a tool registrar for `agent` pushing disposers into `targetDisposers` (persistent or hot-swappable scene scope). */
   private registerTool(agent: Agent, binding: SessionBinding, targetDisposers: (() => void)[] = binding.disposers): RegisterTool {
     return (name, description, schema, execute) => {
+      this.selfWrappedToolNames.add(name)
+      const declaredTimeoutMs = this.resolveHardTimeout(name)
       targetDisposers.push(agent.ctx.tools.register({ name, description, parameters: z.toJSONSchema(schema),
+        timeoutMs: declaredTimeoutMs,
         output: { schema: { type: 'object', additionalProperties: true }, render: (_args, value) => {
           const image = value && typeof value === 'object' && 'image' in value ? (value as unknown as { image: ImageAttachmentRef }).image : undefined
           const extraImages = value && typeof value === 'object' && F2_RENDER_IMAGES_KEY in value
@@ -1099,7 +1166,11 @@ export class Sessions {
           }
           return parts
         } },
-        execute: (args, execution) => execute(schema.parse(args), execution.signal) }))
+        execute: (args, execution) => {
+          const parsed = schema.parse(args)
+          const hardMs = this.resolveHardTimeout(name, parsed)
+          return executeWithHardTimeout(name, sig => execute(parsed, sig), execution.signal, hardMs)
+        } }))
     }
   }
   /** Returns `sessionId`'s active model-budget retry state (`{ model_retry }`) for status listings, or `{}` when not waiting on one. */
@@ -1352,18 +1423,22 @@ export class Sessions {
 
     // Register ONLY the dynamically discovered T unified MCP tools for this scene
     for (const t of dynamicTools) {
+      this.selfWrappedToolNames.add(t.name)
+      const declaredTimeoutMs = this.resolveHardTimeout(t.name)
       targetDisposers.push(agent.ctx.tools.register({
         name: t.name,
         description: t.description,
         parameters: t.parameters,
+        timeoutMs: declaredTimeoutMs,
         output: {
           schema: { type: 'object', additionalProperties: true },
           render: (_args, value) => [{ type: 'text' as const, text: JSON.stringify(value) }],
         },
-        execute: (args, execution) => t.execute(
-          args && typeof args === 'object' && !Array.isArray(args) ? (args as Record<string, unknown>) : {},
-          execution.signal,
-        ),
+        execute: (args, execution) => {
+          const objArgs = args && typeof args === 'object' && !Array.isArray(args) ? (args as Record<string, unknown>) : {}
+          const hardMs = this.resolveHardTimeout(t.name, objArgs)
+          return executeWithHardTimeout(t.name, sig => t.execute(objArgs, sig), execution.signal, hardMs)
+        },
       }))
     }
 

@@ -95,14 +95,21 @@ export function detectLocalChromiumExecutable(opts: ChromiumDetectOptions = {}):
   return undefined
 }
 
+/** Default finite per-call hard timeout (ms) for local headless Playwright MCP browser actions (`CM-067`). */
+export const DEFAULT_BROWSER_TOOL_CALL_TIMEOUT_MS = 90_000
+
 /**
  * Resolves `config` for `@deepseek-ai/dsh-experimental-browser-use-playwright-mcp`, filling in
- * `executablePath` from local Chrome/Edge/Chromium in `launch` mode whenever not explicitly specified.
+ * `executablePath` from local Chrome/Edge/Chromium in `launch` mode whenever not explicitly specified
+ * and enforcing a finite `toolCallTimeoutMs` ceiling (`90_000` ms default).
  */
 export function resolveBrowserMcpConfig(config: Config, opts: ChromiumDetectOptions = {}): Config {
-  if (config.mode !== 'launch' || config.executablePath !== undefined) return config
+  const withTimeout: Config = config.toolCallTimeoutMs === undefined
+    ? { ...config, toolCallTimeoutMs: DEFAULT_BROWSER_TOOL_CALL_TIMEOUT_MS }
+    : config
+  if (withTimeout.mode !== 'launch' || withTimeout.executablePath !== undefined) return withTimeout
   const detected = detectLocalChromiumExecutable(opts)
-  return detected ? { ...config, executablePath: detected } : config
+  return detected ? { ...withTimeout, executablePath: detected } : withTimeout
 }
 
 /**
