@@ -819,10 +819,12 @@ describe('Unified Agent & L2 MCP v1.1 Worker Protocol Acceptance (D01–D06)', (
     const signal = new AbortController().signal
     const tools = h.makeTools(disp.ticketId)
 
-    // 1) Inspect A & verify READ-only hold blocks upload even if tool exists in release
-    const accessA = await tools.get('f2_machine_get_access')!.execute({}, signal) as { machine: string; revision: number; catalog_version: string }
-    expect(accessA.machine).toBe('demo_A')
-    expect(accessA.revision).toBe(4)
+    // 1) Inspect A via unified `ops_hub_catalog` (legacy `f2_machine_*` retired in Wave 3) & verify READ-only hold blocks upload
+    expect(tools.has('f2_machine_get_access')).toBe(false)
+    expect(tools.has('f2_machine_call_tool')).toBe(false)
+    const catA = await tools.get('ops_hub_catalog')!.execute({ refresh: false }, signal) as { current_hold: { machine: string; holdRevision: number } }
+    expect(catA.current_hold.machine).toBe('demo_A')
+    expect(catA.current_hold.holdRevision).toBe(4)
     await expect(tools.get('ops_hub_execute')!.execute({
       release_id: 'rel_machine_A',
       tool: 'upload.files',
@@ -855,9 +857,9 @@ describe('Unified Agent & L2 MCP v1.1 Worker Protocol Acceptance (D01–D06)', (
       machineAuth: { request_id: 'req_17', decision: 'rejected', hold_id: 'hold_A', hold_revision: 4, note: 'B 正在生产，暂不切机' },
       data: {},
     })
-    const stillA = await tools.get('f2_machine_get_access')!.execute({}, signal) as { machine: string; hold_id: string }
-    expect(stillA.machine).toBe('demo_A')
-    expect(stillA.hold_id).toBe('hold_A')
+    const stillACat = await tools.get('ops_hub_catalog')!.execute({ refresh: false }, signal) as { current_hold: { machine: string; holdId: string } }
+    expect(stillACat.current_hold.machine).toBe('demo_A')
+    expect(stillACat.current_hold.holdId).toBe('hold_A')
 
     // 4) Second request to demo_B -> approved -> ONLY demo_B appears; old demo_A ref (same model & tool name!) is rejected!
     const req2 = await tools.get('ops_request_machine_access')!.execute({
@@ -889,21 +891,12 @@ describe('Unified Agent & L2 MCP v1.1 Worker Protocol Acceptance (D01–D06)', (
     const catB = await tools.get('ops_hub_catalog')!.execute({ refresh: false }, signal) as { items: Array<{ release_id: string }> }
     expect(catB.items.filter(i => i.release_id.startsWith('rel_machine')).map(i => i.release_id)).toEqual(['rel_machine_B'])
 
-    // Stale Machine A references MUST fail (both via ops_hub_execute AND via f2_machine_call_tool with old revision=4 / old release)
+    // Stale Machine A references MUST fail via ops_hub_execute
     await expect(tools.get('ops_hub_execute')!.execute({
       release_id: 'rel_machine_A',
       tool: 'read_diag',
       arguments: {},
     }, signal)).rejects.toThrow(/denied|不在当前实例已授权目录/)
-    await expect(tools.get('f2_machine_call_tool')!.execute({
-      revision: 4,
-      catalog_version: 'cat_hold_A',
-      app_id: 'pyccd',
-      instance_id: 'rel_machine_A',
-      tool: 'read_diag',
-      args: {},
-      request_id: 'stale_a_call',
-    }, signal)).rejects.toThrow(/stale_hold/)
 
     // Valid call on demo_B succeeds (including upload since hold_B grants UPLOAD)
     const okB = await tools.get('ops_hub_execute')!.execute({
@@ -1253,7 +1246,7 @@ describe('Unified Agent & L2 MCP v1.1 Worker Protocol Acceptance (D01–D06)', (
       }, signal)
       expect.unreachable('expected 503 unknown error')
     } catch (error) {
-      const m = /op_\d+/.exec(String(error))
+      const m = /op_[a-zA-Z0-9_]+/.exec(String(error))
       expect(m).not.toBeNull()
       capturedOpId = m![0]
     }
@@ -1863,7 +1856,7 @@ describe('Unified Agent & L2 MCP v1.1 Worker Protocol Acceptance (D01–D06)', (
       }, signal)
       expect.unreachable('expected 503 unknown')
     } catch (err) {
-      lostOpId = /op_\d+/.exec(String(err))![0]
+      lostOpId = /op_[a-zA-Z0-9_]+/.exec(String(err))![0]
     }
     expect(h.log.executeHitsByTool.get('upload.files')).toBe(execCountBefore04B + 1)
 

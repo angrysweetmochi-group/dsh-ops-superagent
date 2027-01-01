@@ -237,10 +237,6 @@ export function describeWorkerToolActivityPlain(
     name === 'ops_list_order_machines'
     || name === 'ops_hub_catalog'
     || name === 'ops_hub_describe'
-    || name === 'f2_machine_get_access'
-    || name === 'f2_machine_list_software'
-    || name === 'f2_machine_search_tools'
-    || name === 'f2_machine_describe_tool'
   ) {
     return { label: '核对目标机台状态和可用检查项', stage: 'working' }
   }
@@ -256,7 +252,7 @@ export function describeWorkerToolActivityPlain(
   if (name === 'ops_ai_schedule_delete') {
     return { label: '清理本工单定时提醒任务', stage: 'working' }
   }
-  if (name === 'ops_hub_execute' || name === 'f2_machine_call_tool') {
+  if (name === 'ops_hub_execute') {
     const innerTool = String(rec?.tool ?? '').trim().toLowerCase()
     if (innerTool === 'ops_list_stickers') return { label: '查看可用表情包目录', stage: 'working' }
     if (innerTool === 'ops_ai_schedules_list') return { label: '查看本工单定时提醒任务', stage: 'working' }
@@ -281,7 +277,7 @@ export function describeWorkerToolActivityPlain(
     }
     return { label: '执行目标机台只读检查', stage: 'waiting_tool' }
   }
-  if (name === 'ops_lookup_operation' || name === 'f2_machine_read_job_result') {
+  if (name === 'ops_lookup_operation') {
     return { label: '等待并核对目标机台返回结果', stage: 'waiting_tool' }
   }
   if (name === 'cua_get_api_reference') {
@@ -919,8 +915,8 @@ export class OpsWorkOrderController {
   }
 
   constructor(private readonly host: OpsControllerHost) {
-    this.workerMcp = host.workerMcp ?? new WorkerMcpSessionManager(host.store, host.leases)
     this.transfers = host.transfers ?? new WorkerTransferManager()
+    this.workerMcp = host.workerMcp ?? new WorkerMcpSessionManager(host.store, host.leases, this.transfers)
     this.tokenUsageReporter = new TokenUsageReporter({
       store: host.store,
       getLeaseByInstanceKey: instanceKey => host.leases.getByInstanceKey(instanceKey),
@@ -6657,7 +6653,7 @@ export class OpsWorkOrderController {
           woId,
           'ops-platform',
           false,
-          `现场机台工具目录或授权已更新，请重新调用 f2_machine_get_access 获取最新 revision 与 catalog_version。`,
+          `现场机台工具目录或授权已更新，请重新调用 ops_hub_catalog(refresh=true) 获取最新授权与工具清单。`,
           new Date().toISOString(),
           { toolsChanged: true, instanceKey: instKey },
         )

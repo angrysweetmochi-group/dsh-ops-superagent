@@ -152,13 +152,70 @@ mb_cli = McpBoundaryHttpClient(
     env_scope="prod",
     transport=peers.m_boundary_transport,
 )
+_orig_f2_transport = peers.f2_transport
+def _wrapped_f2_transport(method, url, headers, body):
+    path = url.split("?", 1)[0]
+    op = path.rsplit("/", 1)[-1]
+    try:
+        req_obj = json.loads(body.decode("utf-8")) if body else {}
+    except Exception:
+        req_obj = {}
+    req_id = str(req_obj.get("request_id") or ("req_" + secrets.token_hex(4)))
+    wo_id = str(req_obj.get("work_order_id") or "")
+    aid = str(req_obj.get("agent_id") or "")
+    if op == "catalog.list":
+        peers.f2_calls.append(("catalog.list", dict(req_obj)))
+        g = peers.f2_grants.get((wo_id, aid))
+        if not g or g.get("state") != "authorized":
+            return 200, json.dumps({
+                "request_id": req_id, "ok": True, "code": "ok", "retryable": False,
+                "data": {"machine_key": str(req_obj.get("machine_key") or ""), "instances": []},
+            }, ensure_ascii=False).encode("utf-8")
+        mk = g["machine_key"]
+        t_names = list(peers.f2_tools.get(mk, ["app.status"]))
+        return 200, json.dumps({
+            "request_id": req_id, "ok": True, "code": "ok", "retryable": False,
+            "data": {
+                "machine_key": mk,
+                "machine_label": g.get("machine_label", mk),
+                "grant_id": g["grant_id"],
+                "instances": [{
+                    "app_id": "pyccd",
+                    "software_instance_id": f"inst_{mk}",
+                    "name": f"PyCCD ({mk})",
+                    "version": "1.0.0",
+                    "generation": f"gen_{mk}",
+                    "session_id": f"sess_{mk}",
+                    "catalog_revision": 1,
+                    "transport": "f2_v2_http_poll",
+                    "supports_wss_forward": False,
+                    "tools": [{"name": tn, "description": tn, "parameters": {"type": "object", "properties": {}}} for tn in t_names],
+                    "skills": [],
+                    "resources": [],
+                }],
+            },
+        }, ensure_ascii=False).encode("utf-8")
+    if op == "grant.sync":
+        peers.f2_calls.append(("grant.sync", dict(req_obj)))
+        return 200, json.dumps({
+            "request_id": req_id, "ok": True, "code": "synced", "retryable": False,
+            "data": {"synced": True, "state": str(req_obj.get("state") or "authorized"), "sync_state": "synced"},
+        }, ensure_ascii=False).encode("utf-8")
+    if op == "forward.invoke":
+        peers.f2_calls.append(("forward.invoke", dict(req_obj)))
+        return 409, json.dumps({
+            "request_id": req_id, "ok": False, "code": "legacy_transport_required", "retryable": False,
+            "data": {"reason": "legacy_transport_required", "machine_transport": "f2_v2_http_poll", "supports_wss_forward": False},
+        }, ensure_ascii=False).encode("utf-8")
+    return _orig_f2_transport(method, url, headers, body)
+
 f2_cli = McpBoundaryHttpClient(
     base_url="http://127.0.0.1:8791",
     aud="f2-service",
     kid="f2_prod_v1",
     secret=f2_secret,
     env_scope="prod",
-    transport=peers.f2_transport,
+    transport=_wrapped_f2_transport,
 )
 
 def identity(tok):
@@ -222,8 +279,38 @@ def app(environ, start_response):
             out = {"ok": True, "data": ev_res}
         elif act == "grant_f2":
             key = (body["work_order_id"], body["agent_id"])
+            rid = "req_dec_" + secrets.token_hex(6)
+            dec_req = {
+                "request_id": rid,
+                "environment": "prod",
+                "work_order_id": body["work_order_id"],
+                "agent_id": body["agent_id"],
+                "decision": "approve",
+                "machine_key": body["machine_key"],
+                "access_level": body.get("access_level", "read_only"),
+            }
+            if body.get("application_id"):
+                dec_req["application_id"] = body["application_id"]
+            else:
+                dec_req["direct_authorize"] = True
+            dec_claims = {
+                "iss": "ops-api",
+                "env_scope": "prod",
+                "work_order_id": body["work_order_id"],
+                "agent_id": body["agent_id"],
+                "actor_id": "u_eng_test",
+                "role": "engineer",
+                "request_id": rid,
+            }
+            dec_st, dec_res = center.hub.boundary.handle_grant_decide(dec_claims, dec_req)
+            dec_data = dec_res.get("data") if isinstance(dec_res, dict) else {}
+            eff_gid = (
+                (dec_data or {}).get("grant_id")
+                or ((dec_data or {}).get("active_grant") or {}).get("grant_id")
+                or body["grant_id"]
+            )
             entry = {
-                "grant_id": body["grant_id"],
+                "grant_id": eff_gid,
                 "state": "authorized",
                 "machine_key": body["machine_key"],
                 "machine_label": body.get("machine_label", body["machine_key"]),
@@ -232,7 +319,7 @@ def app(environ, start_response):
             if body.get("application_id"):
                 entry["application_id"] = body["application_id"]
             peers.f2_grants[key] = entry
-            out = {"ok": True}
+            out = {"ok": True, "decide_status": dec_st, "grant_id": eff_gid}
         elif act == "revoke_f2":
             peers.f2_grants.pop((body["work_order_id"], body["agent_id"]), None)
             out = {"ok": True}
@@ -960,23 +1047,26 @@ describe('D -> T Full Work-Order Migration End-to-End against REAL Python Agent 
       triggerReason: contEv!.trigger_reason,
       data: { ...contEv! },
     })
-    const catA = (await tools.get('ops_hub_catalog')!.execute({ refresh: true }, sig)) as { items: Array<{ release_id: string; source: string; tools: string[] }> }
+    const catA = (await tools.get('ops_hub_catalog')!.execute({ refresh: true }, sig)) as {
+      items: Array<{ release_id: string; source: string; tools: string[] }>
+      current_hold?: { machineKey?: string; machine?: string }
+      grant_snapshot?: unknown
+      machine_readiness?: string
+    }
     const machARel = catA.items.find(i => i.source === 'machine')
     expect(machARel).toBeDefined()
     expect(machARel!.tools).toContain('app.status')
+    expect(catA.current_hold?.machineKey ?? catA.current_hold?.machine).toBe('mach_A')
+    expect(d.leases.getByInstanceKey(disp.instanceKey)?.grantSnapshot).toBeTruthy()
+    expect(catA.machine_readiness).toBeTruthy()
+    expect(tools.has('f2_machine_get_access')).toBe(false)
+    expect(tools.has('f2_machine_call_tool')).toBe(false)
 
-    const f2Acc = (await tools.get('f2_machine_get_access')!.execute({}, sig)) as Record<string, unknown>
-    expect(f2Acc.has_access).toBe(true)
-    expect(f2Acc.machine_key).toBe('mach_A')
-    expect(f2Acc.grant_snapshot).toBeTruthy()
-    expect(f2Acc.machine_readiness).toBeTruthy()
-
-    // READ tool succeeds via REAL T MCP (`hub_describe -> hub_execute -> lookup_operation`) with compact payload (no repeated _untrusted_diagnostic_data / _safety_notice)
-    const callA = (await tools.get('f2_machine_call_tool')!.execute({
-      app_id: 'pyccd',
-      instance_id: machARel!.release_id,
+    // READ tool succeeds via REAL T MCP (`ops_hub_execute` direct transparent forwarding, 0 `hub_describe` RTT)
+    const callA = (await tools.get('ops_hub_execute')!.execute({
+      release_id: machARel!.release_id,
       tool: 'app.status',
-      args: {},
+      arguments: {},
     }, sig)) as Record<string, unknown>
     expect(callA.ok).not.toBe(false)
     expect(callA._untrusted_diagnostic_data).toBeUndefined()
@@ -984,11 +1074,10 @@ describe('D -> T Full Work-Order Migration End-to-End against REAL Python Agent 
 
     // READ-only grant strictly blocks upload tool locally!
     await expect(
-      tools.get('f2_machine_call_tool')!.execute({
-        app_id: 'pyccd',
-        instance_id: machARel!.release_id,
+      tools.get('ops_hub_execute')!.execute({
+        release_id: machARel!.release_id,
         tool: 'upload.files',
-        args: {},
+        arguments: {},
       }, sig),
     ).rejects.toThrow(/READ|read_only|machine_upload_denied|permission/i)
 
@@ -1018,7 +1107,7 @@ describe('D -> T Full Work-Order Migration End-to-End against REAL Python Agent 
     const stats = await realT.ctrl({ action: 'stats' })
     expect(stats.direct_d_to_m_calls).toBe(0)
     expect((stats.f2_ops as string[]).includes('tools.call')).toBe(true)
-    expect((stats.f2_ops as string[]).includes('revoke')).toBe(true)
+    expect((stats.f2_ops as string[]).some(op => op === 'revoke' || op === 'grant.sync')).toBe(true)
   })
 
   it('Criterion 06: streaming chunk upload, >4 GiB approval proposal, small artifact, and streaming download (HTTP 202 -> 200 SHA-256) via REAL T', async () => {

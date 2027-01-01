@@ -947,28 +947,23 @@ describe('CM-005 dynamic machine authorization compatibility, cache healing & Py
     expect((cSwitchBCached.current_hold as Record<string, unknown>).grantRevision).toBe(6)
     expect(getContextCalls).toBe(ctxCallsAfterSwitchB)
 
-    // Associated machine queries (`f2_machine_get_access`, `f2_machine_list_software`, `f2_machine_search_tools`) consume the exact same synced target B & rev 6
-    const f2Acc = (await tools.get('f2_machine_get_access')!.execute({}, sig)) as Record<string, unknown>
-    expect(f2Acc.machine_key).toBe('sample-B')
-    expect(f2Acc.revision).toBe(6)
-    const f2Soft = (await tools.get('f2_machine_list_software')!.execute({}, sig)) as Record<string, unknown>
-    expect(f2Soft.revision).toBe(6)
-    const f2Search = (await tools.get('f2_machine_search_tools')!.execute({ query: '' }, sig)) as Record<string, unknown>
-    expect(f2Search.revision).toBe(6)
+    // Wave 3 (CM-060/CM-066): legacy `f2_machine_*` aliases are retired; machine catalog & execution go exclusively through `ops_hub_*`
+    expect(tools.has('f2_machine_get_access')).toBe(false)
+    expect(tools.has('f2_machine_list_software')).toBe(false)
+    expect(tools.has('f2_machine_search_tools')).toBe(false)
+    expect(tools.has('f2_machine_call_tool')).toBe(false)
 
     // Prior Machine A description & stale references are invalidated after switching to B!
     await expect(
       tools.get('ops_hub_describe')!.execute({ release_id: 'rel_mach_A', tool: 'page.list' }, sig),
     ).rejects.toThrow(/denied|不在当前实例已授权目录中/)
     await expect(
-      tools.get('f2_machine_call_tool')!.execute({
-        app_id: 'pyccd',
-        instance_id: 'rel_mach_A',
+      tools.get('ops_hub_execute')!.execute({
+        release_id: 'rel_mach_A',
         tool: 'page.list',
-        revision: 2,
-        args: {},
+        arguments: {},
       }, sig),
-    ).rejects.toThrow(/stale_hold|已失效/)
+    ).rejects.toThrow(/denied|不在当前实例已授权目录中/)
 
     // 5) Fail-closed `sync_pending`: if T `get_context` fails after a target switch to C, NEVER mix stale B hold with C tools!
     stage = 'switch_c_fail_ctx'
@@ -977,9 +972,6 @@ describe('CM-005 dynamic machine authorization compatibility, cache healing & Py
     expect(cPending.current_hold).toBeUndefined()
     expect((cPending.items as Array<Record<string, unknown>>).filter(i => i.source === 'machine')).toHaveLength(0)
     expect(String(cPending.machine_hint)).toContain('正在同步核实中')
-    await expect(
-      tools.get('f2_machine_list_software')!.execute({}, sig),
-    ).rejects.toThrow(/sync_pending|正在同步核实中/)
 
     // Recovers cleanly on the next default read once T `get_context` responds again
     stage = 'switch_c_ok'

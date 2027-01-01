@@ -17,6 +17,7 @@
  */
 import { stat, unlink } from 'node:fs/promises'
 import { basename, extname, join } from 'node:path'
+import type { PersistedLocalUploadProposal } from '../kv.ts'
 import {
   AGENT_LARGE_FILE_APPROVAL_THRESHOLD_BYTES,
   OpsApiError,
@@ -27,6 +28,7 @@ import {
   type OpsApiClient,
   type OpsArtifactRole,
 } from './client.ts'
+import type { WorkerLeaseManager } from './leases.ts'
 
 export const DEFAULT_TRANSFER_WAIT_MS = 1500
 export const MAX_TRANSFER_WAIT_MS = 15_000
@@ -163,6 +165,7 @@ export interface StartAsyncDownloadParams {
 export class WorkerTransferManager {
   private readonly recordsByTransferId = new Map<string, LocalTransferRecord>()
   private readonly transferIdByUploadId = new Map<string, string>()
+  private readonly inFlightProposals = new Map<string, Promise<PersistedLocalUploadProposal | undefined>>()
 
   private registerRecord(rec: LocalTransferRecord): void {
     this.recordsByTransferId.set(rec.transferId, rec)
@@ -238,6 +241,324 @@ export class WorkerTransferManager {
         rec.instanceKey = newKey
       }
     }
+    const oldPrefix = `${oldKey}|`
+    for (const [k, p] of [...this.inFlightProposals.entries()]) {
+      if (k.startsWith(oldPrefix)) {
+        const nextK = `${newKey}|${k.slice(oldPrefix.length)}`
+        if (!this.inFlightProposals.has(nextK)) this.inFlightProposals.set(nextK, p)
+        this.inFlightProposals.delete(k)
+      }
+    }
+  }
+
+  /** Returns true while a local >4 GiB proposal reconciliation upload is running for `(instanceKey, proposalId)`. */
+  isLocalProposalInFlight(instanceKey: string, proposalId: string): boolean {
+    const pid = proposalId.trim()
+    return this.inFlightProposals.has(`${instanceKey}|${pid}`) || this.isProposalUploading(instanceKey, pid)
+  }
+
+  /**
+   * Startup / restart recovery for persisted local >4 GiB upload proposals (consolidated into WorkerTransferManager):
+   * converts interrupted `uploading` records to `unknown` so reconciliation checks server state before uploading.
+   */
+  recoverLocalUploadProposalsOnStartup(leases: WorkerLeaseManager, instanceKey: string): PersistedLocalUploadProposal[] {
+    const all = leases.getLocalUploadProposals(instanceKey)
+    const pending: PersistedLocalUploadProposal[] = []
+    for (const [pid, rec] of Object.entries(all)) {
+      let updated = rec
+      if (rec.status === 'uploading' && !this.isLocalProposalInFlight(instanceKey, pid)) {
+        updated = {
+          ...rec,
+          status: 'unknown',
+          reason: rec.reason ?? 'restarted_uploading_unknown',
+          updatedAt: new Date().toISOString(),
+        }
+        leases.saveLocalUploadProposal(instanceKey, updated)
+      }
+      if (updated.status === 'pending_approval' || updated.status === 'unknown') {
+        pending.push(updated)
+      }
+    }
+    return pending
+  }
+
+  /**
+   * Unified host-side reconciliation of persisted >4 GiB local upload proposals (CM-060/CM-066 Wave 3 consolidation):
+   * single owner for both startup/reconnect reconciliation and streaming ticket upload execution.
+   */
+  async reconcilePersistedLocalUploadProposals(
+    leases: WorkerLeaseManager,
+    instanceKey: string,
+    signal?: AbortSignal,
+  ): Promise<{ checked: number; uploaded: number; terminal: number; pending: number; records: PersistedLocalUploadProposal[] }> {
+    const pendingList = this.recoverLocalUploadProposalsOnStartup(leases, instanceKey)
+    if (pendingList.length === 0) {
+      return { checked: 0, uploaded: 0, terminal: 0, pending: 0, records: [] }
+    }
+    const lease = leases.getByInstanceKey(instanceKey)
+    if (
+      !lease
+      || !lease.workerToken
+      || !lease.runId
+      || lease.workerRole !== 'worker'
+      || lease.status !== 'active'
+      || lease.adminOverrideStopped
+    ) {
+      return { checked: 0, uploaded: 0, terminal: 0, pending: pendingList.length, records: pendingList }
+    }
+
+    const client = leases.clientForInstance(instanceKey)
+    let rawProposals: Array<Record<string, unknown>> = []
+    try {
+      const listRes = await client.listUploadProposals(lease.woId, signal)
+      rawProposals = Array.isArray(listRes.proposals)
+        ? listRes.proposals
+        : (Array.isArray(listRes.data?.proposals) ? listRes.data.proposals : [])
+    } catch {
+      return { checked: pendingList.length, uploaded: 0, terminal: 0, pending: pendingList.length, records: pendingList }
+    }
+
+    const byId = new Map<string, Record<string, unknown>>()
+    for (const row of rawProposals) {
+      if (!row || typeof row !== 'object') continue
+      const pid = String(row.proposal_id ?? '').trim()
+      if (!pid) continue
+      const rowWo = String(row.work_order_id ?? '').trim()
+      if (rowWo && rowWo !== lease.woId) continue
+      const sourceKind = String(row.source_kind ?? '').trim().toLowerCase()
+      if (sourceKind && sourceKind !== 'agent_local') continue
+      const rowActor = String(row.actor_id ?? '').trim()
+      if (rowActor && rowActor !== lease.workerActorId) continue
+      byId.set(pid, row)
+    }
+
+    let cachedOrderBatches: Array<Record<string, unknown>> | undefined
+    const findAttachedBatch = async (rec: PersistedLocalUploadProposal): Promise<string | undefined> => {
+      if (cachedOrderBatches === undefined) {
+        try {
+          const detail = await client.getWorkOrder(lease.woId, 0, signal)
+          const woObj = detail.work_order && typeof detail.work_order === 'object'
+            ? (detail.work_order as Record<string, unknown>)
+            : undefined
+          const rawBatches = detail.file_batches ?? woObj?.file_batches ?? detail.files
+          cachedOrderBatches = Array.isArray(rawBatches)
+            ? rawBatches.filter((x): x is Record<string, unknown> => Boolean(x && typeof x === 'object'))
+            : []
+        } catch {
+          cachedOrderBatches = []
+        }
+      }
+      const wantSha = rec.sha256.trim().toLowerCase()
+      const matched = cachedOrderBatches.find(b => {
+        const bSha = String(b.sha256 ?? '').trim().toLowerCase()
+        const bBytes = Number(b.total_bytes ?? b.size_bytes ?? 0)
+        const bRun = String(b.source_run_id ?? '').trim()
+        return Boolean(bSha && bSha === wantSha && bBytes === rec.totalBytes && (!bRun || !rec.runId || bRun === rec.runId) && String(b.batch_id ?? '').trim())
+      })
+      return matched ? String(matched.batch_id ?? '').trim() || undefined : undefined
+    }
+
+    let checked = 0
+    let uploaded = 0
+    let terminal = 0
+    let stillPending = 0
+    const updatedRecords: PersistedLocalUploadProposal[] = []
+    const isTerminal = (st: PersistedLocalUploadProposal['status']) =>
+      st === 'succeeded' || st === 'rejected' || st === 'expired' || st === 'invalidated' || st === 'consumed'
+
+    for (const rec of pendingList) {
+      checked++
+      const lockKey = `${instanceKey}|${rec.proposalId}`
+      const existingFlight = this.inFlightProposals.get(lockKey)
+      if (existingFlight) {
+        const awaited = (await existingFlight.catch(() => undefined)) ?? leases.getLocalUploadProposal(instanceKey, rec.proposalId) ?? rec
+        updatedRecords.push(awaited)
+        if (isTerminal(awaited.status)) terminal++
+        else stillPending++
+        continue
+      }
+
+      let didUpload = false
+      const runOne = (async (): Promise<PersistedLocalUploadProposal | undefined> => {
+        const current = leases.getLocalUploadProposal(instanceKey, rec.proposalId) ?? rec
+        if (isTerminal(current.status)) return current
+
+        const remote = byId.get(current.proposalId)
+        const nowIso = new Date().toISOString()
+        const updatedMs = Date.parse(current.updatedAt ?? '')
+        const ZOMBIE_LOCAL_PROPOSAL_TTL_MS = 24 * 60 * 60_000
+        if (!remote) {
+          if (current.status === 'unknown') {
+            const attachedBatchId = await findAttachedBatch(current)
+            if (attachedBatchId) {
+              const doneRec: PersistedLocalUploadProposal = { ...current, status: 'succeeded', batchId: attachedBatchId, reason: undefined, lastError: undefined, updatedAt: nowIso }
+              leases.saveLocalUploadProposal(instanceKey, doneRec)
+              return doneRec
+            }
+          }
+          if ((current.status === 'pending_approval' || current.status === 'uploading') && Number.isFinite(updatedMs) && Date.now() - updatedMs >= ZOMBIE_LOCAL_PROPOSAL_TTL_MS) {
+            const expiredRec: PersistedLocalUploadProposal = { ...current, status: 'expired', reason: 'stale_local_proposal_expired', updatedAt: nowIso }
+            leases.saveLocalUploadProposal(instanceKey, expiredRec)
+            return expiredRec
+          }
+          return current
+        }
+
+        const remoteStatus = String(remote.status ?? '').trim().toLowerCase()
+        const decisionNote = String(remote.decision_note ?? '').trim()
+        const consumedBatchId = String(remote.consumed_batch_id ?? '').trim()
+        const consumedUploadId = String(remote.consumed_upload_id ?? '').trim()
+        const remoteRunId = String(remote.run_id ?? '').trim()
+
+        if (remoteStatus === 'pending_approval') return current
+        if (remoteStatus === 'rejected' || remoteStatus === 'expired' || remoteStatus === 'invalidated') {
+          const fallbackReason = remoteStatus === 'rejected' ? 'engineer_rejected_large_file' : `proposal_${remoteStatus}`
+          const nextRec: PersistedLocalUploadProposal = { ...current, status: remoteStatus, reason: decisionNote || fallbackReason, updatedAt: nowIso }
+          leases.saveLocalUploadProposal(instanceKey, nextRec)
+          return nextRec
+        }
+        if (remoteStatus === 'consumed') {
+          const attachedBatchId = consumedBatchId || await findAttachedBatch(current)
+          const nextRec: PersistedLocalUploadProposal = attachedBatchId
+            ? { ...current, status: 'succeeded', batchId: attachedBatchId, ...(consumedUploadId || current.uploadId ? { uploadId: consumedUploadId || current.uploadId } : {}), reason: undefined, lastError: undefined, updatedAt: nowIso }
+            : { ...current, status: 'consumed', reason: 'proposal_already_consumed', ...(consumedUploadId || current.uploadId ? { uploadId: consumedUploadId || current.uploadId } : {}), updatedAt: nowIso }
+          leases.saveLocalUploadProposal(instanceKey, nextRec)
+          return nextRec
+        }
+        if (remoteStatus !== 'approved') return current
+
+        const freshLease = leases.getByInstanceKey(instanceKey)
+        if (!freshLease || freshLease.status !== 'active' || freshLease.adminOverrideStopped || !freshLease.workerToken) {
+          return current
+        }
+        if ((remoteRunId && remoteRunId !== freshLease.runId) || (current.runId && current.runId !== freshLease.runId)) {
+          const invRec: PersistedLocalUploadProposal = { ...current, status: 'invalidated', reason: 'run_mismatch', updatedAt: nowIso }
+          leases.saveLocalUploadProposal(instanceKey, invRec)
+          return invRec
+        }
+        if (current.status === 'unknown') {
+          const attachedBatchId = await findAttachedBatch(current)
+          if (attachedBatchId) {
+            const doneRec: PersistedLocalUploadProposal = { ...current, status: 'succeeded', batchId: attachedBatchId, reason: undefined, lastError: undefined, updatedAt: nowIso }
+            leases.saveLocalUploadProposal(instanceKey, doneRec)
+            return doneRec
+          }
+        }
+        const remoteItems = Array.isArray(remote.items) ? (remote.items as Array<Record<string, unknown>>) : []
+        const item0 = remoteItems[0]
+        if (item0 && typeof item0 === 'object') {
+          const rSha = String(item0.sha256 ?? '').trim().toLowerCase()
+          const rSize = Number(item0.size ?? item0.size_bytes ?? 0)
+          if ((rSha && rSha !== current.sha256.toLowerCase()) || (rSize > 0 && rSize !== current.totalBytes)) {
+            const invRec: PersistedLocalUploadProposal = { ...current, status: 'invalidated', reason: 'material_mismatch', updatedAt: nowIso }
+            leases.saveLocalUploadProposal(instanceKey, invRec)
+            return invRec
+          }
+        }
+
+        try {
+          const frozen = await freezeAndHashLocalFile(current.filePath)
+          if (frozen.size !== current.totalBytes || frozen.sha256 !== current.sha256.toLowerCase()) {
+            const invRec: PersistedLocalUploadProposal = { ...current, status: 'invalidated', reason: 'source_changed', updatedAt: new Date().toISOString() }
+            leases.saveLocalUploadProposal(instanceKey, invRec)
+            return invRec
+          }
+        } catch (err) {
+          const invRec: PersistedLocalUploadProposal = { ...current, status: 'invalidated', reason: 'source_changed', lastError: err instanceof Error ? err.message : String(err), updatedAt: new Date().toISOString() }
+          leases.saveLocalUploadProposal(instanceKey, invRec)
+          return invRec
+        }
+
+        leases.saveLocalUploadProposal(instanceKey, { ...current, status: 'uploading', updatedAt: new Date().toISOString() })
+
+        try {
+          const res = await client.uploadArtifact(
+            freshLease.runId,
+            current.filePath,
+            {
+              workOrderId: freshLease.woId,
+              proposalId: current.proposalId,
+              expectedSha256: current.sha256,
+              expectedSizeBytes: current.totalBytes,
+              artifactRole: current.artifactRole as OpsArtifactRole | undefined,
+              sourceBatchId: current.sourceBatchId,
+              compareLabel: current.compareLabel,
+              note: current.note,
+              category: current.category,
+              postToChat: current.postToChat ?? true,
+              divisionVersion: freshLease.divisionVersion,
+            },
+            signal,
+          )
+          const resStatus = String(res.status ?? '').trim().toLowerCase()
+          const completedBatchId = extractCompletedBatchId(res)
+          const uploadId = String(res.upload_id ?? '').trim() || current.uploadId
+          const doneAt = new Date().toISOString()
+
+          if (res.ok !== false && resStatus !== 'failed' && resStatus !== 'pending_approval' && completedBatchId) {
+            didUpload = true
+            const doneRec: PersistedLocalUploadProposal = { ...current, status: 'succeeded', batchId: completedBatchId, ...(uploadId ? { uploadId } : {}), reason: undefined, lastError: undefined, updatedAt: doneAt }
+            leases.saveLocalUploadProposal(instanceKey, doneRec)
+            return doneRec
+          }
+          if (resStatus === 'failed') {
+            const reason = String(res.reason ?? res.code ?? 'failed').trim().toLowerCase()
+            const mapped: PersistedLocalUploadProposal['status'] = reason === 'proposal_rejected' || reason === 'engineer_rejected_large_file'
+              ? 'rejected'
+              : reason === 'proposal_expired'
+                ? 'expired'
+                : reason === 'proposal_already_consumed'
+                  ? 'consumed'
+                  : 'invalidated'
+            const failRec: PersistedLocalUploadProposal = { ...current, status: mapped, reason, updatedAt: doneAt }
+            leases.saveLocalUploadProposal(instanceKey, failRec)
+            return failRec
+          }
+          if (resStatus === 'pending_approval') {
+            const waitRec: PersistedLocalUploadProposal = { ...current, status: 'pending_approval', updatedAt: doneAt }
+            leases.saveLocalUploadProposal(instanceKey, waitRec)
+            return waitRec
+          }
+          const unkRec: PersistedLocalUploadProposal = { ...current, status: 'unknown', reason: 'unconfirmed_upload_result', ...(uploadId ? { uploadId } : {}), updatedAt: doneAt }
+          leases.saveLocalUploadProposal(instanceKey, unkRec)
+          return unkRec
+        } catch (err) {
+          const errAt = new Date().toISOString()
+          const msg = err instanceof Error ? err.message : String(err)
+          if (err instanceof OpsApiError) {
+            const code = err.code.toLowerCase()
+            if (code === 'source_changed' || code === 'empty_file' || code === 'material_mismatch') {
+              const invRec: PersistedLocalUploadProposal = { ...current, status: 'invalidated', reason: code, lastError: msg, updatedAt: errAt }
+              leases.saveLocalUploadProposal(instanceKey, invRec)
+              return invRec
+            }
+            if (code === 'control_halted' || code === 'admin_override_stop') {
+              const haltedRec: PersistedLocalUploadProposal = { ...current, status: 'pending_approval', lastError: msg, updatedAt: errAt }
+              leases.saveLocalUploadProposal(instanceKey, haltedRec)
+              return haltedRec
+            }
+          }
+          const unkRec: PersistedLocalUploadProposal = { ...current, status: 'unknown', reason: 'unconfirmed_upload_result', lastError: msg, updatedAt: errAt }
+          leases.saveLocalUploadProposal(instanceKey, unkRec)
+          return unkRec
+        }
+      })()
+
+      this.inFlightProposals.set(lockKey, runOne)
+      try {
+        const after = (await runOne) ?? leases.getLocalUploadProposal(instanceKey, rec.proposalId) ?? rec
+        updatedRecords.push(after)
+        if (didUpload) uploaded++
+        if (isTerminal(after.status)) terminal++
+        else stillPending++
+      } finally {
+        if (this.inFlightProposals.get(lockKey) === runOne) {
+          this.inFlightProposals.delete(lockKey)
+        }
+      }
+    }
+
+    return { checked, uploaded, terminal, pending: stillPending, records: updatedRecords }
   }
 
   /**

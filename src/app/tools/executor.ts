@@ -23,7 +23,7 @@ export interface ExecutorToolsHost {
 
 export function executorTools(host: ExecutorToolsHost, ticket: Ticket, agent?: Agent): Tool[] {
   const ticketId = ticket.id
-  const nativeOpsTools = host.opsWorker ? opsWorkerTools(host.opsWorker, ticket) : []
+  const nativeOpsTools = host.opsWorker ? opsWorkerTools(host.opsWorker, ticket, agent) : []
   const boundLease = host.opsWorker?.leases.getByTicket(ticketId)
   const isKbSummary = boundLease?.workerRole === 'kb_summary' || host.opsWorker?.leases.modeOf(ticketId) === 'kb_summary'
   const localF2Tools = !isKbSummary && host.f2Local && host.f2Local.entry().active

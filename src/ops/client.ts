@@ -16,6 +16,46 @@ export type { StreamVerifyKeyBundle, StreamVerifyKeyEntry }
 
 export const AGENT_KIT_PROTOCOL_VERSION = '2'
 export const DEFAULT_T_CENTER_URL = 'https://110.42.211.132:8080/personal-assistant/center/v1'
+export const DEFAULT_API_TIMEOUT_MS = 30_000
+export const DEFAULT_MCP_READ_TIMEOUT_MS = 60_000
+export const DEFAULT_MCP_EXECUTE_TIMEOUT_MS = 75_000
+export const MAX_MCP_EXECUTE_TIMEOUT_MS = 90_000
+
+/**
+ * Computes tiered read timeout (60–90s) for `hub_execute` aligned with CM-060/CM-066 transparent forwarding budgets.
+ * Respects caller-supplied `remaining_ms` / `timeout_ms` / `timeout_sec` (+5s transport margin) within [60s, 90s],
+ * and never shrinks below an explicitly configured larger client timeout.
+ */
+export function resolveMcpExecuteTimeoutMs(
+  toolName: string,
+  args?: Record<string, unknown>,
+  baseTimeoutMs = DEFAULT_API_TIMEOUT_MS,
+): number {
+  const clean = String(toolName ?? '').trim().toLowerCase()
+  let target = clean.startsWith('browser.')
+    ? MAX_MCP_EXECUTE_TIMEOUT_MS
+    : (clean.startsWith('cua.') || clean.startsWith('software.'))
+      ? DEFAULT_MCP_EXECUTE_TIMEOUT_MS
+      : 65_000
+  if (args && typeof args === 'object') {
+    const rawRem = Number(args.remaining_ms)
+    const rawMs = Number(args.timeout_ms)
+    const rawSec = Number(args.timeout_sec)
+    const rawWaitSec = Number(args.wait_sec)
+    const hintedMs = Number.isFinite(rawRem) && rawRem > 0
+      ? rawRem + 5_000
+      : Number.isFinite(rawMs) && rawMs > 0
+        ? rawMs + 5_000
+        : Number.isFinite(rawSec) && rawSec > 0
+          ? rawSec * 1000 + 5_000
+          : Number.isFinite(rawWaitSec) && rawWaitSec > 0
+            ? rawWaitSec * 1000 + 10_000
+            : 0
+    if (hintedMs > target) target = hintedMs
+  }
+  const clamped = Math.max(DEFAULT_MCP_READ_TIMEOUT_MS, Math.min(MAX_MCP_EXECUTE_TIMEOUT_MS, Math.trunc(target)))
+  return Math.max(baseTimeoutMs, clamped)
+}
 export type EnvScope = 'prod' | 'demo'
 export type WorkerActivityState = 'idle' | 'working' | 'standby' | 'waiting_reply' | 'completed'
 export type OpsArtifactRole = 'compare_image' | 'analysis_artifact' | 'file' | 'package' | 'report' | 'log' | 'attachment' | 'raw_input'
@@ -3227,6 +3267,7 @@ export class OpsApiClient {
     _runId: string,
     rpc: AgentMcpRpcRequest,
     signal?: AbortSignal,
+    timeoutMs?: number,
   ): Promise<AgentMcpRpcResponse> {
     if (!this.token) {
       throw new OpsApiError(401, 'auth', 'T MCP 通道需要有效的独立 Worker Bearer 凭据')
@@ -3234,6 +3275,7 @@ export class OpsApiClient {
     return this.request<AgentMcpRpcResponse & Record<string, unknown>>('POST', '/mcp', {
       body: rpc,
       signal,
+      ...(timeoutMs !== undefined ? { timeoutMs } : {}),
     })
   }
 
@@ -3247,6 +3289,7 @@ export class OpsApiClient {
     toolName: string,
     args: Record<string, unknown>,
     signal?: AbortSignal,
+    timeoutMs?: number,
   ): Promise<T> {
     const rpcId = ++this.rpcSeq
     const rpcResp = await this.callAgentMcp(
@@ -3262,6 +3305,7 @@ export class OpsApiClient {
         },
       },
       signal,
+      timeoutMs,
     )
     const rawRpc = rpcResp as Record<string, unknown>
     if (rawRpc._empty_body === true || rawRpc._non_json === true || (rpcResp.result === undefined && rpcResp.error === undefined)) {
@@ -3317,6 +3361,10 @@ export class OpsApiClient {
       return {
         ...dataObj,
         ...(payload.operation_id !== undefined && dataObj.operation_id === undefined ? { operation_id: payload.operation_id } : {}),
+        ...(payload.outcome !== undefined && dataObj.outcome === undefined ? { outcome: payload.outcome } : {}),
+        ...(payload.status !== undefined && dataObj.status === undefined ? { status: payload.status } : {}),
+        ...(payload.file_ref !== undefined && dataObj.file_ref === undefined ? { file_ref: payload.file_ref } : {}),
+        ...(payload.error !== undefined && dataObj.error === undefined ? { error: payload.error } : {}),
       } as T
     }
     return payload as T
@@ -3351,7 +3399,14 @@ export class OpsApiClient {
     args: { task_ref: string; revision: number; known_cursor?: string | number; known_catalog?: string; limit?: number },
     signal?: AbortSignal,
   ) {
-    return this.callAgentMcpTool<Record<string, unknown>>(woId, runId, 'get_context', args, signal)
+    return this.callAgentMcpTool<Record<string, unknown>>(
+      woId,
+      runId,
+      'get_context',
+      args,
+      signal,
+      Math.max(this.timeoutMs, DEFAULT_MCP_READ_TIMEOUT_MS),
+    )
   }
 
   mcpHubCatalog(
@@ -3360,7 +3415,14 @@ export class OpsApiClient {
     args: { task_ref: string; task_revision: number; revision?: string },
     signal?: AbortSignal,
   ) {
-    return this.callAgentMcpTool<AgentMcpCatalogResult & Record<string, unknown>>(woId, runId, 'hub_catalog', args, signal)
+    return this.callAgentMcpTool<AgentMcpCatalogResult & Record<string, unknown>>(
+      woId,
+      runId,
+      'hub_catalog',
+      args,
+      signal,
+      Math.max(this.timeoutMs, DEFAULT_MCP_READ_TIMEOUT_MS),
+    )
   }
 
   mcpHubDescribe(
@@ -3369,7 +3431,14 @@ export class OpsApiClient {
     args: { task_ref: string; task_revision: number; release_id: string; tool: string },
     signal?: AbortSignal,
   ) {
-    return this.callAgentMcpTool<AgentMcpDescribeResult & Record<string, unknown>>(woId, runId, 'hub_describe', args, signal)
+    return this.callAgentMcpTool<AgentMcpDescribeResult & Record<string, unknown>>(
+      woId,
+      runId,
+      'hub_describe',
+      args,
+      signal,
+      Math.max(this.timeoutMs, DEFAULT_MCP_READ_TIMEOUT_MS),
+    )
   }
 
   mcpHubExecute(
@@ -3385,8 +3454,10 @@ export class OpsApiClient {
       operation_id?: string
     },
     signal?: AbortSignal,
+    timeoutMs?: number,
   ) {
-    return this.callAgentMcpTool<AgentMcpExecuteResult>(woId, runId, 'hub_execute', args, signal)
+    const effectiveTimeout = timeoutMs ?? resolveMcpExecuteTimeoutMs(args.tool, args.arguments, this.timeoutMs)
+    return this.callAgentMcpTool<AgentMcpExecuteResult>(woId, runId, 'hub_execute', args, signal, effectiveTimeout)
   }
 
   mcpFinishTask(
@@ -3411,7 +3482,14 @@ export class OpsApiClient {
     args: { task_ref: string; revision: number; operation_id: string },
     signal?: AbortSignal,
   ) {
-    return this.callAgentMcpTool<AgentMcpLookupOperationResult>(woId, runId, 'lookup_operation', args, signal)
+    return this.callAgentMcpTool<AgentMcpLookupOperationResult>(
+      woId,
+      runId,
+      'lookup_operation',
+      args,
+      signal,
+      Math.max(this.timeoutMs, DEFAULT_MCP_READ_TIMEOUT_MS),
+    )
   }
 
   // ---- Group I: Directed T Event Stream (`/events/stream`) & Poll/ACK (`/events`) ----

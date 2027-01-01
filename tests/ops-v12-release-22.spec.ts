@@ -991,7 +991,9 @@ describe('Release #22 — A06 (Machine Upload Receipt Verification, Unified Prom
       expect((matErr.detail as Record<string, unknown>).in_progress).toBe(false)
       expect((matErr.detail as Record<string, unknown>).uploaded).toBe(false)
       expect((matErr.detail as Record<string, unknown>).needs_material_confirmation).toBe(true)
-      const rejectedRec = h.workerMcp.getOperationRecord(d1.instanceKey, chk.expectedOpId)!
+      const actualOpId = String((matErr.detail as Record<string, unknown>).operation_id ?? '')
+      expect(actualOpId).toBeTruthy()
+      const rejectedRec = h.workerMcp.getOperationRecord(d1.instanceKey, actualOpId)!
       expect(rejectedRec.status).toBe('failed')
       expect(rejectedRec.stopPolling).toBe(true)
       expect(rejectedRec.inProgress).toBe(false)

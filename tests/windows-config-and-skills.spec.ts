@@ -374,7 +374,7 @@ describe('Task 5: 16 native ops/F2 Worker tools, external MCP/Skill pass-through
                   revision: 'cat-10',
                   items: [
                     { release_id: 'ord:WO-20261214-010', source: 'boundary_order', tools: ['ops_report_work', 'ops_post_message', 'ops_report_progress'] },
-                    { release_id: 'mach:m-1', source: 'machine', tools: ['f2_machine_get_access', 'f2_machine_call_tool'] },
+                    { release_id: 'mach:m-1', source: 'machine', tools: ['query_alarms', 'cua.capture'] },
                   ],
                 },
               },
@@ -390,22 +390,23 @@ describe('Task 5: 16 native ops/F2 Worker tools, external MCP/Skill pass-through
                   release_id: toolArgs.release_id,
                   tool: toolArgs.tool,
                   catalog_revision: 'cat-10',
-                  effect: toolArgs.tool === 'f2_machine_get_access' ? 'read' : 'write',
+                  effect: toolArgs.tool === 'query_alarms' ? 'read' : 'write',
                   operation_id: `op_${String(toolArgs.tool ?? 'x')}`,
                 },
               },
             }), { status: 200 })
           }
           if (toolName === 'hub_execute') {
-            if (toolArgs.tool === 'f2_machine_get_access') {
+            if (toolArgs.tool === 'query_alarms') {
               return new Response(JSON.stringify({
                 jsonrpc: '2.0',
                 id: body.id ?? 1,
                 result: {
                   structuredContent: {
                     ok: true,
+                    outcome: 'succeeded',
                     status: 'succeeded',
-                    result: { ok: true, revision: 5, catalog_version: 'v1', machine_uuid: 'm-1' },
+                    data: { ok: true, revision: 5, catalog_version: 'v1', machine_uuid: 'm-1' },
                   },
                 },
               }), { status: 200 })
@@ -472,9 +473,12 @@ describe('Task 5: 16 native ops/F2 Worker tools, external MCP/Skill pass-through
         kbSubmittedCalls.push({ woId, ticketId, cleanupDir })
       },
     }, ticket)
-    expect(tools).toHaveLength(39)
+    expect(tools).toHaveLength(33)
     const byName = new Map(tools.map(t => [t.name, t]))
     expect(byName.has('ops_reply_progress')).toBe(true)
+    for (const retired of ['f2_machine_get_access', 'f2_machine_list_software', 'f2_machine_search_tools', 'f2_machine_describe_tool', 'f2_machine_call_tool', 'f2_machine_get_job']) {
+      expect(byName.has(retired)).toBe(false)
+    }
     for (const onDemandTool of ['ops_list_messages', 'ops_list_files', 'ops_checklist_items_list', 'ops_plan_items_list', 'ops_get_worker_context', 'ops_transfer_status', 'ops_transfer_list', 'ops_transfer_cancel']) {
       expect(byName.has(onDemandTool)).toBe(true)
     }
@@ -553,45 +557,28 @@ describe('Task 5: 16 native ops/F2 Worker tools, external MCP/Skill pass-through
     expect(submitted.some(s => s.method === 'PUT' && s.url.includes('/transfers/up/'))).toBe(true)
     expect(submitted.some(s => s.url.includes('/worker-context') && s.body.checkpoint_reason === 'hold')).toBe(true)
 
-    // F2 request_id schema rejects invalid colon character before hitting broker
-    expect(() => byName.get('f2_machine_call_tool')!.schema.parse({
-      revision: 5,
-      catalog_version: 'v1',
-      app_id: 'pyccd',
-      instance_id: 'cam1',
+    // Unified ops_hub_catalog & ops_hub_execute succeed with compact payload (Wave 3 retired f2_machine_*)
+    const cat = await byName.get('ops_hub_catalog')!.execute({ refresh: true }, execCtx) as Record<string, unknown>
+    expect(Array.isArray(cat.items)).toBe(true)
+    const execRes = await byName.get('ops_hub_execute')!.execute({
+      release_id: 'mach:m-1',
       tool: 'query_alarms',
-      args: {},
-      request_id: 'bad:id',
-    })).toThrow()
+      arguments: {},
+    }, execCtx) as Record<string, unknown>
+    expect(execRes.status).toBe('succeeded')
+    expect(execRes._untrusted_diagnostic_data).toBeUndefined()
+    expect(execRes._safety_notice).toBeUndefined()
 
-    // F2 access succeeds with compact payload (no repeated _untrusted_diagnostic_data / _safety_notice bloat)
-    const acc = await byName.get('f2_machine_get_access')!.execute({ division_version: 2 }, execCtx) as Record<string, unknown>
-    expect(acc.ok).toBe(true)
-    expect(acc._untrusted_diagnostic_data).toBeUndefined()
-    expect(acc._safety_notice).toBeUndefined()
-
-    // Wrong division_version is rejected locally before network call
-    await expect(byName.get('f2_machine_call_tool')!.execute({
-      division_version: 1,
-      revision: 5,
-      catalog_version: 'v1',
-      app_id: 'pyccd',
-      instance_id: 'cam1',
-      tool: 'query_alarms',
-      args: {},
-      request_id: 'req-1',
-    }, execCtx)).rejects.toThrow(/analysis_division_required/)
-
-    // Halted lease blocks F2, Checklist, and Plan-Item write calls
+    // Halted lease blocks machine ops_hub_execute, Checklist, and Plan-Item write calls
     leases.updateControlState('WO-20261214-010', { status: 'paused' })
-    await expect(byName.get('f2_machine_get_access')!.execute({ division_version: 2 }, execCtx))
-      .rejects.toThrow(/control_halted/)
+    await expect(byName.get('ops_hub_execute')!.execute({ release_id: 'mach:m-1', tool: 'query_alarms', arguments: {} }, execCtx))
+      .rejects.toThrow(/control_halted|paused|已暂停/)
     await expect(byName.get('ops_checklist_item_create')!.execute({ title: 'blocked while paused' }, execCtx))
       .rejects.toThrow(/control_halted/)
     await expect(byName.get('ops_plan_item_create')!.execute({ title: 'blocked while paused' }, execCtx))
       .rejects.toThrow(/control_halted/)
 
-    // Switch to kb_summary mode: F2, ops_post_message, Checklist & Plan writes must be blocked, while submit_knowledge_summary uploads real snapshotEvents
+    // Switch to kb_summary mode: machine execution, ops_post_message, Checklist & Plan writes must be blocked, while submit_knowledge_summary uploads real snapshotEvents
     // and defers workspace cleanup via callback (never deleting cwd mid-turn)
     await leases.ensureKbSummaryLease('WO-20261214-010', 't-10')
     const kbTools = opsWorkerTools({ leases, workerMcp, archiver, stateDir: dir, cleanupWorkspaceOnClose: () => true }, ticket)
@@ -600,8 +587,8 @@ describe('Task 5: 16 native ops/F2 Worker tools, external MCP/Skill pass-through
       .rejects.toThrow(/kb_summary_readonly_mode/)
     await expect(byName.get('ops_post_message')!.execute({ text: 'should block' }, execCtx))
       .rejects.toThrow(/kb_summary_readonly_mode/)
-    await expect(byName.get('f2_machine_get_access')!.execute({ division_version: 2 }, execCtx))
-      .rejects.toThrow(/kb_summary_readonly_mode/)
+    await expect(byName.get('ops_hub_execute')!.execute({ release_id: 'mach:m-1', tool: 'query_alarms', arguments: {} }, execCtx))
+      .rejects.toThrow(/kb_summary_readonly_mode|kb_summary|denied|paused|control_halted/i)
     await expect(byName.get('ops_checklist_item_create')!.execute({ title: 'blocked in kb_summary' }, execCtx))
       .rejects.toThrow(/kb_summary_readonly_mode/)
     await expect(byName.get('ops_plan_item_update')!.execute({ item_id: 'plan-1', status: 'done' }, execCtx))

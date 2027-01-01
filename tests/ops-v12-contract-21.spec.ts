@@ -1029,6 +1029,7 @@ describe('U2-to-D #21 Unified Agent v1.2 Contract Acceptance (21-01..21-05, 21-0
     // 1) Ambiguous example #1: HTTP 202 empty body -> `unknown`, preserves `op_cap_17`, 1 execute only!
     execBehavior = 'empty_202'
     nextOpId = f2105.write_operation_id
+    await h.workerMcp.describeTool(d1.instanceKey, 'rel_machine_A', 'ui.capture', { forceFreshOperation: true })
     await expect(h.workerMcp.executeTool(d1.instanceKey, {
       releaseId: 'rel_machine_A',
       toolName: 'ui.capture',
@@ -1076,6 +1077,7 @@ describe('U2-to-D #21 Unified Agent v1.2 Contract Acceptance (21-01..21-05, 21-0
     // 2) Ambiguous example #2: HTTP 502 empty body -> `unknown`
     execBehavior = 'empty_502'
     nextOpId = 'op_cap_502'
+    await h.workerMcp.describeTool(d1.instanceKey, 'rel_machine_A', 'ui.capture', { forceFreshOperation: true })
     await expect(h.workerMcp.executeTool(d1.instanceKey, {
       releaseId: 'rel_machine_A',
       toolName: 'ui.capture',
@@ -1086,6 +1088,7 @@ describe('U2-to-D #21 Unified Agent v1.2 Contract Acceptance (21-01..21-05, 21-0
     // 3) Ambiguous example #3: HTTP 200 `{"ok":true}` (both raw proxy body and JSON-RPC body without status) -> `unknown`
     execBehavior = 'bare_ok_200'
     nextOpId = 'op_cap_200_raw'
+    await h.workerMcp.describeTool(d1.instanceKey, 'rel_machine_A', 'ui.capture', { forceFreshOperation: true })
     await expect(h.workerMcp.executeTool(d1.instanceKey, {
       releaseId: 'rel_machine_A',
       toolName: 'ui.capture',
@@ -1095,6 +1098,7 @@ describe('U2-to-D #21 Unified Agent v1.2 Contract Acceptance (21-01..21-05, 21-0
 
     execBehavior = 'rpc_bare_ok'
     nextOpId = 'op_cap_200_rpc'
+    await h.workerMcp.describeTool(d1.instanceKey, 'rel_machine_A', 'ui.capture', { forceFreshOperation: true })
     const rpcBareRes = await h.workerMcp.executeTool(d1.instanceKey, {
       releaseId: 'rel_machine_A',
       toolName: 'ui.capture',
@@ -1111,6 +1115,7 @@ describe('U2-to-D #21 Unified Agent v1.2 Contract Acceptance (21-01..21-05, 21-0
     // 4) Upload without real `receipt_id` MUST remain `unknown` (`upload_without_receipt_status: "unknown"`)!
     execBehavior = 'upload_no_receipt'
     nextOpId = 'op_upload_no_rcpt'
+    await h.workerMcp.describeTool(d1.instanceKey, 'rel_machine_A', 'upload.files', { forceFreshOperation: true })
     const uploadRes = await h.workerMcp.executeTool(d1.instanceKey, {
       releaseId: 'rel_machine_A',
       toolName: 'upload.files',

@@ -12,7 +12,7 @@
  * - Side-effect `operation_id` persistence & `lookup_operation` read-only status query on unknown/timeout results
  *   (NEVER auto-retries unknown writes and NEVER falls back to legacy REST/F2 on v1.1 timeouts)
  */
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import type { Store } from '../app/store.ts'
 import {
   KV,
@@ -27,14 +27,13 @@ import {
 import {
   OpsApiError,
   extractCompletedBatchId,
-  freezeAndHashLocalFile,
   type AgentMcpCatalogRelease,
   type AgentMcpDescribeResult,
   type AgentMcpExecuteResult,
   type AgentMcpLookupOperationResult,
-  type OpsArtifactRole,
 } from './client.ts'
 import { isLeaseBindingReady, leaseKeyOf, type WorkerLeaseManager } from './leases.ts'
+import { WorkerTransferManager } from './transfers.ts'
 
 const RESERVED_TOOL_PREFIXES = ['ops_', 'f2_machine_', 'orchestrator_', 'hub_']
 const RESERVED_EXACT_NAMES = new Set([
@@ -792,8 +791,8 @@ export function normalizeOperationStatus(
     || (reasonStr ?? '').toLowerCase() === 'large_file_approval_required'
     || (raw.stop_polling === false && !requestId && isUploadTool)
 
-  const outerRaw = String(raw.status ?? raw.code ?? '').trim().toLowerCase()
-  const innerRaw = String(inner?.status ?? decisionObj?.state ?? '').trim().toLowerCase()
+  const outerRaw = String(raw.outcome ?? raw.status ?? raw.code ?? '').trim().toLowerCase()
+  const innerRaw = String(inner?.outcome ?? inner?.status ?? decisionObj?.outcome ?? decisionObj?.state ?? '').trim().toLowerCase()
   // Canonical v1.2 §6 (`21-03.already_granted_subset`) + T boundary `status="authorized"` / CM-005 `code="decided"` / `confirming`
   const isAlreadyGranted = (outerRaw === 'already_granted' || innerRaw === 'already_granted' || outerRaw === 'authorized' || outerRaw === 'decided' || outerRaw === 'confirming' || innerRaw === 'authorized' || innerRaw === 'confirming')
     && (outerRaw === '' || outerRaw === 'succeeded' || outerRaw === 'completed' || outerRaw === 'ok' || outerRaw === 'already_granted' || outerRaw === 'authorized' || outerRaw === 'decided' || outerRaw === 'confirming')
@@ -854,7 +853,7 @@ export function normalizeOperationStatus(
       ...base,
     }
   }
-  if (effectiveRaw === 'running' || effectiveRaw === 'in_progress' || effectiveRaw === 'confirming') {
+  if (effectiveRaw === 'running' || effectiveRaw === 'executing' || effectiveRaw === 'in_progress' || effectiveRaw === 'confirming') {
     return {
       status: 'running',
       stopPolling: false,
@@ -871,7 +870,7 @@ export function normalizeOperationStatus(
   if (effectiveRaw === 'expired') {
     return { status: 'failed', stopPolling: true, inProgress: false, terminalReason: 'expired', reason: reasonStr ?? 'expired', ...base }
   }
-  if (effectiveRaw === 'failed' || isMaterialConfirmRequired) {
+  if (effectiveRaw === 'failed' || effectiveRaw === 'tool_error' || isMaterialConfirmRequired) {
     if (isMaterialConfirmRequired) {
       return {
         status: 'failed',
@@ -942,7 +941,17 @@ export function normalizeOperationStatus(
         ...base,
       }
     }
-    if (opts.source === 'machine' && CAPTURE_PROOF_REQUIRED_PATTERN.test(opts.tool) && !resultRef && !receiptId && raw.result === undefined) {
+    if (
+      opts.source === 'machine'
+      && CAPTURE_PROOF_REQUIRED_PATTERN.test(opts.tool)
+      && !resultRef
+      && !receiptId
+      && raw.result === undefined
+      && raw.data === undefined
+      && raw.image_base64 === undefined
+      && raw.inline_image === undefined
+      && raw.files === undefined
+    ) {
       return {
         status: 'unknown',
         stopPolling: false,
@@ -1045,16 +1054,19 @@ interface FinishedTaskRecord {
 export class WorkerMcpSessionManager {
   private readonly catalogByInstance = new Map<string, CachedInstanceCatalog>()
   private readonly describedByInstance = new Map<string, Map<string, AgentMcpDescribeResult>>()
+  private readonly consumedDescribeOpIds = new Set<string>()
   private readonly cursorByInstance = new Map<string, string>()
   private readonly startedTasksByInstance = new Map<string, Set<string>>()
   private readonly finishedTasksByInstance = new Map<string, Map<string, FinishedTaskRecord>>()
   private readonly inFlightLookups = new Map<string, Promise<AgentMcpLookupOperationResult>>()
-  private readonly inFlightLocalProposals = new Map<string, Promise<PersistedLocalUploadProposal | undefined>>()
+  private readonly transfers: WorkerTransferManager
 
   constructor(
     private readonly store: Pick<Store, 'get' | 'set' | 'delete' | 'atomic'>,
     private readonly leases: WorkerLeaseManager,
+    transfers?: WorkerTransferManager,
   ) {
+    this.transfers = transfers ?? new WorkerTransferManager()
     if (typeof leases.onInstanceRekeyed === 'function') {
       leases.onInstanceRekeyed((oldKey, newKey) => this.rekeyInstance(oldKey, newKey))
     }
@@ -1099,13 +1111,7 @@ export class WorkerMcpSessionManager {
         this.inFlightLookups.delete(k)
       }
     }
-    for (const [k, p] of [...this.inFlightLocalProposals.entries()]) {
-      if (k.startsWith(oldPrefix)) {
-        const nextK = `${newKey}|${k.slice(oldPrefix.length)}`
-        if (!this.inFlightLocalProposals.has(nextK)) this.inFlightLocalProposals.set(nextK, p)
-        this.inFlightLocalProposals.delete(k)
-      }
-    }
+    this.transfers.rekeyInstance(oldKey, newKey)
   }
 
   /** Filters raw Center catalog items per v1.1 security & role boundaries. */
@@ -1329,459 +1335,25 @@ export class WorkerMcpSessionManager {
     return pending
   }
 
-  /** Returns true while a background upload for `(instanceKey, proposalId)` is currently running. */
+  /** Returns true while a background upload for `(instanceKey, proposalId)` is currently running (delegated to WorkerTransferManager). */
   isLocalProposalInFlight(instanceKey: string, proposalId: string): boolean {
-    return this.inFlightLocalProposals.has(`${instanceKey}|${proposalId.trim()}`)
+    return this.transfers.isLocalProposalInFlight(instanceKey, proposalId)
   }
 
-  /**
-   * Startup / restart recovery for persisted local >4 GiB upload proposals:
-   * - Converts interrupted `uploading` records (process restarted mid-upload) to `unknown` so reconciliation
-   *   checks server proposal & attached batches BEFORE ever risking a duplicate upload.
-   * - Returns all non-terminal (`pending_approval` / `unknown`) local upload proposals for `instanceKey`.
-   */
+  /** Startup recovery for persisted local >4 GiB upload proposals (consolidated into WorkerTransferManager). */
   recoverLocalUploadProposalsOnStartup(instanceKey: string): PersistedLocalUploadProposal[] {
-    const all = this.leases.getLocalUploadProposals(instanceKey)
-    const pending: PersistedLocalUploadProposal[] = []
-    for (const [pid, rec] of Object.entries(all)) {
-      let updated = rec
-      if (rec.status === 'uploading' && !this.isLocalProposalInFlight(instanceKey, pid)) {
-        updated = {
-          ...rec,
-          status: 'unknown',
-          reason: rec.reason ?? 'restarted_uploading_unknown',
-          updatedAt: new Date().toISOString(),
-        }
-        this.leases.saveLocalUploadProposal(instanceKey, updated)
-      }
-      if (updated.status === 'pending_approval' || updated.status === 'unknown') {
-        pending.push(updated)
-      }
-    }
-    return pending
+    return this.transfers.recoverLocalUploadProposalsOnStartup(this.leases, instanceKey)
   }
 
   /**
-   * Pure host-side reconciliation for persisted local >4 GiB upload proposals (`ops_upload_artifact`):
-   * - Uses ONLY the current active scoped Worker token to query read-only `GET /v3/work-orders/{wo_id}/upload-proposals`.
-   * - `rejected` / `expired` / `invalidated`: converges locally immediately with 0 bytes transferred and stops waiting.
-   * - `approved`: verifies remote/local `(size, sha256)` against the frozen snapshot, then automatically uploads
-   *   with the SAME `proposal_id` and original upload options — deduplicated per `(instanceKey, proposalId)` with ZERO model wake.
-   * - Only marks `succeeded` after receiving a real attached `batch_id` (from `completeChunkUpload`, `consumed_batch_id`, or `work_order_files`).
-   * - Missing from recent-50 list: preserves `pending_approval` / `unknown` without guessing approved or rejected,
-   *   except auto-converging untouched >24h zombie `pending_approval`/`uploading` proposals to `expired` (`stale_local_proposal_expired`).
+   * Pure host-side reconciliation for persisted local >4 GiB upload proposals (CM-060/CM-066 Wave 3):
+   * consolidated into `WorkerTransferManager` so local upload reconciliation has a single owner.
    */
   async reconcilePendingLocalUploadProposals(
     instanceKey: string,
     signal?: AbortSignal,
   ): Promise<{ checked: number; uploaded: number; terminal: number; pending: number; records: PersistedLocalUploadProposal[] }> {
-    const pendingList = this.recoverLocalUploadProposalsOnStartup(instanceKey)
-    if (pendingList.length === 0) {
-      return { checked: 0, uploaded: 0, terminal: 0, pending: 0, records: [] }
-    }
-    const lease = this.leases.getByInstanceKey(instanceKey)
-    if (
-      !lease
-      || !lease.workerToken
-      || !lease.runId
-      || lease.workerRole !== 'worker'
-      || lease.status !== 'active'
-      || lease.adminOverrideStopped
-    ) {
-      return { checked: 0, uploaded: 0, terminal: 0, pending: pendingList.length, records: pendingList }
-    }
-
-    const client = this.leases.clientForInstance(instanceKey)
-    let rawProposals: Array<Record<string, unknown>> = []
-    try {
-      const listRes = await client.listUploadProposals(lease.woId, signal)
-      rawProposals = Array.isArray(listRes.proposals)
-        ? listRes.proposals
-        : (Array.isArray(listRes.data?.proposals) ? listRes.data.proposals : [])
-    } catch {
-      return { checked: pendingList.length, uploaded: 0, terminal: 0, pending: pendingList.length, records: pendingList }
-    }
-
-    const byId = new Map<string, Record<string, unknown>>()
-    for (const row of rawProposals) {
-      if (!row || typeof row !== 'object') continue
-      const pid = String(row.proposal_id ?? '').trim()
-      if (!pid) continue
-      const rowWo = String(row.work_order_id ?? '').trim()
-      if (rowWo && rowWo !== lease.woId) continue
-      const sourceKind = String(row.source_kind ?? '').trim().toLowerCase()
-      if (sourceKind && sourceKind !== 'agent_local') continue
-      const rowActor = String(row.actor_id ?? '').trim()
-      if (rowActor && rowActor !== lease.workerActorId) continue
-      byId.set(pid, row)
-    }
-
-    let cachedOrderBatches: Array<Record<string, unknown>> | undefined
-    const findAttachedBatch = async (rec: PersistedLocalUploadProposal): Promise<string | undefined> => {
-      if (cachedOrderBatches === undefined) {
-        try {
-          const detail = await client.getWorkOrder(lease.woId, 0, signal)
-          const woObj = detail.work_order && typeof detail.work_order === 'object'
-            ? (detail.work_order as Record<string, unknown>)
-            : undefined
-          const rawBatches = detail.file_batches ?? woObj?.file_batches ?? detail.files
-          cachedOrderBatches = Array.isArray(rawBatches)
-            ? rawBatches.filter((x): x is Record<string, unknown> => Boolean(x && typeof x === 'object'))
-            : []
-        } catch {
-          cachedOrderBatches = []
-        }
-      }
-      const wantSha = rec.sha256.trim().toLowerCase()
-      const matched = cachedOrderBatches.find(b => {
-        const bSha = String(b.sha256 ?? '').trim().toLowerCase()
-        const bBytes = Number(b.total_bytes ?? b.size_bytes ?? 0)
-        const bRun = String(b.source_run_id ?? '').trim()
-        if (!bSha || bSha !== wantSha) return false
-        if (bBytes !== rec.totalBytes) return false
-        if (bRun && rec.runId && bRun !== rec.runId) return false
-        return Boolean(String(b.batch_id ?? '').trim())
-      })
-      return matched ? String(matched.batch_id ?? '').trim() || undefined : undefined
-    }
-
-    let checked = 0
-    let uploaded = 0
-    let terminal = 0
-    let stillPending = 0
-    const updatedRecords: PersistedLocalUploadProposal[] = []
-
-    const isTerminal = (st: PersistedLocalUploadProposal['status']) =>
-      st === 'succeeded' || st === 'rejected' || st === 'expired' || st === 'invalidated' || st === 'consumed'
-
-    for (const rec of pendingList) {
-      checked++
-      const lockKey = `${instanceKey}|${rec.proposalId}`
-      const existingFlight = this.inFlightLocalProposals.get(lockKey)
-      if (existingFlight) {
-        const awaited = (await existingFlight.catch(() => undefined)) ?? this.leases.getLocalUploadProposal(instanceKey, rec.proposalId) ?? rec
-        updatedRecords.push(awaited)
-        if (isTerminal(awaited.status)) terminal++
-        else stillPending++
-        continue
-      }
-
-      let didUpload = false
-      const runOne = (async (): Promise<PersistedLocalUploadProposal | undefined> => {
-        const current = this.leases.getLocalUploadProposal(instanceKey, rec.proposalId) ?? rec
-        if (isTerminal(current.status)) return current
-
-        const remote = byId.get(current.proposalId)
-        const nowIso = new Date().toISOString()
-        const updatedMs = Date.parse(current.updatedAt ?? '')
-        const ZOMBIE_LOCAL_PROPOSAL_TTL_MS = 24 * 60 * 60_000
-        if (!remote) {
-          // Proposal absent from recent-50 list: NEVER guess approved/rejected!
-          // If `unknown` after an interrupted upload, check attached work-order batches before staying `unknown`.
-          if (current.status === 'unknown') {
-            const attachedBatchId = await findAttachedBatch(current)
-            if (attachedBatchId) {
-              const doneRec: PersistedLocalUploadProposal = {
-                ...current,
-                status: 'succeeded',
-                batchId: attachedBatchId,
-                reason: undefined,
-                lastError: undefined,
-                updatedAt: nowIso,
-              }
-              this.leases.saveLocalUploadProposal(instanceKey, doneRec)
-              return doneRec
-            }
-          }
-          // Auto-converge zombie proposals absent from T and untouched for >24h so they never poison future idle reconciliation.
-          if (
-            (current.status === 'pending_approval' || current.status === 'uploading')
-            && Number.isFinite(updatedMs)
-            && Date.now() - updatedMs >= ZOMBIE_LOCAL_PROPOSAL_TTL_MS
-          ) {
-            const expiredRec: PersistedLocalUploadProposal = {
-              ...current,
-              status: 'expired',
-              reason: 'stale_local_proposal_expired',
-              updatedAt: nowIso,
-            }
-            this.leases.saveLocalUploadProposal(instanceKey, expiredRec)
-            return expiredRec
-          }
-          return current
-        }
-
-        const remoteStatus = String(remote.status ?? '').trim().toLowerCase()
-        const decisionNote = String(remote.decision_note ?? '').trim()
-        const consumedBatchId = String(remote.consumed_batch_id ?? '').trim()
-        const consumedUploadId = String(remote.consumed_upload_id ?? '').trim()
-        const remoteRunId = String(remote.run_id ?? '').trim()
-
-        if (remoteStatus === 'pending_approval') {
-          return current
-        }
-        if (remoteStatus === 'rejected') {
-          const nextRec: PersistedLocalUploadProposal = {
-            ...current,
-            status: 'rejected',
-            reason: decisionNote || 'engineer_rejected_large_file',
-            updatedAt: nowIso,
-          }
-          this.leases.saveLocalUploadProposal(instanceKey, nextRec)
-          return nextRec
-        }
-        if (remoteStatus === 'expired') {
-          const nextRec: PersistedLocalUploadProposal = {
-            ...current,
-            status: 'expired',
-            reason: decisionNote || 'proposal_expired',
-            updatedAt: nowIso,
-          }
-          this.leases.saveLocalUploadProposal(instanceKey, nextRec)
-          return nextRec
-        }
-        if (remoteStatus === 'invalidated') {
-          const nextRec: PersistedLocalUploadProposal = {
-            ...current,
-            status: 'invalidated',
-            reason: decisionNote || 'proposal_invalidated',
-            updatedAt: nowIso,
-          }
-          this.leases.saveLocalUploadProposal(instanceKey, nextRec)
-          return nextRec
-        }
-        if (remoteStatus === 'consumed') {
-          const attachedBatchId = consumedBatchId || await findAttachedBatch(current)
-          if (attachedBatchId) {
-            const doneRec: PersistedLocalUploadProposal = {
-              ...current,
-              status: 'succeeded',
-              batchId: attachedBatchId,
-              ...(consumedUploadId || current.uploadId ? { uploadId: consumedUploadId || current.uploadId } : {}),
-              reason: undefined,
-              lastError: undefined,
-              updatedAt: nowIso,
-            }
-            this.leases.saveLocalUploadProposal(instanceKey, doneRec)
-            return doneRec
-          }
-          const consumedRec: PersistedLocalUploadProposal = {
-            ...current,
-            status: 'consumed',
-            reason: 'proposal_already_consumed',
-            ...(consumedUploadId || current.uploadId ? { uploadId: consumedUploadId || current.uploadId } : {}),
-            updatedAt: nowIso,
-          }
-          this.leases.saveLocalUploadProposal(instanceKey, consumedRec)
-          return consumedRec
-        }
-        if (remoteStatus !== 'approved') {
-          return current
-        }
-
-        // Approved! Verify run ownership, remote proposal items, and frozen local file before uploading!
-        const freshLease = this.leases.getByInstanceKey(instanceKey)
-        if (!freshLease || freshLease.status !== 'active' || freshLease.adminOverrideStopped || !freshLease.workerToken) {
-          return current
-        }
-        if ((remoteRunId && remoteRunId !== freshLease.runId) || (current.runId && current.runId !== freshLease.runId)) {
-          const invRec: PersistedLocalUploadProposal = {
-            ...current,
-            status: 'invalidated',
-            reason: 'run_mismatch',
-            updatedAt: nowIso,
-          }
-          this.leases.saveLocalUploadProposal(instanceKey, invRec)
-          return invRec
-        }
-        if (current.status === 'unknown') {
-          const attachedBatchId = await findAttachedBatch(current)
-          if (attachedBatchId) {
-            const doneRec: PersistedLocalUploadProposal = {
-              ...current,
-              status: 'succeeded',
-              batchId: attachedBatchId,
-              reason: undefined,
-              lastError: undefined,
-              updatedAt: nowIso,
-            }
-            this.leases.saveLocalUploadProposal(instanceKey, doneRec)
-            return doneRec
-          }
-        }
-        const remoteItems = Array.isArray(remote.items) ? (remote.items as Array<Record<string, unknown>>) : []
-        const item0 = remoteItems[0]
-        if (item0 && typeof item0 === 'object') {
-          const rSha = String(item0.sha256 ?? '').trim().toLowerCase()
-          const rSize = Number(item0.size ?? item0.size_bytes ?? 0)
-          if ((rSha && rSha !== current.sha256.toLowerCase()) || (rSize > 0 && rSize !== current.totalBytes)) {
-            const invRec: PersistedLocalUploadProposal = {
-              ...current,
-              status: 'invalidated',
-              reason: 'material_mismatch',
-              updatedAt: nowIso,
-            }
-            this.leases.saveLocalUploadProposal(instanceKey, invRec)
-            return invRec
-          }
-        }
-
-        try {
-          const frozen = await freezeAndHashLocalFile(current.filePath)
-          if (frozen.size !== current.totalBytes || frozen.sha256 !== current.sha256.toLowerCase()) {
-            const invRec: PersistedLocalUploadProposal = {
-              ...current,
-              status: 'invalidated',
-              reason: 'source_changed',
-              updatedAt: new Date().toISOString(),
-            }
-            this.leases.saveLocalUploadProposal(instanceKey, invRec)
-            return invRec
-          }
-        } catch (err) {
-          const invRec: PersistedLocalUploadProposal = {
-            ...current,
-            status: 'invalidated',
-            reason: 'source_changed',
-            lastError: err instanceof Error ? err.message : String(err),
-            updatedAt: new Date().toISOString(),
-          }
-          this.leases.saveLocalUploadProposal(instanceKey, invRec)
-          return invRec
-        }
-
-        const uploadingRec: PersistedLocalUploadProposal = {
-          ...current,
-          status: 'uploading',
-          updatedAt: new Date().toISOString(),
-        }
-        this.leases.saveLocalUploadProposal(instanceKey, uploadingRec)
-
-        try {
-          const res = await client.uploadArtifact(
-            freshLease.runId,
-            current.filePath,
-            {
-              workOrderId: freshLease.woId,
-              proposalId: current.proposalId,
-              expectedSha256: current.sha256,
-              expectedSizeBytes: current.totalBytes,
-              artifactRole: current.artifactRole as OpsArtifactRole | undefined,
-              sourceBatchId: current.sourceBatchId,
-              compareLabel: current.compareLabel,
-              note: current.note,
-              category: current.category,
-              postToChat: current.postToChat ?? true,
-              divisionVersion: freshLease.divisionVersion,
-            },
-            signal,
-          )
-          const resStatus = String(res.status ?? '').trim().toLowerCase()
-          const completedBatchId = extractCompletedBatchId(res)
-          const uploadId = String(res.upload_id ?? '').trim() || current.uploadId
-          const doneAt = new Date().toISOString()
-
-          if (res.ok !== false && resStatus !== 'failed' && resStatus !== 'pending_approval' && completedBatchId) {
-            didUpload = true
-            const doneRec: PersistedLocalUploadProposal = {
-              ...current,
-              status: 'succeeded',
-              batchId: completedBatchId,
-              ...(uploadId ? { uploadId } : {}),
-              reason: undefined,
-              lastError: undefined,
-              updatedAt: doneAt,
-            }
-            this.leases.saveLocalUploadProposal(instanceKey, doneRec)
-            return doneRec
-          }
-          if (resStatus === 'failed') {
-            const reason = String(res.reason ?? res.code ?? 'failed').trim().toLowerCase()
-            const mapped: PersistedLocalUploadProposal['status'] = reason === 'proposal_rejected' || reason === 'engineer_rejected_large_file'
-              ? 'rejected'
-              : reason === 'proposal_expired'
-                ? 'expired'
-                : reason === 'proposal_already_consumed'
-                  ? 'consumed'
-                  : 'invalidated'
-            const failRec: PersistedLocalUploadProposal = {
-              ...current,
-              status: mapped,
-              reason,
-              updatedAt: doneAt,
-            }
-            this.leases.saveLocalUploadProposal(instanceKey, failRec)
-            return failRec
-          }
-          if (resStatus === 'pending_approval') {
-            const waitRec: PersistedLocalUploadProposal = { ...current, status: 'pending_approval', updatedAt: doneAt }
-            this.leases.saveLocalUploadProposal(instanceKey, waitRec)
-            return waitRec
-          }
-          // Missing real attached `batch_id`: mark `unknown` (NEVER fabricate `succeeded`!)
-          const unkRec: PersistedLocalUploadProposal = {
-            ...current,
-            status: 'unknown',
-            reason: 'unconfirmed_upload_result',
-            ...(uploadId ? { uploadId } : {}),
-            updatedAt: doneAt,
-          }
-          this.leases.saveLocalUploadProposal(instanceKey, unkRec)
-          return unkRec
-        } catch (err) {
-          const errAt = new Date().toISOString()
-          const msg = err instanceof Error ? err.message : String(err)
-          if (err instanceof OpsApiError) {
-            const code = err.code.toLowerCase()
-            if (code === 'source_changed' || code === 'empty_file' || code === 'material_mismatch') {
-              const invRec: PersistedLocalUploadProposal = {
-                ...current,
-                status: 'invalidated',
-                reason: code,
-                lastError: msg,
-                updatedAt: errAt,
-              }
-              this.leases.saveLocalUploadProposal(instanceKey, invRec)
-              return invRec
-            }
-            if (code === 'control_halted' || code === 'admin_override_stop') {
-              const haltedRec: PersistedLocalUploadProposal = {
-                ...current,
-                status: 'pending_approval',
-                lastError: msg,
-                updatedAt: errAt,
-              }
-              this.leases.saveLocalUploadProposal(instanceKey, haltedRec)
-              return haltedRec
-            }
-          }
-          const unkRec: PersistedLocalUploadProposal = {
-            ...current,
-            status: 'unknown',
-            reason: 'unconfirmed_upload_result',
-            lastError: msg,
-            updatedAt: errAt,
-          }
-          this.leases.saveLocalUploadProposal(instanceKey, unkRec)
-          return unkRec
-        }
-      })()
-
-      this.inFlightLocalProposals.set(lockKey, runOne)
-      try {
-        const after = (await runOne) ?? this.leases.getLocalUploadProposal(instanceKey, rec.proposalId) ?? rec
-        updatedRecords.push(after)
-        if (didUpload) uploaded++
-        if (isTerminal(after.status)) terminal++
-        else stillPending++
-      } finally {
-        if (this.inFlightLocalProposals.get(lockKey) === runOne) {
-          this.inFlightLocalProposals.delete(lockKey)
-        }
-      }
-    }
-
-    return { checked, uploaded, terminal, pending: stillPending, records: updatedRecords }
+    return this.transfers.reconcilePersistedLocalUploadProposals(this.leases, instanceKey, signal)
   }
 
   /**
@@ -2432,13 +2004,11 @@ export class WorkerMcpSessionManager {
       || (rawMachineItems.length > 0 && !lease.activeHold)
       || (rawMachineItems.length === 0 && Boolean(lease.activeHold))
 
-    // On T-adopted Workers, keep `(catalog, grant_snapshot, grant_revision, sync_state, machine_readiness)`
-    // atomically synchronized whenever the catalog revision, target machine, tool count, or readiness changed
-    // (including default `refresh=false` reads when `unchanged !== true`), while preserving cache hits when unchanged!
+    // CM-060/CM-066 Wave 1-3: only call `mcpGetContext` when machine grant/readiness genuinely diverged
+    // or an explicit `force` refresh involves machine tools/holds (zero redundant `get_context` on steady-state reads).
     const needsGrantSync = Boolean(lease.tAdopted) && (
-      Boolean(opts.force)
-      || catalogChanged
-      || machineStateDiverged
+      machineStateDiverged
+      || ((Boolean(opts.force) || catalogChanged) && (rawMachineItems.length > 0 || Boolean(lease.activeHold)))
     )
 
     let grantSyncPending = false
@@ -2531,7 +2101,14 @@ export class WorkerMcpSessionManager {
     const cacheKey = `${catalog.revision}|${releaseId}|${toolName}`
     const instDesc = this.describedByInstance.get(instanceKey)
     const cachedDesc = !opts.forceFreshOperation ? instDesc?.get(cacheKey) : undefined
-    if (cachedDesc && cachedDesc.effect === 'read' && !cachedDesc.operation_id) {
+    if (
+      cachedDesc
+      && (
+        release.source === 'machine'
+        || (cachedDesc.effect === 'read' && !cachedDesc.operation_id)
+        || (Boolean(cachedDesc.operation_id) && !this.consumedDescribeOpIds.has(cachedDesc.operation_id!))
+      )
+    ) {
       return { release, description: cachedDesc }
     }
 
@@ -2600,10 +2177,64 @@ export class WorkerMcpSessionManager {
       throw new OpsApiError(409, 'no_active_task', `实例 ${instanceKey} 尚未认领任务`)
     }
 
-    const { release, description } = await this.describeTool(instanceKey, opts.releaseId, opts.toolName, {
-      signal: opts.signal,
-      forceFreshOperation: true,
-    })
+    // CM-060/CM-066 Wave 1-3 flattened hot path:
+    // - NEVER force `hub_describe(forceFreshOperation=true)` on every execution!
+    // - For `source === 'machine'`, skip `hub_describe` entirely on the execution hot path (cache by `catalog_revision`,
+    //   refresh only on `409 stale_catalog`), consuming an unused described `operation_id` if present or minting a fresh
+    //   unique client `op_m_*` ID accepted natively by T `mcp_execute` (`eff_op_id = op_id_arg or new_id("op_f2")`).
+    // - For `order` / `market`, reuse cached read descriptions or an unconsumed described `operation_id` before falling
+    //   back to `describeTool(..., { forceFreshOperation: true })` for repeated write operations.
+    let catalog = this.catalogByInstance.get(instanceKey)
+    if (!catalog) {
+      catalog = await this.refreshCatalog(instanceKey, { force: true, signal: opts.signal })
+    }
+    const release = catalog.items.find(r => r.release_id === opts.releaseId && r.tools.includes(opts.toolName))
+    if (!release) {
+      throw new OpsApiError(
+        403,
+        'denied',
+        `工具 ${opts.releaseId}/${opts.toolName} 不在当前实例已授权目录中（可能已切换机台、撤销授权或管理员已移除该扩展）`,
+        { release_id: opts.releaseId, tool: opts.toolName, catalog_revision: catalog.revision },
+      )
+    }
+
+    const cacheKey = `${catalog.revision}|${opts.releaseId}|${opts.toolName}`
+    const cachedDesc = this.describedByInstance.get(instanceKey)?.get(cacheKey)
+    let description: AgentMcpDescribeResult
+    let opId: string | undefined
+
+    if (release.source === 'machine') {
+      const reusableOpId = cachedDesc?.operation_id && !this.consumedDescribeOpIds.has(cachedDesc.operation_id)
+        ? cachedDesc.operation_id
+        : undefined
+      opId = reusableOpId ?? `op_m_${randomUUID().replace(/-/g, '').slice(0, 20)}`
+      if (reusableOpId) this.consumedDescribeOpIds.add(reusableOpId)
+      description = cachedDesc
+        ? { ...cachedDesc, catalog_revision: cachedDesc.catalog_revision || catalog.revision, operation_id: opId }
+        : {
+          name: opts.toolName,
+          description: '',
+          inputSchema: {},
+          catalog_revision: catalog.revision,
+          effect: 'job',
+          operation_id: opId,
+        }
+    } else if (cachedDesc && cachedDesc.effect === 'read' && !cachedDesc.operation_id) {
+      description = cachedDesc
+      opId = undefined
+    } else if (cachedDesc && cachedDesc.operation_id && !this.consumedDescribeOpIds.has(cachedDesc.operation_id)) {
+      description = cachedDesc
+      opId = cachedDesc.operation_id
+      this.consumedDescribeOpIds.add(opId)
+    } else {
+      const fresh = await this.describeTool(instanceKey, opts.releaseId, opts.toolName, {
+        signal: opts.signal,
+        forceFreshOperation: true,
+      })
+      description = fresh.description
+      opId = description.operation_id
+      if (opId) this.consumedDescribeOpIds.add(opId)
+    }
 
     if (opts.expectedSource) {
       const sourceMatches = opts.expectedSource === 'order'
@@ -2632,50 +2263,15 @@ export class WorkerMcpSessionManager {
       )
     }
 
-    // Machine-level permission, activation_state, sync_state & hold guard (CM-005 + v1.2 legacy compat)
+    // Machine-level permission & cached hold guard (CM-060/CM-066 Wave 1-3: ZERO execution-time `mcpGetContext` RTT;
+    // T enforces live authorization on `hub_execute` and returns `409 stale_catalog`/`stale_hold` to trigger refresh).
     if (release.source === 'machine') {
       let hold = lease.activeHold
       let unknownState: string | undefined
-      // Heal pre-upgrade cached holds (`grantMode === undefined`), confirming/unsynced, or unrecognized grant states against T before deciding!
-      const shouldReverifyWithT = Boolean(lease.tAdopted) && (
-        !hold
-        || hold.grantMode === undefined
-        || (hold.grantState !== undefined && hold.grantState !== 'authorized' && hold.grantState !== 'active')
-        || (hold.syncState !== undefined && hold.syncState !== 'synced')
-      )
-      if (shouldReverifyWithT) {
-        try {
-          const ctxSnap = await this.leases.clientForInstance(instanceKey).mcpGetContext(
-            lease.woId,
-            lease.runId,
-            { task_ref: taskRef, revision: taskRev },
-            opts.signal,
-          )
-          const rawMr = typeof ctxSnap.machine_readiness === 'string' ? ctxSnap.machine_readiness.trim() : undefined
-          const pg = parseGrantSnapshot(ctxSnap.grant_snapshot, rawMr)
-          const mr = pg.unknownState ? 'unknown_state' : rawMr
-          unknownState = pg.unknownState
-          const syncedHold = pg.snapshot ? pg.activeHold : parseHoldObject(ctxSnap.current_hold, mr)
-          const syncedRev = syncedHold?.grantRevision
-            ?? syncedHold?.holdRevision
-            ?? pg.currentRevision
-            ?? (typeof ctxSnap.grant_revision === 'number' ? Math.trunc(ctxSnap.grant_revision) : undefined)
-            ?? (typeof ctxSnap.hold_revision === 'number' ? Math.trunc(ctxSnap.hold_revision) : undefined)
-          const updated = this.leases.updateControlStateByKey(instanceKey, {
-            activeHold: syncedHold,
-            ...(pg.snapshot !== null ? { grantSnapshot: pg.snapshot } : {}),
-            ...(mr !== undefined ? { machineReadiness: mr } : {}),
-            ...(syncedRev !== undefined ? { holdRevision: syncedRev } : {}),
-          })
-          hold = updated?.activeHold ?? syncedHold
-        } catch {
-          // If T context check temporarily fails, re-derive from cached grantSnapshot if present (never auto-grant!)
-          if (lease.grantSnapshot) {
-            const pg = parseGrantSnapshot(lease.grantSnapshot, lease.machineReadiness)
-            unknownState = pg.unknownState
-            if (pg.activeHold) hold = pg.activeHold
-          }
-        }
+      if (!hold && lease.grantSnapshot) {
+        const pg = parseGrantSnapshot(lease.grantSnapshot, lease.machineReadiness)
+        unknownState = pg.unknownState
+        if (pg.activeHold) hold = pg.activeHold
       }
       if (unknownState) {
         this.invalidateInstance(instanceKey)
@@ -2742,8 +2338,7 @@ export class WorkerMcpSessionManager {
       }
     }
 
-    const catalogRev = description.catalog_revision || this.catalogByInstance.get(instanceKey)?.revision || lease.catalogRevision || ''
-    const opId = description.operation_id
+    const catalogRev = description.catalog_revision || catalog.revision || lease.catalogRevision || ''
     const argsDigest = stableArgsDigest(cleanArgs)
     const requestSummary = buildSanitizedRequestSummary(opts.toolName, cleanArgs)
     const isSideEffect = Boolean(opId || description.effect === 'write' || description.effect === 'job')
@@ -2992,6 +2587,7 @@ export class WorkerMcpSessionManager {
 
       return {
         ...res,
+        ...(res.status === undefined ? { status: normalized.status } : {}),
         stop_polling: normalized.stopPolling,
         in_progress: normalized.inProgress,
         ...(isUploadTool && normalized.status === 'succeeded' ? { uploaded: true } : {}),

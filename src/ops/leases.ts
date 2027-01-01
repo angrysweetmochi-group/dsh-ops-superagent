@@ -23,14 +23,7 @@ import {
 } from '../kv.ts'
 import { OpsApiError, type EnvScope, type OpsApiClient } from './client.ts'
 
-const RENEW_SKEW_MS = 10 * 60_000
-
-function isExpiringSoon(expiresAt: string): boolean {
-  if (!expiresAt) return false
-  const ts = Date.parse(expiresAt)
-  return Number.isFinite(ts) && ts - Date.now() <= RENEW_SKEW_MS
-}
-
+// CM-060/CM-066 Wave 3: T manages Worker residency directly without time-based short-TTL lease renewals.
 const NON_FALLBACK_RENEW_CODES = new Set([
   'admin_override_stop',
   'agent_must_reinvite',
@@ -1666,7 +1659,9 @@ export class WorkerLeaseManager {
     ) {
       throw new OpsApiError(409, 'worker_stopped', `已停止或撤销的 Worker 实例 ${instanceKey} 禁止复活`)
     }
-    if (existing.tAdopted === true && existing.workerToken && existing.instanceId && !isExpiringSoon(existing.expiresAt)) {
+    // CM-060/CM-066 Wave 3: once an active Worker is T-adopted and bound with a valid token,
+    // NEVER re-dispatch on an obsolete legacy `expiresAt` clock (T owns residency; explicit revoke/stop ends it).
+    if (existing.tAdopted === true && existing.workerToken && existing.instanceId && !existing.workerToken.startsWith('opsworker_')) {
       if (opts.ticketId && existing.ticketId !== opts.ticketId) {
         return this.save({ ...existing, ticketId: opts.ticketId, updatedAt: new Date().toISOString() })
       }
@@ -2098,7 +2093,6 @@ export class WorkerLeaseManager {
       && existing.workerRole === 'kb_summary'
       && existing.status === 'active'
       && existing.workerToken
-      && !isExpiringSoon(existing.expiresAt)
     ) {
       if (existing.ticketId !== ticketId) {
         return this.save({ ...existing, ticketId, activeHold: null, catalogRevision: undefined, updatedAt: new Date().toISOString() })

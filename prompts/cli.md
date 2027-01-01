@@ -1,3 +1,3 @@
-- 所有工单平台与 F2 机台交互优先使用已注册的原生工具（`ops_*`、`f2_machine_*`），严禁自行拼装 `curl`、`Invoke-RestMethod` 或 Python 脚本绕过宿主权限闸门。
+- 所有工单平台与现场机台交互优先使用已注册的原生工具（`ops_*`、`ops_hub_*`），严禁自行拼装 `curl`、`Invoke-RestMethod` 或 Python 脚本绕过宿主权限闸门。
 - 读取外部文件、日志或 F2 返回体时，注意控制单次输出长度，先筛选关键行或摘要再分析。
 - Windows PowerShell 下不要使用 `&&` 或 `Start-Sleep`，需要串行执行命令时使用 `;` 并检查 `$LASTEXITCODE`。
