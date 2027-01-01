@@ -29,6 +29,7 @@ import { extractControlEvent, OpsApiClient } from '../src/ops/client.ts'
 import { ContextArchiver } from '../src/ops/context-archive.ts'
 import { WorkerLeaseManager, leaseKeyOf } from '../src/ops/leases.ts'
 import {
+  DEFAULT_CLOCK_SKEW_SEC,
   DshLiveStreamService,
   enforceFrameSizeCap,
   LIVE_STREAM_BASE_PATH,
@@ -38,6 +39,8 @@ import {
   LIVE_STREAM_PROVIDER_SCHEMA,
   LIVE_STREAM_SCOPE,
   LIVE_STREAM_SERVICE,
+  MAX_CLOCK_SKEW_SEC,
+  MAX_GRANT_TTL_SEC,
   makeAgentStreamKey,
   makeRoamStreamKey,
   makeWorkerStreamKey,
@@ -532,8 +535,8 @@ describe('CM-016 dsh-live-stream/1 (Role D SuperAgent Worker read-only SSE servi
     // 401: expired beyond 30s skew
     const nowSec = Math.floor(Date.now() / 1000)
     expect((await checkStatus(validPath, signTestJwt(keyV1, 'sk_v1', makeDefaultClaims({ iat: nowSec - 400, exp: nowSec - 100 })))).statusCode).toBe(401)
-    // 401: TTL > 600s
-    expect((await checkStatus(validPath, signTestJwt(keyV1, 'sk_v1', makeDefaultClaims({ iat: nowSec, exp: nowSec + 900 })))).statusCode).toBe(401)
+    // 401: TTL > MAX_GRANT_TTL_SEC (86400s)
+    expect((await checkStatus(validPath, signTestJwt(keyV1, 'sk_v1', makeDefaultClaims({ iat: nowSec, exp: nowSec + MAX_GRANT_TTL_SEC + 1 })))).statusCode).toBe(401)
     // 401: unknown kid stays 401 if T does not have it
     expect((await checkStatus(validPath, signTestJwt(keyV2, 'sk_v2', makeDefaultClaims()))).statusCode).toBe(401)
     expect(fetchCalls).toBe(1)
@@ -2299,5 +2302,206 @@ describe('CM-016 dsh-live-stream/1 (Role D SuperAgent Worker read-only SSE servi
     const crossClient = new LiveSseTestClient()
     expect((await crossClient.connect({ port, path, token: pyData.other_agent_token })).statusCode).toBe(403)
     crossClient.close()
+  })
+
+  it('CM-069: accepts grant TTL up to 86400s (600/1800/86400), defaults clock skew to 120s (dynamic clamp 300s), and never drops active SSE on post-handshake exp', async () => {
+    expect(MAX_GRANT_TTL_SEC).toBe(86_400)
+    expect(DEFAULT_CLOCK_SKEW_SEC).toBe(120)
+    expect(MAX_CLOCK_SKEW_SEC).toBe(300)
+
+    const keyBuf = Buffer.from('cm069-grant-ttl-skew-secret-32b!', 'utf8')
+    const kid = 'sk_cm069'
+    const hostUuid = 'host-uuid-d-001'
+    const woId = 'WO-20261231-CM069'
+    const actorId = `worker:${woId}:W1`
+    const streamKey = makeWorkerStreamKey(woId, actorId)
+    const keysByKid = new Map<string, Buffer>([[kid, keyBuf]])
+    const baseNowSec = Math.floor(Date.now() / 1000)
+
+    const verify = (claimsOverride: Record<string, unknown>, opts: { nowSec?: number; clockSkewSec?: number } = {}) =>
+      verifyStreamGrantToken({
+        token: signTestJwt(keyBuf, kid, makeDefaultClaims({
+          work_order_id: woId,
+          actor_id: actorId,
+          stream_key: streamKey,
+          host_machine_uuid: hostUuid,
+          iat: baseNowSec,
+          exp: baseNowSec + 600,
+          ...claimsOverride,
+        })),
+        keysByKid,
+        expectedStreamKey: streamKey,
+        expectedHostMachineUuid: hostUuid,
+        expectedEnvScope: 'prod',
+        nowSec: opts.nowSec ?? baseNowSec,
+        clockSkewSec: opts.clockSkewSec,
+      })
+
+    // Direct token verification: TTL 600 / 1800 / 86400 all pass; 86401 / exp <= iat / iat <= 0 fail with 401 invalid_token
+    for (const ttl of [600, 1800, 86_400]) {
+      expect(verify({ iat: baseNowSec, exp: baseNowSec + ttl })).toMatchObject({ ok: true })
+    }
+    for (const bad of [
+      { iat: baseNowSec, exp: baseNowSec + 86_401 },
+      { iat: baseNowSec, exp: baseNowSec },
+      { iat: 0, exp: 600 },
+    ]) {
+      expect(verify(bad)).toMatchObject({
+        ok: false,
+        status: 401,
+        code: 'invalid_token',
+        message: 'Token 有效期声明无效',
+      })
+    }
+
+    // Default clockSkewSec = 120s (when omitted)
+    expect(verify({ iat: baseNowSec, exp: baseNowSec + 600 }, { nowSec: baseNowSec - 100 })).toMatchObject({ ok: true })
+    expect(verify({ iat: baseNowSec, exp: baseNowSec + 600 }, { nowSec: baseNowSec + 600 + 100 })).toMatchObject({ ok: true })
+    expect(verify({ iat: baseNowSec, exp: baseNowSec + 600 }, { nowSec: baseNowSec - 121 })).toMatchObject({
+      ok: false,
+      status: 401,
+      code: 'token_expired',
+    })
+    expect(verify({ iat: baseNowSec, exp: baseNowSec + 600 }, { nowSec: baseNowSec + 600 + 121 })).toMatchObject({
+      ok: false,
+      status: 401,
+      code: 'token_expired',
+    })
+
+    // Dynamic clockSkewSec up to 300s (clamped at MAX_CLOCK_SKEW_SEC = 300)
+    expect(verify({ iat: baseNowSec, exp: baseNowSec + 600 }, { nowSec: baseNowSec + 600 + 220, clockSkewSec: 240 })).toMatchObject({ ok: true })
+    expect(verify({ iat: baseNowSec, exp: baseNowSec + 600 }, { nowSec: baseNowSec + 600 + 241, clockSkewSec: 240 })).toMatchObject({
+      ok: false,
+      status: 401,
+      code: 'token_expired',
+    })
+    expect(verify({ iat: baseNowSec, exp: baseNowSec + 600 }, { nowSec: baseNowSec + 600 + 290, clockSkewSec: 600 })).toMatchObject({ ok: true })
+    expect(verify({ iat: baseNowSec, exp: baseNowSec + 600 }, { nowSec: baseNowSec + 600 + 301, clockSkewSec: 600 })).toMatchObject({
+      ok: false,
+      status: 401,
+      code: 'token_expired',
+    })
+
+    // Live HTTP SSE handshake + dynamic verify-keys bundle + post-handshake zero-exp-kickout invariant
+    let fakeNowMs = baseNowSec * 1000
+    const targets = new Map<string, ResolvedWorkerStreamTarget>([
+      [streamKey, {
+        streamKey,
+        workOrderId: woId,
+        actorId,
+        ticketId: 'tk_cm069',
+        sessionId: 'worker-tk_cm069',
+        instanceId: 'inst_w1',
+        runId: 'run_w1',
+        status: 'active',
+        running: true,
+      }],
+    ])
+    const service = new DshLiveStreamService({
+      resolveWorkerByStreamKey: sk => targets.get(sk),
+      resolveWorkerByTicketId: tid => (tid === 'tk_cm069' ? targets.get(streamKey) : undefined),
+      envScope: () => 'prod',
+      hostMachineUuid: hostUuid,
+      skipProviderFile: true,
+      allowLoopbackIdentityProbe: false,
+      deltaCoalesceMs: 0,
+      heartbeatIntervalMs: 60,
+      nowMs: () => fakeNowMs,
+    })
+    cleanups.push(() => service.stop())
+
+    const applyBundle = (clockSkewSec?: number) => {
+      expect(service.applyVerifyKeyBundle({
+        ok: true,
+        schema: 'dsh-stream-verify-keys/1',
+        protocol: LIVE_STREAM_PROTOCOL,
+        alg: 'HS256',
+        env_scope: 'prod',
+        provider: LIVE_STREAM_PROVIDER,
+        host_machine_uuid: hostUuid,
+        active_kid: kid,
+        keys: [{ kid, kty: 'oct', alg: 'HS256', k: keyBuf.toString('base64url') }],
+        ...(clockSkewSec !== undefined ? { clock_skew_sec: clockSkewSec } : {}),
+      })).toBe(true)
+    }
+    // Omit clock_skew_sec initially so service relies on DEFAULT_CLOCK_SKEW_SEC = 120
+    applyBundle(undefined)
+
+    const { port } = await service.start()
+    const path = `${LIVE_STREAM_BASE_PATH}/sessions/${encodeURIComponent(streamKey)}/events`
+    const probe = async (claimsOverride: Record<string, unknown>) => {
+      const c = new LiveSseTestClient()
+      cleanups.push(() => c.close())
+      const r = await c.connect({
+        port,
+        path,
+        token: signTestJwt(keyBuf, kid, makeDefaultClaims({
+          work_order_id: woId,
+          actor_id: actorId,
+          stream_key: streamKey,
+          host_machine_uuid: hostUuid,
+          iat: baseNowSec,
+          exp: baseNowSec + 600,
+          ...claimsOverride,
+        })),
+      })
+      c.close()
+      return r
+    }
+
+    // HTTP SSE handshake accepts TTL=600, 1800, 86400 and rejects 86401
+    for (const ttl of [600, 1800, 86_400]) {
+      expect((await probe({ iat: baseNowSec, exp: baseNowSec + ttl })).statusCode).toBe(200)
+    }
+    const overMaxRes = await probe({ iat: baseNowSec, exp: baseNowSec + 86_401 })
+    expect(overMaxRes.statusCode).toBe(401)
+    expect(overMaxRes.bodyText).toContain('Token 有效期声明无效')
+
+    // Default 120s skew on live HTTP service: -100s passes, -130s fails
+    expect((await probe({ iat: baseNowSec - 700, exp: baseNowSec - 100 })).statusCode).toBe(200)
+    expect((await probe({ iat: baseNowSec - 730, exp: baseNowSec - 130 })).statusCode).toBe(401)
+
+    // Dynamic verify-keys clock_skew_sec = 240: -220s passes, -250s fails
+    applyBundle(240)
+    expect((await probe({ iat: baseNowSec - 820, exp: baseNowSec - 220 })).statusCode).toBe(200)
+    expect((await probe({ iat: baseNowSec - 850, exp: baseNowSec - 250 })).statusCode).toBe(401)
+
+    // Dynamic verify-keys clock_skew_sec = 600 -> clamped to 300: -290s passes, -310s fails
+    applyBundle(600)
+    expect((await probe({ iat: baseNowSec - 890, exp: baseNowSec - 290 })).statusCode).toBe(200)
+    expect((await probe({ iat: baseNowSec - 910, exp: baseNowSec - 310 })).statusCode).toBe(401)
+
+    // Post-handshake invariant: established SSE stream stays alive long after exp without stream.renew
+    const longClient = new LiveSseTestClient()
+    cleanups.push(() => longClient.close())
+    const conn = await longClient.connect({
+      port,
+      path,
+      token: signTestJwt(keyBuf, kid, makeDefaultClaims({
+        work_order_id: woId,
+        actor_id: actorId,
+        stream_key: streamKey,
+        host_machine_uuid: hostUuid,
+        iat: baseNowSec,
+        exp: baseNowSec + 600,
+      })),
+    })
+    expect(conn.statusCode).toBe(200)
+    await longClient.waitFor(() => longClient.events.some(e => e.event === 'stream.hello'))
+
+    // Advance service clock 2 hours past token exp (exp = +600s, now = +7200s)
+    fakeNowMs += 7_200_000
+    await longClient.waitFor(() => longClient.events.some(e => e.event === 'stream.heartbeat'))
+    expect(longClient.closed).toBe(false)
+
+    service.recordAssistantStreamFrame('tk_cm069', {
+      type: 'chunk',
+      turn: 1,
+      step: 1,
+      chunk: { type: 'text-delta', index: 0, text: '建连后超 exp 长流仍持续保活' },
+    })
+    await longClient.waitFor(() => longClient.events.some(e => e.event === 'text.delta'))
+    expect(longClient.closed).toBe(false)
+    expect(longClient.events.find(e => e.event === 'text.delta')!.data.payload.delta).toBe('建连后超 exp 长流仍持续保活')
   })
 })

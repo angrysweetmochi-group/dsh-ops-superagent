@@ -40,8 +40,9 @@ export const DEFAULT_HEARTBEAT_INTERVAL_MS = 15_000
 export const DEFAULT_SLOW_CONSUMER_MAX_QUEUE_BYTES = 256 * 1024
 export const DEFAULT_SLOW_CONSUMER_MAX_BLOCK_MS = 10_000
 export const DEFAULT_ROAM_STREAM_RETENTION_MS = 60_000
-export const MAX_GRANT_TTL_SEC = 600
-export const DEFAULT_CLOCK_SKEW_SEC = 30
+export const MAX_GRANT_TTL_SEC = 86_400
+export const DEFAULT_CLOCK_SKEW_SEC = 120
+export const MAX_CLOCK_SKEW_SEC = 300
 
 const SAFE_KEY_PART_RE = /^[A-Za-z0-9._:-]{1,96}$/
 const STREAM_KEY_RE = /^[A-Za-z0-9._:-]{1,128}$/
@@ -741,7 +742,7 @@ export function verifyStreamGrantToken(input: VerifyStreamGrantTokenInput): Stre
   }
 
   const nowSec = input.nowSec ?? Math.floor(Date.now() / 1000)
-  const skew = Math.max(0, Math.min(input.clockSkewSec ?? DEFAULT_CLOCK_SKEW_SEC, 120))
+  const skew = Math.max(0, Math.min(input.clockSkewSec ?? DEFAULT_CLOCK_SKEW_SEC, MAX_CLOCK_SKEW_SEC))
   const iat = typeof payload.iat === 'number' && Number.isFinite(payload.iat) ? Math.trunc(payload.iat) : 0
   const exp = typeof payload.exp === 'number' && Number.isFinite(payload.exp) ? Math.trunc(payload.exp) : 0
   if (iat <= 0 || exp <= iat || (exp - iat) > MAX_GRANT_TTL_SEC) {
@@ -1337,7 +1338,7 @@ export class DshLiveStreamService {
     const active = String(bundle.active_kid ?? '').trim()
     this.activeKeyKid = active || [...nextKeys.keys()][0] || ''
     if (typeof bundle.clock_skew_sec === 'number' && Number.isFinite(bundle.clock_skew_sec) && bundle.clock_skew_sec >= 0) {
-      this.clockSkewSec = Math.min(Math.trunc(bundle.clock_skew_sec), 120)
+      this.clockSkewSec = Math.min(Math.trunc(bundle.clock_skew_sec), MAX_CLOCK_SKEW_SEC)
     }
     return true
   }
