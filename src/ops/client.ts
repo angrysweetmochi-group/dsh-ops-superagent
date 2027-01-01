@@ -812,6 +812,9 @@ export interface AgentMcpCatalogRelease {
   app_id?: string
   software_instance_id?: string
   permissions?: string[]
+  supports_wss_forward?: boolean
+  transport?: string
+  target?: string
 }
 
 export interface AgentMcpCatalogResult {

@@ -1232,4 +1232,107 @@ describe('CM-005 dynamic machine authorization compatibility, cache healing & Py
       expect(executedRequests).toEqual([{ machine_key: 'sample-B', reason: '人员换机检查 B 机台' }])
     }
   })
+
+  it('7. CM-080: projects supports_wss_forward (preserving boolean true/false and omitting when absent), transport, and target in ops_hub_catalog', async () => {
+    const h = await createHarness(({ url, body, res }) => {
+      if (url.pathname.endsWith('/mcp')) {
+        const params = (body.params ?? {}) as Record<string, unknown>
+        const name = String(params.name ?? '')
+        const orderItem = {
+          release_id: 'rel_border_cm080',
+          name: '工单固定能力',
+          version: '1.0',
+          source: 'boundary_order',
+          tools: ['ops_list_stickers'],
+        }
+        const wssMachineItem = {
+          release_id: 'rel_mach_wss',
+          name: 'PyCCD WSS',
+          version: '2.73.0',
+          source: 'machine',
+          machine_key: 'sample-WSS',
+          machine_label: 'sample-WSS',
+          app_id: 'pyccd',
+          software_instance_id: 'inst_wss_1',
+          supports_wss_forward: true,
+          transport: 'wss_direct',
+          target: 'pyccd:inst_wss_1',
+          tools: ['flow.view', 'ui.capture'],
+        }
+        const pollMachineItem = {
+          release_id: 'rel_mach_poll',
+          name: 'Legacy Poll Target',
+          version: '1.5.2',
+          source: 'machine',
+          machine_key: 'sample-WSS',
+          machine_label: 'sample-WSS',
+          app_id: 'f2.browser',
+          software_instance_id: 'default',
+          supports_wss_forward: false,
+          transport: 'f2_v2_http_poll',
+          target: 'browser',
+          tools: ['browser.open'],
+        }
+        if (name === 'get_context') {
+          return sendJson(res, 200, mcpTextOk(body.id, {
+            work_order_id: 'WO-CM080-001',
+            run_id: 'run_cm005_1',
+            grant_snapshot: {
+              paused: false,
+              stopped: false,
+              current_revision: 21,
+              active: {
+                application_id: 'app_cm080',
+                grant_id: 'tg_cm080',
+                grant_revision: 21,
+                machine_key: 'sample-WSS',
+                state: 'authorized',
+                sync_state: 'synced',
+              },
+              pending: null,
+              revoking: null,
+            },
+            machine_readiness: 'ready',
+            catalog: { revision: 'cat_cm080_1', unchanged: false, items: [orderItem, wssMachineItem, pollMachineItem] },
+            messages: [],
+          }))
+        }
+        if (name === 'hub_catalog') {
+          return sendJson(res, 200, mcpTextOk(body.id, {
+            revision: 'cat_cm080_1',
+            unchanged: false,
+            items: [orderItem, wssMachineItem, pollMachineItem],
+          }))
+        }
+      }
+      return sendJson(res, 200, { ok: true })
+    })
+
+    const disp = await h.dispatchBoundTWorker('WO-CM080-001')
+    const tools = h.makeTools(disp.ticketId)
+    const sig = new AbortController().signal
+    const cat = (await tools.get('ops_hub_catalog')!.execute({ refresh: true }, sig)) as {
+      ok: boolean
+      items: Array<Record<string, unknown>>
+    }
+    expect(cat.ok).toBe(true)
+
+    const wssItem = cat.items.find(i => i.release_id === 'rel_mach_wss')!
+    expect(wssItem).toBeDefined()
+    expect(wssItem.supports_wss_forward).toBe(true)
+    expect(wssItem.transport).toBe('wss_direct')
+    expect(wssItem.target).toBe('pyccd:inst_wss_1')
+
+    const pollItem = cat.items.find(i => i.release_id === 'rel_mach_poll')!
+    expect(pollItem).toBeDefined()
+    expect(pollItem.supports_wss_forward).toBe(false)
+    expect(pollItem.transport).toBe('f2_v2_http_poll')
+    expect(pollItem.target).toBe('browser')
+
+    const orderItemOut = cat.items.find(i => i.release_id === 'rel_border_cm080')!
+    expect(orderItemOut).toBeDefined()
+    expect('supports_wss_forward' in orderItemOut).toBe(false)
+    expect('transport' in orderItemOut).toBe(false)
+    expect('target' in orderItemOut).toBe(false)
+  })
 })

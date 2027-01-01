@@ -2104,6 +2104,9 @@ export function opsWorkerTools(host: OpsWorkerToolsHost, ticket: Ticket, agent?:
               ...(r.machine_label ? { machine_label: r.machine_label } : {}),
               ...(r.app_id ? { app_id: r.app_id } : {}),
               ...(r.permissions && r.permissions.length > 0 ? { permissions: r.permissions } : {}),
+              ...(typeof r.supports_wss_forward === 'boolean' ? { supports_wss_forward: r.supports_wss_forward } : {}),
+              ...(r.transport ? { transport: r.transport } : {}),
+              ...(r.target ? { target: r.target } : {}),
             }))
           if (catalog.grantSyncPending) {
             return {
