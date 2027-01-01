@@ -24,6 +24,18 @@ import {
   type Ticket,
   type Trigger,
 } from '../core/index.ts'
+import {
+  classifyPublicChatToolCall,
+  normalizePublicReplyTextForDedup,
+  publicReplyDedupHash,
+  type PublicChatReplyKind,
+} from '../ops/reply-dedup.ts'
+export {
+  classifyPublicChatToolCall,
+  normalizePublicReplyTextForDedup,
+  publicReplyDedupHash,
+  type PublicChatReplyKind,
+} from '../ops/reply-dedup.ts'
 import type { Store } from '../app/store.ts'
 import { ticketOfSession, workerSessionId } from '../executor/dsh.ts'
 import { resolveWorkOrderFolderName } from '../infra/environment.ts'
@@ -322,6 +334,16 @@ interface PendingSteerAckState {
   steeredAtMs: number
   bufferedText: string
   forwarded: boolean
+  /** True when armed while an earlier LLM step was already open; skip that pre-steer `assistant/message` once. */
+  waitForNextStep: boolean
+}
+
+interface RecentPublicReplyRecord {
+  hash: string
+  normLen: number
+  kind: PublicChatReplyKind | 'steer_fallback'
+  atMs: number
+  steerEpoch: number
 }
 
 interface ActiveTurnProgressState {
@@ -337,8 +359,19 @@ interface ActiveTurnProgressState {
   recentLabels: string[]
   retryCount: number
   inFlightAutoReply: boolean
+  activeStepOpen: boolean
+  steerEpoch: number
+  inFlightChatToolCount: number
+  inFlightReplyHashes: Set<string>
+  recentPublicReplies: RecentPublicReplyRecord[]
+  hasModelPublicReplyInTurn: boolean
   pendingSteerAck?: PendingSteerAckState
 }
+
+const SAME_EPOCH_REPLY_DEDUP_WINDOW_MS = 120_000
+const CROSS_EPOCH_SUBSTANTIVE_DEDUP_WINDOW_MS = 15_000
+const CROSS_EPOCH_SUBSTANTIVE_MIN_CHARS = 16
+const MAX_RECENT_PUBLIC_REPLIES = 20
 
 /**
  * Sanitizes assistant text before host-level fallback forwarding after an unacknowledged mid-turn `steer` (CM-042):
@@ -3876,51 +3909,175 @@ export class OpsWorkOrderController {
     return this.host.nowMs ? this.host.nowMs() : Date.now()
   }
 
+  private createTurnProgressState(nowMs: number): ActiveTurnProgressState {
+    return {
+      startedAtMs: nowMs,
+      lastChatSpokenAtMs: nowMs,
+      lastActivityAtMs: nowMs,
+      lastAutoChatAtMs: 0,
+      autoChatCount: 0,
+      toolCount: 0,
+      currentLabel: '梳理问题并准备排查',
+      currentStage: 'working',
+      currentStartedAtMs: nowMs,
+      recentLabels: [],
+      retryCount: 0,
+      inFlightAutoReply: false,
+      activeStepOpen: false,
+      steerEpoch: 0,
+      inFlightChatToolCount: 0,
+      inFlightReplyHashes: new Set<string>(),
+      recentPublicReplies: [],
+      hasModelPublicReplyInTurn: false,
+    }
+  }
+
   private ensureTurnProgress(ticketId: string, nowMs = this.nowTimestampMs()): ActiveTurnProgressState {
     let state = this.turnProgress.get(ticketId)
     if (!state) {
-      state = {
-        startedAtMs: nowMs,
-        lastChatSpokenAtMs: nowMs,
-        lastActivityAtMs: nowMs,
-        lastAutoChatAtMs: 0,
-        autoChatCount: 0,
-        toolCount: 0,
-        currentLabel: '梳理问题并准备排查',
-        currentStage: 'working',
-        currentStartedAtMs: nowMs,
-        recentLabels: [],
-        retryCount: 0,
-        inFlightAutoReply: false,
-      }
+      state = this.createTurnProgressState(nowMs)
       this.turnProgress.set(ticketId, state)
     }
     return state
+  }
+
+  private isDuplicatePublicReplyInState(
+    state: ActiveTurnProgressState,
+    hash: string,
+    normLen: number,
+    nowMs: number,
+  ): boolean {
+    if (!hash) return false
+    if (state.inFlightReplyHashes.has(hash)) return true
+    for (let i = state.recentPublicReplies.length - 1; i >= 0; i--) {
+      const rec = state.recentPublicReplies[i]!
+      if (rec.hash !== hash) continue
+      const ageMs = Math.max(0, nowMs - rec.atMs)
+      if (rec.steerEpoch === state.steerEpoch && ageMs <= SAME_EPOCH_REPLY_DEDUP_WINDOW_MS) {
+        return true
+      }
+      if (normLen >= CROSS_EPOCH_SUBSTANTIVE_MIN_CHARS && ageMs <= CROSS_EPOCH_SUBSTANTIVE_DEDUP_WINDOW_MS) {
+        return true
+      }
+    }
+    return false
+  }
+
+  private pushRecentPublicReply(
+    state: ActiveTurnProgressState,
+    rec: RecentPublicReplyRecord,
+  ): void {
+    if (!rec.hash) return
+    const existingIdx = state.recentPublicReplies.findIndex(
+      item => item.hash === rec.hash && item.steerEpoch === rec.steerEpoch,
+    )
+    if (existingIdx >= 0) {
+      state.recentPublicReplies[existingIdx] = rec
+      return
+    }
+    state.recentPublicReplies.push(rec)
+    if (state.recentPublicReplies.length > MAX_RECENT_PUBLIC_REPLIES) {
+      state.recentPublicReplies.splice(0, state.recentPublicReplies.length - MAX_RECENT_PUBLIC_REPLIES)
+    }
+  }
+
+  /**
+   * Acquires the per-turn public reply guard before a Worker tool (`ops_post_message`, `ops_reply_progress`,
+   * or `ops_hub_execute` wrapping a chat tool) sends to T (CM-077):
+   * - Deduplicates identical normalized text (ignoring leading `[第N步]` / stage prefixes) already sent or in-flight;
+   * - Increments `inFlightChatToolCount` and refreshes `lastChatSpokenAtMs` so concurrent heartbeat auto-progress
+   *   and steer-fallback yield immediately;
+   * - Supplies a deterministic HTTP `requestIdHint` when the model omitted `request_id`.
+   */
+  beginWorkerPublicReply(
+    ticketId: string,
+    opts: { kind: PublicChatReplyKind; text: string; explicitRequestId?: string },
+  ): { duplicate: boolean; hash: string; normLen: number; requestIdHint?: string; reason?: string } {
+    const nowMs = this.nowTimestampMs()
+    const state = this.ensureTurnProgress(ticketId, nowMs)
+    const { norm, hash } = publicReplyDedupHash(opts.text)
+    if (this.isDuplicatePublicReplyInState(state, hash, norm.length, nowMs)) {
+      state.lastChatSpokenAtMs = nowMs
+      state.lastActivityAtMs = nowMs
+      state.pendingSteerAck = undefined
+      state.hasModelPublicReplyInTurn = true
+      return {
+        duplicate: true,
+        hash,
+        normLen: norm.length,
+        reason: 'duplicate_reply_in_turn',
+      }
+    }
+    state.pendingSteerAck = undefined
+    state.inFlightChatToolCount += 1
+    state.lastChatSpokenAtMs = nowMs
+    state.lastActivityAtMs = nowMs
+    if (hash) state.inFlightReplyHashes.add(hash)
+
+    let requestIdHint = opts.explicitRequestId?.trim() || undefined
+    if (!requestIdHint && hash) {
+      const lease = this.host.leases.getByTicket(ticketId)
+      const taskSlug = (lease?.activeTaskRef || lease?.instanceId || ticketId)
+        .replace(/[^A-Za-z0-9._:-]/g, '_')
+        .slice(0, 48)
+      const prefix = opts.kind === 'reply_progress' ? 'prply' : 'wmsg'
+      requestIdHint = `${prefix}_${taskSlug}_${state.startedAtMs}_${state.steerEpoch}_${hash.slice(0, 16)}`.slice(0, 120)
+    }
+    return {
+      duplicate: false,
+      hash,
+      normLen: norm.length,
+      requestIdHint,
+    }
+  }
+
+  /**
+   * Releases the per-turn public reply guard after a Worker chat tool completes (CM-077).
+   * Commits `hash` into `recentPublicReplies` ONLY when `posted === true` so throttled (`chat_posted=false`)
+   * or failed calls never block a legitimate follow-up `ops_post_message` or retry.
+   */
+  finishWorkerPublicReply(
+    ticketId: string,
+    opts: { kind: PublicChatReplyKind; hash: string; normLen?: number; posted: boolean },
+  ): void {
+    const nowMs = this.nowTimestampMs()
+    const state = this.turnProgress.get(ticketId)
+    if (!state) return
+    state.inFlightChatToolCount = Math.max(0, state.inFlightChatToolCount - 1)
+    if (opts.hash) state.inFlightReplyHashes.delete(opts.hash)
+    if (opts.posted) {
+      state.hasModelPublicReplyInTurn = true
+      state.lastChatSpokenAtMs = nowMs
+      state.lastActivityAtMs = nowMs
+      state.pendingSteerAck = undefined
+      if (opts.hash) {
+        this.pushRecentPublicReply(state, {
+          hash: opts.hash,
+          normLen: opts.normLen ?? 0,
+          kind: opts.kind,
+          atMs: nowMs,
+          steerEpoch: state.steerEpoch,
+        })
+      }
+    }
   }
 
   /** Tracks DSH session turn lifecycle events so long-running Workers expose dynamic live progress. */
   recordWorkerTurnEvent(ticketId: string, eventType: string, _data?: Record<string, unknown>): void {
     const nowMs = this.nowTimestampMs()
     if (eventType === 'turn/start') {
-      this.turnProgress.set(ticketId, {
-        startedAtMs: nowMs,
-        lastChatSpokenAtMs: nowMs,
-        lastActivityAtMs: nowMs,
-        lastAutoChatAtMs: 0,
-        autoChatCount: 0,
-        toolCount: 0,
-        currentLabel: '梳理问题并准备排查',
-        currentStage: 'working',
-        currentStartedAtMs: nowMs,
-        recentLabels: [],
-        retryCount: 0,
-        inFlightAutoReply: false,
-      })
+      this.turnProgress.set(ticketId, this.createTurnProgressState(nowMs))
       return
     }
     if (eventType === 'turn/end') {
       const existing = this.turnProgress.get(ticketId)
-      if (existing?.pendingSteerAck && !existing.pendingSteerAck.forwarded && existing.pendingSteerAck.bufferedText) {
+      if (
+        existing?.pendingSteerAck
+        && !existing.pendingSteerAck.forwarded
+        && !existing.pendingSteerAck.waitForNextStep
+        && existing.pendingSteerAck.bufferedText
+        && existing.inFlightChatToolCount === 0
+      ) {
         void this.flushPendingSteerFallbackReply(ticketId, existing.pendingSteerAck)
       }
       this.turnProgress.delete(ticketId)
@@ -3933,10 +4090,16 @@ export class OpsWorkOrderController {
       state.currentStage = 'retrying'
       state.currentLabel = '等待模型响应重试，任务未中断'
       state.currentStartedAtMs = nowMs
-    } else if (eventType === 'step/start' && state.currentStage === 'retrying') {
-      state.currentStage = 'working'
-      state.currentLabel = '整理分析结果并继续下一步'
-      state.currentStartedAtMs = nowMs
+    } else if (eventType === 'step/start') {
+      state.activeStepOpen = true
+      if (state.pendingSteerAck?.waitForNextStep) {
+        state.pendingSteerAck.waitForNextStep = false
+      }
+      if (state.currentStage === 'retrying') {
+        state.currentStage = 'working'
+        state.currentLabel = '整理分析结果并继续下一步'
+        state.currentStartedAtMs = nowMs
+      }
     }
   }
 
@@ -3945,12 +4108,19 @@ export class OpsWorkOrderController {
     const nowMs = this.nowTimestampMs()
     const state = this.ensureTurnProgress(ticketId, nowMs)
     state.lastActivityAtMs = nowMs
-    const lower = String(toolName ?? '').trim().toLowerCase()
-    if (lower === 'ops_post_message' || lower === 'ops_reply_progress') {
+    const chatClass = classifyPublicChatToolCall(toolName, args)
+    if (chatClass.isChat) {
       state.pendingSteerAck = undefined
+      state.lastChatSpokenAtMs = nowMs
       return
     }
-    if (state.pendingSteerAck && !state.pendingSteerAck.forwarded && state.pendingSteerAck.bufferedText) {
+    if (
+      state.pendingSteerAck
+      && !state.pendingSteerAck.forwarded
+      && !state.pendingSteerAck.waitForNextStep
+      && state.pendingSteerAck.bufferedText
+      && state.inFlightChatToolCount === 0
+    ) {
       void this.flushPendingSteerFallbackReply(ticketId)
     }
     const activity = describeWorkerToolActivityPlain(toolName, args)
@@ -3969,19 +4139,33 @@ export class OpsWorkOrderController {
   }
 
   /** Records that the model itself just posted a progress update or reply to chat, suppressing redundant host updates. */
-  recordWorkerChatSpoken(ticketId: string, _kind: 'reply_progress' | 'post_message'): void {
+  recordWorkerChatSpoken(ticketId: string, kind: PublicChatReplyKind, text?: string): void {
     const nowMs = this.nowTimestampMs()
     const state = this.ensureTurnProgress(ticketId, nowMs)
+    state.hasModelPublicReplyInTurn = true
     state.lastChatSpokenAtMs = nowMs
     state.lastActivityAtMs = nowMs
     state.pendingSteerAck = undefined
+    if (text) {
+      const { norm, hash } = publicReplyDedupHash(text)
+      if (hash) {
+        this.pushRecentPublicReply(state, {
+          hash,
+          normLen: norm.length,
+          kind,
+          atMs: nowMs,
+          steerEpoch: state.steerEpoch,
+        })
+      }
+    }
   }
 
   /**
-   * Anti-STCP-only-reply guard for mid-turn `steer` (CM-042, aligned with AG `05-g-jrs-dsh`):
+   * Anti-STCP-only-reply guard for mid-turn `steer` (CM-042 / hardened CM-077):
    * If the model responds to an absorbed mid-turn `@` supplement with user-facing natural text (no thinking/CoT)
-   * and proceeds straight into another tool call without invoking `ops_reply_progress` / `ops_post_message`,
-   * safely sanitize and forward that text to work-order chat via non-terminal `ops_reply_progress`.
+   * and proceeds straight into another tool call without invoking ANY public chat tool (`ops_reply_progress`,
+   * `ops_post_message`, `ops_report_work(action="reply")`, or `ops_hub_execute` wrapping one),
+   * safely sanitize and forward that text to work-order chat via non-terminal `ops_reply_progress` at most once.
    */
   private observeWorkerAssistantMessageForSteerGuard(
     ticketId: string,
@@ -3990,8 +4174,19 @@ export class OpsWorkOrderController {
   ): void {
     if (meta.subagent || event.type !== 'assistant/message') return
     const state = this.turnProgress.get(ticketId)
-    const pending = state?.pendingSteerAck
+    if (!state) return
+    state.activeStepOpen = false
+    const pending = state.pendingSteerAck
     if (!pending || pending.forwarded) return
+    // If steer arrived while an earlier pre-steer LLM step was already in-flight, ignore that pre-steer response once.
+    if (pending.waitForNextStep) {
+      pending.waitForNextStep = false
+      return
+    }
+    if (state.inFlightChatToolCount > 0) {
+      state.pendingSteerAck = undefined
+      return
+    }
     const data = event.data && typeof event.data === 'object' && !Array.isArray(event.data)
       ? (event.data as Record<string, unknown>)
       : undefined
@@ -4007,8 +4202,9 @@ export class OpsWorkOrderController {
       if (!block || typeof block !== 'object') continue
       const bType = String(block.type ?? '').trim().toLowerCase()
       if (bType === 'tool_call' || bType === 'tool-call' || bType === 'tool_use' || bType === 'toolcall') {
-        const tName = String(block.name ?? block.toolName ?? block.tool_name ?? '').trim().toLowerCase()
-        if (tName === 'ops_reply_progress' || tName === 'ops_post_message') {
+        const tName = String(block.name ?? block.toolName ?? block.tool_name ?? '').trim()
+        const rawToolArgs = block.arguments ?? block.input ?? block.args
+        if (classifyPublicChatToolCall(tName, rawToolArgs).isChat) {
           callsChatTool = true
         } else if (tName) {
           callsOtherTool = true
@@ -4026,6 +4222,12 @@ export class OpsWorkOrderController {
     }
     const sanitized = sanitizeSteerFallbackText(textChunks.join('\n'))
     if (!sanitized) return
+    const nowMs = this.nowTimestampMs()
+    const { norm, hash } = publicReplyDedupHash(sanitized)
+    if (this.isDuplicatePublicReplyInState(state, hash, norm.length, nowMs)) {
+      state.pendingSteerAck = undefined
+      return
+    }
     pending.bufferedText = sanitized
     if (callsOtherTool) {
       void this.flushPendingSteerFallbackReply(ticketId)
@@ -4040,7 +4242,19 @@ export class OpsWorkOrderController {
   ): Promise<boolean> {
     const state = this.turnProgress.get(ticketId)
     const pending = explicitPending ?? state?.pendingSteerAck
-    if (!pending || pending.forwarded || !pending.bufferedText) return false
+    if (!pending || pending.forwarded || pending.waitForNextStep || !pending.bufferedText) return false
+    const nowMs = this.nowTimestampMs()
+    if (state && state.inFlightChatToolCount > 0) {
+      pending.forwarded = true
+      if (state.pendingSteerAck === pending) state.pendingSteerAck = undefined
+      return false
+    }
+    const { norm, hash } = publicReplyDedupHash(pending.bufferedText)
+    if (state && this.isDuplicatePublicReplyInState(state, hash, norm.length, nowMs)) {
+      pending.forwarded = true
+      if (state.pendingSteerAck === pending) state.pendingSteerAck = undefined
+      return false
+    }
     pending.forwarded = true
     if (state && state.pendingSteerAck === pending) {
       state.pendingSteerAck = undefined
@@ -4059,6 +4273,7 @@ export class OpsWorkOrderController {
     const instKey = leaseKeyOf(lease)
     const safeTaskSlug = pending.taskRef.replace(/[^A-Za-z0-9._:-]/g, '_').slice(0, 96)
     const reqId = `prply_steer_fb_${safeTaskSlug}`.slice(0, 128)
+    if (state && hash) state.inFlightReplyHashes.add(hash)
     try {
       const res = await this.host.leases.clientForInstance(instKey).replyProgress(
         lease.woId,
@@ -4070,11 +4285,20 @@ export class OpsWorkOrderController {
         signal,
       )
       if (res && res.ok === true && res.chat_posted !== false) {
-        const nowMs = this.nowTimestampMs()
+        const postedAtMs = this.nowTimestampMs()
         const liveState = this.turnProgress.get(ticketId)
         if (liveState) {
-          liveState.lastChatSpokenAtMs = nowMs
-          liveState.lastActivityAtMs = nowMs
+          liveState.lastChatSpokenAtMs = postedAtMs
+          liveState.lastActivityAtMs = postedAtMs
+          if (hash) {
+            this.pushRecentPublicReply(liveState, {
+              hash,
+              normLen: norm.length,
+              kind: 'steer_fallback',
+              atMs: postedAtMs,
+              steerEpoch: liveState.steerEpoch,
+            })
+          }
         }
         return true
       }
@@ -4087,6 +4311,8 @@ export class OpsWorkOrderController {
         err instanceof Error ? err.message : String(err),
       )
       return false
+    } finally {
+      if (hash) this.turnProgress.get(ticketId)?.inFlightReplyHashes.delete(hash)
     }
   }
 
@@ -4121,7 +4347,7 @@ export class OpsWorkOrderController {
     const ticketId = lease.ticketId
     const nowMs = this.nowTimestampMs()
     const state = this.ensureTurnProgress(ticketId, nowMs)
-    if (state.inFlightAutoReply) return false
+    if (state.inFlightAutoReply || state.inFlightChatToolCount > 0) return false
 
     const firstThreshold = this.host.autoProgressFirstSilenceMs ?? AUTO_PROGRESS_FIRST_SILENCE_MS
     const repeatThreshold = this.host.autoProgressRepeatSilenceMs ?? AUTO_PROGRESS_REPEAT_SILENCE_MS
@@ -5206,15 +5432,23 @@ export class OpsWorkOrderController {
               // Arm anti-STCP-only-reply guard so if the model outputs natural-language ack text and immediately
               // invokes another tool without calling `ops_reply_progress`, the host safely forwards sanitized text!
               const steerState = this.ensureTurnProgress(lease.ticketId, this.nowTimestampMs())
-              if (steerState.pendingSteerAck && !steerState.pendingSteerAck.forwarded && steerState.pendingSteerAck.bufferedText) {
+              if (
+                steerState.pendingSteerAck
+                && !steerState.pendingSteerAck.forwarded
+                && !steerState.pendingSteerAck.waitForNextStep
+                && steerState.pendingSteerAck.bufferedText
+                && steerState.inFlightChatToolCount === 0
+              ) {
                 void this.flushPendingSteerFallbackReply(lease.ticketId, steerState.pendingSteerAck, signal)
               }
+              steerState.steerEpoch += 1
               steerState.pendingSteerAck = {
                 taskRef: item.taskRef,
                 absorbedCount: absorbedCount ?? 1,
                 steeredAtMs: this.nowTimestampMs(),
                 bufferedText: '',
                 forwarded: false,
+                waitForNextStep: steerState.activeStepOpen,
               }
               if (item.seq && item.seq > this.lastSeqOf(instanceKey, lease.woId)) {
                 this.setLastSeq(instanceKey, lease.woId, item.seq)

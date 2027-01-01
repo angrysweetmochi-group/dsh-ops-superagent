@@ -32,6 +32,7 @@ import type { ContextArchiver } from '../../ops/context-archive.ts'
 import { leaseKeyOf, type WorkerLeaseManager } from '../../ops/leases.ts'
 import { MAX_TRANSFER_WAIT_MS, WorkerTransferManager } from '../../ops/transfers.ts'
 import { isOrderCatalogSource, type WorkerMcpSessionManager } from '../../ops/worker-mcp.ts'
+import { classifyPublicChatToolCall, type PublicChatReplyKind } from '../../ops/reply-dedup.ts'
 import { F2_RENDER_IMAGES_KEY } from './f2-local.ts'
 import { tool, type Tool } from './tool.ts'
 
@@ -271,7 +272,15 @@ export interface OpsWorkerToolsHost {
   largeFileThresholdBytes?: () => number
   getOrderSeqRanges?: (poolWorkerId: string, woId: string) => readonly PersistedSessionSeqRange[] | undefined
   onKnowledgeSummarySubmitted?: (woId: string, ticketId: string, cleanupDir?: string, reflectionSummary?: string) => void | Promise<void>
-  onWorkerChatSpoken?: (ticketId: string, kind: 'reply_progress' | 'post_message') => void
+  onWorkerChatSpoken?: (ticketId: string, kind: PublicChatReplyKind, text?: string) => void
+  beginWorkerPublicReply?: (
+    ticketId: string,
+    opts: { kind: PublicChatReplyKind; text: string; explicitRequestId?: string },
+  ) => { duplicate: boolean; hash: string; normLen: number; requestIdHint?: string; reason?: string }
+  finishWorkerPublicReply?: (
+    ticketId: string,
+    opts: { kind: PublicChatReplyKind; hash: string; normLen?: number; posted: boolean },
+  ) => void
 }
 
 const fallbackTransfersByLeases = new WeakMap<WorkerLeaseManager, WorkerTransferManager>()
@@ -1035,6 +1044,22 @@ export function opsWorkerTools(host: OpsWorkerToolsHost, ticket: Ticket, agent?:
         assertWritableWorkMode(lease)
         assertBindingReady(lease, '发送工单消息')
         const instKey = leaseKeyOf(lease)
+        const replyGuard = host.beginWorkerPublicReply?.(ticketId, {
+          kind: 'post_message',
+          text: args.text,
+          explicitRequestId: args.request_id,
+        })
+        if (replyGuard?.duplicate) {
+          return {
+            ok: true,
+            status: 'succeeded',
+            deduplicated: true,
+            chat_posted: false,
+            reason: replyGuard.reason ?? 'duplicate_reply_in_turn',
+            note: '本轮已向工单公屏发送过相同正文（已忽略 [第N步] 等前缀差异），宿主已自动拦截防重发，请直接继续下一步或结束任务。',
+          }
+        }
+        let posted = false
         try {
           if (lease.protocolMode === 'v1.1' && host.workerMcp && lease.activeTaskRef) {
             let catalog = host.workerMcp.getCachedCatalog(instKey)
@@ -1055,7 +1080,8 @@ export function opsWorkerTools(host: OpsWorkerToolsHost, ticket: Ticket, agent?:
                   },
                   signal,
                 )
-                host.onWorkerChatSpoken?.(ticketId, 'post_message')
+                posted = true
+                host.onWorkerChatSpoken?.(ticketId, 'post_message', args.text)
                 return res
               } catch (err) {
                 // Only fall over to T's `ops_post_message` MCP tool when M boundary client is unconfigured (never direct M!)
@@ -1065,19 +1091,30 @@ export function opsWorkerTools(host: OpsWorkerToolsHost, ticket: Ticket, agent?:
               }
             }
           }
+          const httpRequestId = args.request_id || replyGuard?.requestIdHint
           const res = await executeOrderActionSinglePath(
             host,
             lease,
             'ops_post_message',
             { text: args.text, ...(args.request_id ? { request_id: args.request_id } : {}) },
-            () => clientForLease(host, lease).postMessage(woId, args.text, args.request_id, signal),
+            () => clientForLease(host, lease).postMessage(woId, args.text, httpRequestId, signal),
             signal,
             { strictUnified: true },
           )
-          host.onWorkerChatSpoken?.(ticketId, 'post_message')
+          posted = true
+          host.onWorkerChatSpoken?.(ticketId, 'post_message', args.text)
           return res
         } catch (error) {
           return await handleToolControlError(host, lease, error, signal)
+        } finally {
+          if (replyGuard) {
+            host.finishWorkerPublicReply?.(ticketId, {
+              kind: 'post_message',
+              hash: replyGuard.hash,
+              normLen: replyGuard.normLen,
+              posted,
+            })
+          }
         }
       },
     }),
@@ -1102,6 +1139,23 @@ export function opsWorkerTools(host: OpsWorkerToolsHost, ticket: Ticket, agent?:
         assertActiveWorkRun(lease, '发送轮次内进度回复')
         const instKey = leaseKeyOf(lease)
         const normalizedMessage = (args.message ?? args.text ?? '').trim()
+        const dedupText = args.next_step ? `${normalizedMessage}\n${args.next_step}` : normalizedMessage
+        const replyGuard = host.beginWorkerPublicReply?.(ticketId, {
+          kind: 'reply_progress',
+          text: dedupText,
+          explicitRequestId: args.request_id,
+        })
+        if (replyGuard?.duplicate) {
+          return {
+            ok: true,
+            status: 'succeeded',
+            deduplicated: true,
+            chat_posted: false,
+            non_terminal: true,
+            reason: replyGuard.reason ?? 'duplicate_reply_in_turn',
+            note: '本轮已向工单公屏发送过相同进度/正文（已忽略 [第N步] 等前缀差异），宿主已自动拦截防重发，请继续后续排查。',
+          }
+        }
         const payload: {
           message: string
           stage?: 'working' | 'waiting_tool' | 'waiting_approval' | 'retrying' | 'blocked'
@@ -1117,6 +1171,7 @@ export function opsWorkerTools(host: OpsWorkerToolsHost, ticket: Ticket, agent?:
           ...(args.next_step ? { next_step: args.next_step } : {}),
           ...(args.request_id ? { request_id: args.request_id } : {}),
         }
+        let posted = false
         try {
           let res: Record<string, unknown>
           if (lease.protocolMode === 'v1.1' && host.workerMcp && lease.activeTaskRef) {
@@ -1130,16 +1185,34 @@ export function opsWorkerTools(host: OpsWorkerToolsHost, ticket: Ticket, agent?:
                 ? (res.result as Record<string, unknown>)
                 : undefined
               const chatPosted = innerResult?.chat_posted !== undefined ? innerResult.chat_posted : res?.chat_posted
-              if (chatPosted !== false) host.onWorkerChatSpoken?.(ticketId, 'reply_progress')
+              if (chatPosted !== false) {
+                posted = true
+                host.onWorkerChatSpoken?.(ticketId, 'reply_progress', dedupText)
+              }
               return res
             }
           }
           // Fallback to T's `/org/work-orders/{wo}/progress-reply` HTTP endpoint (strictly T, zero direct M calls).
-          res = await clientForLease(host, lease).replyProgress(woId, payload, signal)
-          if (res?.chat_posted !== false) host.onWorkerChatSpoken?.(ticketId, 'reply_progress')
+          const httpPayload = (!payload.request_id && replyGuard?.requestIdHint)
+            ? { ...payload, request_id: replyGuard.requestIdHint }
+            : payload
+          res = await clientForLease(host, lease).replyProgress(woId, httpPayload, signal)
+          if (res?.chat_posted !== false) {
+            posted = true
+            host.onWorkerChatSpoken?.(ticketId, 'reply_progress', dedupText)
+          }
           return res
         } catch (error) {
           return await handleToolControlError(host, lease, error, signal)
+        } finally {
+          if (replyGuard) {
+            host.finishWorkerPublicReply?.(ticketId, {
+              kind: 'reply_progress',
+              hash: replyGuard.hash,
+              normLen: replyGuard.normLen,
+              posted,
+            })
+          }
         }
       },
     }),
@@ -2111,6 +2184,27 @@ export function opsWorkerTools(host: OpsWorkerToolsHost, ticket: Ticket, agent?:
         const lease = requireLease(host, ticketId, woId)
         assertActiveWorkRun(lease, '执行二级工具')
         const mcp = requireMcp(lease)
+        const chatClass = classifyPublicChatToolCall(args.tool, args.arguments)
+        const replyGuard = (chatClass.isChat && chatClass.kind && chatClass.extractedText)
+          ? host.beginWorkerPublicReply?.(ticketId, {
+            kind: chatClass.kind,
+            text: chatClass.extractedText,
+            explicitRequestId: typeof args.arguments?.request_id === 'string'
+              ? args.arguments.request_id
+              : (typeof args.arguments?.event_id === 'string' ? args.arguments.event_id : undefined),
+          })
+          : undefined
+        if (replyGuard?.duplicate) {
+          return {
+            ok: true,
+            status: 'succeeded',
+            deduplicated: true,
+            chat_posted: false,
+            reason: replyGuard.reason ?? 'duplicate_reply_in_turn',
+            note: '本轮已向工单公屏发送过相同正文（已忽略 [第N步] 等前缀差异），宿主已自动拦截防重发，请直接继续下一步或结束任务。',
+          }
+        }
+        let posted = false
         try {
           const res = await mcp.executeTool(leaseKeyOf(lease), {
             releaseId: args.release_id,
@@ -2118,9 +2212,29 @@ export function opsWorkerTools(host: OpsWorkerToolsHost, ticket: Ticket, agent?:
             arguments: args.arguments,
             signal,
           })
+          if (chatClass.isChat && chatClass.kind) {
+            const rec = res as unknown as Record<string, unknown>
+            const inner = rec?.result && typeof rec.result === 'object' && !Array.isArray(rec.result)
+              ? (rec.result as Record<string, unknown>)
+              : undefined
+            const chatPosted = inner?.chat_posted !== undefined ? inner.chat_posted : rec?.chat_posted
+            if (chatPosted !== false) {
+              posted = true
+              host.onWorkerChatSpoken?.(ticketId, chatClass.kind, chatClass.extractedText)
+            }
+          }
           return await attachInlineRemoteImages(res as Record<string, unknown>, args.tool, agent)
         } catch (error) {
           return await handleToolControlError(host, lease, error, signal)
+        } finally {
+          if (replyGuard && chatClass.kind) {
+            host.finishWorkerPublicReply?.(ticketId, {
+              kind: chatClass.kind,
+              hash: replyGuard.hash,
+              normLen: replyGuard.normLen,
+              posted,
+            })
+          }
         }
       },
     }),

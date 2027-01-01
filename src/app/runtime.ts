@@ -817,8 +817,14 @@ export class Runtime extends Service implements SourceHost {
           onKnowledgeSummarySubmitted: (woId, ticketId, cleanupDir, reflectionSummary) => {
             return this.opsController.markArchiveJobCompleted(woId, cleanupDir, ticketId, reflectionSummary)
           },
-          onWorkerChatSpoken: (ticketId, kind) => {
-            this.opsController.recordWorkerChatSpoken(ticketId, kind)
+          onWorkerChatSpoken: (ticketId, kind, text) => {
+            this.opsController.recordWorkerChatSpoken(ticketId, kind, text)
+          },
+          beginWorkerPublicReply: (ticketId, opts) => {
+            return this.opsController.beginWorkerPublicReply(ticketId, opts)
+          },
+          finishWorkerPublicReply: (ticketId, opts) => {
+            this.opsController.finishWorkerPublicReply(ticketId, opts)
           },
         },
         requestPass: () => { passes.request() },
