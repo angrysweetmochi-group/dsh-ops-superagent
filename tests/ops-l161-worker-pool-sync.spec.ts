@@ -590,4 +590,253 @@ describe('L-161 persistent Worker pool sync & turnRunning hardening', () => {
     expect(guarded?.currentWorkOrderId).toBe('WO-NEW-ACTIVE')
     expect(releaseCalls).toHaveLength(beforeReleaseCount)
   })
+
+  it('queues follow-up idle sync and never restores stale busy when a work order is released while syncWithServer is in flight (QA defect 1)', async () => {
+    const { dir, store } = createTempState()
+
+    const payloads: WorkerPoolSyncPayload[] = []
+    let releaseFirstSync!: () => void
+    const firstSyncGate = new Promise<void>(resolve => {
+      releaseFirstSync = resolve
+    })
+    let firstSyncArrived!: () => void
+    const firstSyncArrivedPromise = new Promise<void>(resolve => {
+      firstSyncArrived = resolve
+    })
+
+    let leases: WorkerPoolLeaseSummary[] = [
+      {
+        woId: 'WO-INFLIGHT-A',
+        instanceKey: 'inst_inflight_a',
+        runId: 'run_inflight_a',
+        workerActorId: 'worker:WO-INFLIGHT-A:W1',
+        poolWorkerId: 'wpool_37',
+        status: 'active',
+        workerRole: 'worker',
+        activeTaskState: 'claimed',
+        turnRunning: true,
+        workOrderConnected: true,
+        updatedAt: '2027-01-02T10:00:00.000Z',
+      },
+    ]
+
+    const releaseSpy = vi.fn(async () => ({
+      ok: true,
+      profile_id: 'wpool_37',
+      pool_state: 'idle',
+      total_orders_served: 4,
+    }))
+    const syncSpy = vi.fn(async (payload: WorkerPoolSyncPayload) => {
+      const idx = payloads.length
+      payloads.push(payload)
+      if (idx === 0) {
+        firstSyncArrived()
+        await firstSyncGate
+        // Server echoes back the stale busy(WO-INFLIGHT-A) snapshot from call #1
+        return {
+          ok: true,
+          profiles: [{
+            profile_id: 'wpool_37',
+            default_code: 'Worker #37',
+            custom_name: '鹿角蕨',
+            display_name: '鹿角蕨',
+            pool_state: 'busy',
+            current_work_order_id: 'WO-INFLIGHT-A',
+            total_orders_served: 3,
+          }],
+        }
+      }
+      // Follow-up sync #2 echoes back the fresh idle snapshot
+      const w37 = payload.workers.find(w => w.pool_worker_id === 'wpool_37')!
+      return {
+        ok: true,
+        profiles: [{
+          profile_id: 'wpool_37',
+          default_code: 'Worker #37',
+          custom_name: '鹿角蕨',
+          display_name: '鹿角蕨',
+          pool_state: w37.status === 'busy' ? 'busy' : 'idle',
+          current_work_order_id: w37.current_work_order_id,
+          total_orders_served: 4,
+        }],
+      }
+    })
+
+    const mockClient = {
+      syncWorkerPool: syncSpy,
+      releaseWorkerPool: releaseSpy,
+    } as unknown as OpsApiClient
+
+    const pool = new WorkerPoolManager({
+      store,
+      stateDir: dir,
+      hostId: () => 'd-host-qa1',
+      masterClient: () => mockClient,
+      listActiveWorkLeases: () => leases,
+      listAllWorkLeases: () => leases,
+    })
+
+    seedProfile(pool, 'wpool_37', {
+      customName: '鹿角蕨',
+      displayName: '鹿角蕨',
+      poolState: 'busy',
+      currentWorkOrderId: 'WO-INFLIGHT-A',
+      currentInstanceKey: 'inst_inflight_a',
+      totalOrdersServed: 3,
+    })
+
+    // 1. Start sync #1 while wpool_37 is busy on WO-INFLIGHT-A and wait until it is in flight
+    const inFlightSync = pool.syncWithServer()
+    await firstSyncArrivedPromise
+    expect(payloads).toHaveLength(1)
+    expect(payloads[0]!.workers.find(w => w.pool_worker_id === 'wpool_37')).toMatchObject({
+      status: 'busy',
+      current_work_order_id: 'WO-INFLIGHT-A',
+      work_order_turn_running: true,
+    })
+
+    // 2. While sync #1 is still in flight: archive WO-INFLIGHT-A, remove its lease, release Worker, and request immediate sync!
+    leases = []
+    await pool.releaseFromWorkOrder({
+      poolWorkerId: 'wpool_37',
+      workOrderId: 'WO-INFLIGHT-A',
+      releaseReason: 'archived',
+      reflection: '确认光源供电虚接并紧固后恢复正常。',
+    })
+    const immediateSync = pool.syncWithServer()
+
+    // 3. Unblock stale sync #1 and wait for both the stale pass and the queued follow-up pass to settle
+    releaseFirstSync()
+    const [res1, res2] = await Promise.all([inFlightSync, immediateSync])
+    expect(res1.synced).toBe(true)
+    expect(res2.synced).toBe(true)
+
+    // 4. Must have issued a follow-up sync #2 carrying idle + work_order_turn_running=false
+    expect(payloads).toHaveLength(2)
+    expect(payloads[1]!.workers.find(w => w.pool_worker_id === 'wpool_37')).toMatchObject({
+      pool_worker_id: 'wpool_37',
+      status: 'idle',
+      current_work_order_id: '',
+      work_order_turn_running: false,
+    })
+
+    // 5. Local profile MUST remain idle (currentWorkOrderId cleared) and DM tryStartRoaming MUST succeed!
+    const finalProfile = pool.getProfile('wpool_37')!
+    expect(finalProfile.poolState).toBe('idle')
+    expect(finalProfile.currentWorkOrderId).toBeUndefined()
+    expect(finalProfile.currentInstanceKey).toBeUndefined()
+
+    const dmClaim = pool.tryStartRoaming('wpool_37', 'roam_dm_qa1_pass')
+    expect(dmClaim.ok).toBe(true)
+    if (dmClaim.ok) {
+      expect(dmClaim.profile.poolState).toBe('roaming')
+      expect(dmClaim.profile.currentRoamId).toBe('roam_dm_qa1_pass')
+      expect(dmClaim.profile.currentWorkOrderId).toBeUndefined()
+    }
+  })
+
+  it('re-checks fresh profile and active leases after await extractOrderReflection so concurrent bindWorkOrder(B) is never clobbered (QA defect 2)', async () => {
+    const { dir, store } = createTempState()
+
+    let resolveExtract!: (value: string | undefined) => void
+    const extractGate = new Promise<string | undefined>(resolve => {
+      resolveExtract = resolve
+    })
+    let extractStarted!: () => void
+    const extractStartedPromise = new Promise<void>(resolve => {
+      extractStarted = resolve
+    })
+
+    const releaseSpy = vi.fn(async () => ({
+      ok: true,
+      profile_id: 'wpool_37',
+      pool_state: 'idle',
+      total_orders_served: 4,
+    }))
+    const mockClient = {
+      releaseWorkerPool: releaseSpy,
+    } as unknown as OpsApiClient
+
+    let leases: WorkerPoolLeaseSummary[] = []
+    const pool = new WorkerPoolManager({
+      store,
+      stateDir: dir,
+      hostId: () => 'd-host-qa2',
+      masterClient: () => mockClient,
+      listActiveWorkLeases: () => leases,
+      extractOrderReflection: async () => {
+        extractStarted()
+        return await extractGate
+      },
+    })
+
+    seedProfile(pool, 'wpool_37', {
+      customName: '鹿角蕨',
+      displayName: '鹿角蕨',
+      poolState: 'busy',
+      currentWorkOrderId: 'WO-OLD-A',
+      currentInstanceKey: 'inst_a',
+      totalOrdersServed: 3,
+    })
+
+    // 1. Start releaseFromWorkOrder(WO-OLD-A) and suspend while awaiting extractOrderReflection
+    const releasePromise = pool.releaseFromWorkOrder({
+      poolWorkerId: 'wpool_37',
+      workOrderId: 'WO-OLD-A',
+      releaseReason: 'archived',
+    })
+    await extractStartedPromise
+
+    // 2. Concurrently reassign wpool_37 to new work order WO-NEW-B before extractOrderReflection resolves
+    pool.bindWorkOrder({
+      poolWorkerId: 'wpool_37',
+      workOrderId: 'WO-NEW-B',
+      instanceKey: 'inst_b',
+    })
+
+    // 3. Resume extractOrderReflection and await completion of stale release(WO-OLD-A)
+    resolveExtract('工单 A 排查总结：相机增益参数异常。')
+    const returned = await releasePromise
+
+    // 4. WO-NEW-B binding & busy state MUST remain completely untouched, with 0 calls to releaseWorkerPool!
+    expect(returned?.poolState).toBe('busy')
+    expect(returned?.currentWorkOrderId).toBe('WO-NEW-B')
+    expect(returned?.currentInstanceKey).toBe('inst_b')
+    expect(pool.getProfile('wpool_37')).toMatchObject({
+      poolState: 'busy',
+      currentWorkOrderId: 'WO-NEW-B',
+      currentInstanceKey: 'inst_b',
+      totalOrdersServed: 3,
+    })
+    expect(releaseSpy).not.toHaveBeenCalled()
+
+    // 5. Lease-level reassignment guard: even if KV profile still shows WO-OLD-A, an active lease for WO-NEW-C blocks stale release
+    seedProfile(pool, 'wpool_37', {
+      customName: '鹿角蕨',
+      displayName: '鹿角蕨',
+      poolState: 'busy',
+      currentWorkOrderId: 'WO-OLD-A',
+      currentInstanceKey: 'inst_a',
+      totalOrdersServed: 3,
+    })
+    leases = [{
+      woId: 'WO-NEW-C',
+      instanceKey: 'inst_c',
+      poolWorkerId: 'wpool_37',
+      status: 'active',
+      workerRole: 'worker',
+      activeTaskState: 'idle',
+      turnRunning: false,
+      workOrderConnected: true,
+    }]
+    const guardedByLease = await pool.releaseFromWorkOrder({
+      poolWorkerId: 'wpool_37',
+      workOrderId: 'WO-OLD-A',
+      releaseReason: 'archived',
+      reflection: '已有新租约 C 时不可释放旧单 A。',
+    })
+    expect(guardedByLease?.poolState).toBe('busy')
+    expect(guardedByLease?.currentWorkOrderId).toBe('WO-OLD-A')
+    expect(releaseSpy).not.toHaveBeenCalled()
+  })
 })

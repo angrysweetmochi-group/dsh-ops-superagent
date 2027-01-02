@@ -313,6 +313,13 @@ function parseRemoteProfileRecord(
  */
 export class WorkerPoolManager {
   private syncInFlight?: Promise<{ synced: boolean; profiles: PersistedPoolWorkerProfile[] }>
+  private pendingResync?: {
+    promise: Promise<{ synced: boolean; profiles: PersistedPoolWorkerProfile[] }>
+    resolve: (res: { synced: boolean; profiles: PersistedPoolWorkerProfile[] }) => void
+    reject: (err: unknown) => void
+    signal?: AbortSignal
+    waiters: number
+  }
   private readonly syncedMemorySummaryHashByPoolId = new Map<string, string>()
 
   constructor(private readonly opts: WorkerPoolManagerOptions) {}
@@ -932,11 +939,49 @@ export class WorkerPoolManager {
     signal?: AbortSignal,
     opts: { markOffline?: boolean } = {},
   ): Promise<{ synced: boolean; profiles: PersistedPoolWorkerProfile[] }> {
-    if (this.syncInFlight && !opts.markOffline) return this.syncInFlight
-    const run = this.syncWithServerInner(signal, opts).finally(() => {
-      if (this.syncInFlight === run) this.syncInFlight = undefined
+    if (opts.markOffline) {
+      return this.syncWithServerInner(signal, opts)
+    }
+    if (this.syncInFlight) {
+      if (!this.pendingResync) {
+        let resolve!: (res: { synced: boolean; profiles: PersistedPoolWorkerProfile[] }) => void
+        let reject!: (err: unknown) => void
+        const promise = new Promise<{ synced: boolean; profiles: PersistedPoolWorkerProfile[] }>((res, rej) => {
+          resolve = res
+          reject = rej
+        })
+        this.pendingResync = {
+          promise,
+          resolve,
+          reject,
+          signal,
+          waiters: 1,
+        }
+      } else {
+        this.pendingResync.waiters++
+        // Multiple waiters coalesced into one follow-up pass: do not let one caller's signal cancel the others.
+        this.pendingResync.signal = undefined
+      }
+      return this.pendingResync.promise
+    }
+    return this.launchSyncPass(signal)
+  }
+
+  private launchSyncPass(
+    signal?: AbortSignal,
+  ): Promise<{ synced: boolean; profiles: PersistedPoolWorkerProfile[] }> {
+    const run = this.syncWithServerInner(signal, {}).finally(() => {
+      if (this.syncInFlight === run) {
+        this.syncInFlight = undefined
+      }
+      const next = this.pendingResync
+      if (next && !this.syncInFlight) {
+        this.pendingResync = undefined
+        const nextSignal = next.signal && !next.signal.aborted ? next.signal : undefined
+        this.launchSyncPass(nextSignal).then(next.resolve, next.reject)
+      }
     })
-    if (!opts.markOffline) this.syncInFlight = run
+    this.syncInFlight = run
     return run
   }
 
@@ -1113,13 +1158,39 @@ export class WorkerPoolManager {
         }
       }
       const remoteProfiles = Array.isArray(resp.profiles) ? resp.profiles : []
+      // Recompute authoritative live leases AFTER the network round-trip; NEVER merge using pre-request `busyByPoolId`
+      // (a work order may have been archived & released while `syncWorkerPool` was in flight!).
       const postSyncLiveLeases = opts.markOffline ? [] : this.readLiveAdoptableLeases()
+      const postSyncBusyByPoolId = new Map<string, {
+        woId: string
+        instanceKey?: string
+        runId?: string
+        workerActorId?: string
+        workOrderConnected?: boolean
+        turnRunning?: boolean
+        updatedAt?: string
+      }>()
+      for (const lease of postSyncLiveLeases) {
+        const leasePid = normalizePoolWorkerId(lease.poolWorkerId)
+          || (lease.instanceKey ? normalizePoolWorkerId(adoptedInPass?.resolvedByLeaseKey.get(lease.instanceKey)) : '')
+        if (leasePid) {
+          postSyncBusyByPoolId.set(leasePid, {
+            woId: lease.woId,
+            instanceKey: lease.instanceKey,
+            runId: lease.runId,
+            workerActorId: lease.workerActorId,
+            workOrderConnected: lease.workOrderConnected,
+            turnRunning: lease.turnRunning,
+            updatedAt: lease.updatedAt,
+          })
+        }
+      }
       for (const raw of remoteProfiles) {
         const parsed = parseRemoteProfileRecord(raw)
         if (!parsed?.poolWorkerId) continue
         const pid = parsed.poolWorkerId
         const existing = this.getProfile(pid)
-        let liveLease = busyByPoolId.get(pid)
+        let liveLease = postSyncBusyByPoolId.get(pid)
         // Anti-flip defense: if remote reports `busy` for a work order that has an unbound active local worker lease,
         // durably bind that lease to `pid` right now so the next 45s sync never flips the real active Worker back to `idle`.
         if (!liveLease && !opts.markOffline && parsed.currentWorkOrderId) {
@@ -1144,16 +1215,26 @@ export class WorkerPoolManager {
               turnRunning: matchedLease.turnRunning,
               updatedAt: matchedLease.updatedAt,
             }
-            busyByPoolId.set(pid, liveLease)
+            postSyncBusyByPoolId.set(pid, liveLease)
           }
         }
         const remoteSummary = typeof (raw as Record<string, unknown>).memory_summary_md === 'string'
           ? String((raw as Record<string, unknown>).memory_summary_md)
           : undefined
+        // Preserve a brand-new work order concurrently acquired/bound while this sync was in flight
+        // (distinct from any stale pre-sync order whose lease was just removed).
+        const preSyncWoId = busyByPoolId.get(pid)?.woId
+        const concurrentlyAcquiredBusy = Boolean(
+          !opts.markOffline
+          && !liveLease
+          && existing?.poolState === 'busy'
+          && existing.currentWorkOrderId
+          && existing.currentWorkOrderId !== preSyncWoId,
+        )
         // Preserve local active roaming/busy truth so a sync never unmarks a running local Worker or roam session
         const resolvedState: 'idle' | 'busy' | 'roaming' = existing?.poolState === 'roaming' && existing.currentRoamId
           ? 'roaming'
-          : liveLease
+          : (liveLease || concurrentlyAcquiredBusy)
             ? 'busy'
             : parsed.poolState === 'busy' && parsed.currentWorkOrderId && !existing
               ? 'busy'
@@ -1424,7 +1505,7 @@ export class WorkerPoolManager {
   async releaseFromWorkOrder(opts: ReleasePoolWorkerOptions): Promise<PersistedPoolWorkerProfile | undefined> {
     const cleanId = normalizePoolWorkerId(opts.poolWorkerId)
     if (!cleanId) return undefined
-    const existing = this.getProfile(cleanId) ?? this.createLocalProfile(cleanId)
+    const initial = this.getProfile(cleanId) ?? this.createLocalProfile(cleanId)
 
     const alreadyRecordedOrder = this.hasOrderMemoryEntry(cleanId, opts.workOrderId)
     let rawReflection = opts.reflection?.trim() ?? ''
@@ -1448,20 +1529,38 @@ export class WorkerPoolManager {
       }
     }
 
+    // Re-read authoritative local profile & active leases AFTER async `extractOrderReflection`:
+    // during that await, this Worker may have been reassigned to a DIFFERENT work order B or already released!
+    const current = this.getProfile(cleanId) ?? initial
+    const liveLeaseForWorker = this.readLiveAdoptableLeases().find(
+      l => normalizePoolWorkerId(l.poolWorkerId) === cleanId,
+    )
+    const reassignedToOtherOrder = Boolean(
+      opts.workOrderId
+      && (
+        (current.currentWorkOrderId && current.currentWorkOrderId !== opts.workOrderId)
+        || (liveLeaseForWorker && liveLeaseForWorker.woId && liveLeaseForWorker.woId !== opts.workOrderId)
+      ),
+    )
+    if (reassignedToOtherOrder) {
+      return current
+    }
+
+    const alreadyRecordedAfterAwait = alreadyRecordedOrder || this.hasOrderMemoryEntry(cleanId, opts.workOrderId)
     // Idempotent guard: if already released from this work order and either this order's substantive reflection
     // was already persisted or no substantive new reflection is supplied, avoid duplicate release calls.
     if (
-      existing.poolState === 'idle'
-      && !existing.currentWorkOrderId
-      && (alreadyRecordedOrder || isBoilerplateMemoryReflection(rawReflection))
+      current.poolState === 'idle'
+      && !current.currentWorkOrderId
+      && (alreadyRecordedAfterAwait || isBoilerplateMemoryReflection(rawReflection))
     ) {
-      return existing
+      return current
     }
 
     let reflectionSummary = ''
     if (rawReflection) {
       reflectionSummary = sanitizePoolMemoryText(rawReflection).slice(0, MAX_MEMORY_ENTRY_CHARS)
-      if (reflectionSummary && !alreadyRecordedOrder) {
+      if (reflectionSummary && !alreadyRecordedAfterAwait) {
         this.appendOrderReflection(cleanId, {
           workOrderId: opts.workOrderId,
           releaseReason: opts.releaseReason,
@@ -1470,29 +1569,18 @@ export class WorkerPoolManager {
       }
     }
 
-    // Guard mirroring M's `release_pool_worker_locked`: if this Worker has already been reassigned to a DIFFERENT
-    // active work order, never clobber its local binding or send a stale release for the old order.
-    const reassignedToOtherOrder = Boolean(
-      opts.workOrderId
-      && existing.currentWorkOrderId
-      && existing.currentWorkOrderId !== opts.workOrderId,
-    )
-    if (reassignedToOtherOrder) {
-      return existing
-    }
-
-    const wasBusyForOrder = existing.poolState === 'busy' && (!existing.currentWorkOrderId || existing.currentWorkOrderId === opts.workOrderId)
+    const wasBusyForOrder = current.poolState === 'busy' && (!current.currentWorkOrderId || current.currentWorkOrderId === opts.workOrderId)
     const now = this.nowIso()
     const mergedRecentWos = opts.releaseReason === 'idle'
-      ? (existing.recentWorkOrderIds ?? []).filter(id => id !== opts.workOrderId)
-      : mergeRecentWorkOrderIds(existing.recentWorkOrderIds, opts.workOrderId)
+      ? (current.recentWorkOrderIds ?? []).filter(id => id !== opts.workOrderId)
+      : mergeRecentWorkOrderIds(current.recentWorkOrderIds, opts.workOrderId)
     let updated = this.saveProfile({
-      ...existing,
-      poolState: existing.poolState === 'roaming' ? 'roaming' : 'idle',
+      ...current,
+      poolState: current.poolState === 'roaming' ? 'roaming' : 'idle',
       currentWorkOrderId: undefined,
       currentInstanceKey: undefined,
       recentWorkOrderIds: mergedRecentWos.length > 0 ? mergedRecentWos : undefined,
-      totalOrdersServed: (wasBusyForOrder && opts.releaseReason !== 'idle') ? existing.totalOrdersServed + 1 : existing.totalOrdersServed,
+      totalOrdersServed: (wasBusyForOrder && opts.releaseReason !== 'idle') ? current.totalOrdersServed + 1 : current.totalOrdersServed,
       lastReleasedAt: now,
     })
 
@@ -1513,11 +1601,14 @@ export class WorkerPoolManager {
         )
         const remoteCount = Number(resp.total_orders_served)
         if (Number.isFinite(remoteCount) && remoteCount > updated.totalOrdersServed) {
-          updated = this.saveProfile({
-            ...updated,
-            totalOrdersServed: Math.trunc(remoteCount),
-            lastSyncedAt: this.nowIso(),
-          })
+          const latestAfterRelease = this.getProfile(cleanId) ?? updated
+          if (remoteCount > latestAfterRelease.totalOrdersServed) {
+            updated = this.saveProfile({
+              ...latestAfterRelease,
+              totalOrdersServed: Math.trunc(remoteCount),
+              lastSyncedAt: this.nowIso(),
+            })
+          }
         }
       } catch (err) {
         if (!isEndpointUnavailable(err)) {
