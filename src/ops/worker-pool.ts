@@ -12,6 +12,7 @@
  * 4. Synchronizes pool state & authoritative `custom_name` with M through Agent Center T (`/org/worker-pool/{sync,acquire,release}`),
  *    falling back gracefully to local atomic pool management if T/M returns 404/501 before full rollout.
  */
+import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import type { Store } from '../app/store.ts'
@@ -44,6 +45,7 @@ export function poolWorkerIdOfSession(sessionId: string): string | undefined {
 const MAX_MEMORY_ENTRY_CHARS = 1800
 const DEFAULT_PROMPT_MEMORY_CHARS = 3500
 const DEFAULT_SYNC_SUMMARY_CHARS = 1500
+const MAX_SYNC_MEMORY_SUMMARY_BYTES = 48 * 1024
 const MAX_RECENT_WORK_ORDER_IDS = 6
 const DEFAULT_LEGACY_IDLE_ADOPT_MAX = 10
 const TERMINAL_LEGACY_LEASE_STATUSES = new Set(['completed', 'stopped', 'revoked', 'expired'])
@@ -252,6 +254,18 @@ function isEndpointUnavailable(err: unknown): boolean {
   return err instanceof OpsApiError && (err.status === 404 || err.status === 405 || err.status === 501)
 }
 
+function isPayloadTooLargeError(err: unknown): boolean {
+  if (err instanceof OpsApiError) return err.status === 413
+  if (err && typeof err === 'object' && 'status' in err) {
+    return Number((err as { status?: unknown }).status) === 413
+  }
+  return false
+}
+
+function hashMemorySummary(text: string): string {
+  return createHash('sha256').update(text, 'utf8').digest('hex')
+}
+
 function parseRemoteProfileRecord(
   raw: unknown,
 ): (Partial<PersistedPoolWorkerProfile> & { poolWorkerId?: string; hasCustomNameField: boolean }) | null {
@@ -299,6 +313,7 @@ function parseRemoteProfileRecord(
  */
 export class WorkerPoolManager {
   private syncInFlight?: Promise<{ synced: boolean; profiles: PersistedPoolWorkerProfile[] }>
+  private readonly syncedMemorySummaryHashByPoolId = new Map<string, string>()
 
   constructor(private readonly opts: WorkerPoolManagerOptions) {}
 
@@ -939,6 +954,7 @@ export class WorkerPoolManager {
       runId?: string
       workerActorId?: string
       workOrderConnected?: boolean
+      turnRunning?: boolean
       updatedAt?: string
     }>()
     for (const lease of activeLeases) {
@@ -951,6 +967,7 @@ export class WorkerPoolManager {
           runId: lease.runId,
           workerActorId: lease.workerActorId,
           workOrderConnected: lease.workOrderConnected,
+          turnRunning: lease.turnRunning,
           updatedAt: lease.updatedAt,
         })
       }
@@ -999,6 +1016,9 @@ export class WorkerPoolManager {
     if (!client) return { synced: false, profiles: this.listProfiles() }
 
     const now = this.nowIso()
+    const sentSummaryHashes = new Map<string, string>()
+    const localEmptySummaryIds = new Set<string>()
+    let summaryBudgetRemaining = MAX_SYNC_MEMORY_SUMMARY_BYTES
     const payloadWorkers: WorkerPoolSyncItem[] = this.listProfiles().map(p => {
       const liveLease = busyByPoolId.get(p.poolWorkerId)
       const isOffline = opts.markOffline === true
@@ -1011,6 +1031,26 @@ export class WorkerPoolManager {
             : 'idle'
       // Standby bound Workers keep their original `current_work_order_id` intact during roaming!
       const boundWoId = (status === 'busy' || status === 'roaming') ? (liveLease?.woId ?? p.currentWorkOrderId ?? '') : ''
+      const workOrderTurnRunning = Boolean(boundWoId && liveLease?.turnRunning)
+
+      let memorySummary: string | undefined
+      if (!isOffline) {
+        const rawSummary = this.readMemorySummary(p.poolWorkerId, DEFAULT_SYNC_SUMMARY_CHARS)
+        if (!rawSummary) {
+          localEmptySummaryIds.add(p.poolWorkerId)
+        } else {
+          const summaryHash = hashMemorySummary(rawSummary)
+          if (summaryHash !== this.syncedMemorySummaryHashByPoolId.get(p.poolWorkerId)) {
+            const summaryBytes = Buffer.byteLength(JSON.stringify(rawSummary), 'utf8')
+            if (summaryBytes <= summaryBudgetRemaining) {
+              memorySummary = rawSummary
+              sentSummaryHashes.set(p.poolWorkerId, summaryHash)
+              summaryBudgetRemaining -= summaryBytes
+            }
+          }
+        }
+      }
+
       return {
         pool_worker_id: p.poolWorkerId,
         default_code: p.defaultCode,
@@ -1022,21 +1062,56 @@ export class WorkerPoolManager {
         current_run_id: boundWoId ? (liveLease?.runId ?? '') : '',
         current_worker_actor_id: boundWoId ? (liveLease?.workerActorId ?? '') : '',
         work_order_connected: boundWoId ? Boolean(liveLease?.workOrderConnected) : false,
+        work_order_turn_running: workOrderTurnRunning,
         last_active_at: liveLease?.updatedAt ?? p.updatedAt ?? now,
-        memory_summary: this.readMemorySummary(p.poolWorkerId, DEFAULT_SYNC_SUMMARY_CHARS),
+        ...(memorySummary !== undefined ? { memory_summary: memorySummary } : {}),
       }
     })
 
     try {
-      const resp = await client.syncWorkerPool(
-        {
-          host_id: this.opts.hostId(),
-          full_snapshot: true,
-          max_pool_workers: this.maxPoolWorkers(),
-          workers: payloadWorkers,
-        },
-        signal,
-      )
+      const syncPayloadBase = {
+        host_id: this.opts.hostId(),
+        full_snapshot: true,
+        max_pool_workers: this.maxPoolWorkers(),
+      }
+      let resp: { ok?: boolean; profiles?: Array<Record<string, unknown>> }
+      let strippedSummariesOn413 = false
+      try {
+        resp = await client.syncWorkerPool(
+          {
+            ...syncPayloadBase,
+            workers: payloadWorkers,
+          },
+          signal,
+        )
+      } catch (err) {
+        if (isPayloadTooLargeError(err) && payloadWorkers.some(w => Boolean(w.memory_summary))) {
+          strippedSummariesOn413 = true
+          const strippedWorkers: WorkerPoolSyncItem[] = payloadWorkers.map(({ memory_summary: _omitted, ...rest }) => rest)
+          this.opts.logger?.warn?.(
+            '[worker-pool] syncWithServer received HTTP 413 (%d workers, %d summaries); retrying once without memory_summary',
+            payloadWorkers.length,
+            sentSummaryHashes.size,
+          )
+          resp = await client.syncWorkerPool(
+            {
+              ...syncPayloadBase,
+              workers: strippedWorkers,
+            },
+            signal,
+          )
+        } else {
+          throw err
+        }
+      }
+      if (!strippedSummariesOn413) {
+        for (const [pid, summaryHash] of sentSummaryHashes) {
+          this.syncedMemorySummaryHashByPoolId.set(pid, summaryHash)
+        }
+        for (const pid of localEmptySummaryIds) {
+          this.syncedMemorySummaryHashByPoolId.delete(pid)
+        }
+      }
       const remoteProfiles = Array.isArray(resp.profiles) ? resp.profiles : []
       const postSyncLiveLeases = opts.markOffline ? [] : this.readLiveAdoptableLeases()
       for (const raw of remoteProfiles) {
@@ -1066,6 +1141,7 @@ export class WorkerPoolManager {
               runId: matchedLease.runId,
               workerActorId: matchedLease.workerActorId,
               workOrderConnected: matchedLease.workOrderConnected,
+              turnRunning: matchedLease.turnRunning,
               updatedAt: matchedLease.updatedAt,
             }
             busyByPoolId.set(pid, liveLease)
@@ -1352,7 +1428,12 @@ export class WorkerPoolManager {
 
     const alreadyRecordedOrder = this.hasOrderMemoryEntry(cleanId, opts.workOrderId)
     let rawReflection = opts.reflection?.trim() ?? ''
-    if (isBoilerplateMemoryReflection(rawReflection) && this.opts.extractOrderReflection && !alreadyRecordedOrder) {
+    if (
+      opts.releaseReason !== 'idle'
+      && isBoilerplateMemoryReflection(rawReflection)
+      && this.opts.extractOrderReflection
+      && !alreadyRecordedOrder
+    ) {
       try {
         const extracted = await this.opts.extractOrderReflection({
           poolWorkerId: cleanId,
@@ -1389,16 +1470,29 @@ export class WorkerPoolManager {
       }
     }
 
+    // Guard mirroring M's `release_pool_worker_locked`: if this Worker has already been reassigned to a DIFFERENT
+    // active work order, never clobber its local binding or send a stale release for the old order.
+    const reassignedToOtherOrder = Boolean(
+      opts.workOrderId
+      && existing.currentWorkOrderId
+      && existing.currentWorkOrderId !== opts.workOrderId,
+    )
+    if (reassignedToOtherOrder) {
+      return existing
+    }
+
     const wasBusyForOrder = existing.poolState === 'busy' && (!existing.currentWorkOrderId || existing.currentWorkOrderId === opts.workOrderId)
     const now = this.nowIso()
-    const mergedRecentWos = mergeRecentWorkOrderIds(existing.recentWorkOrderIds, opts.workOrderId)
+    const mergedRecentWos = opts.releaseReason === 'idle'
+      ? (existing.recentWorkOrderIds ?? []).filter(id => id !== opts.workOrderId)
+      : mergeRecentWorkOrderIds(existing.recentWorkOrderIds, opts.workOrderId)
     let updated = this.saveProfile({
       ...existing,
       poolState: existing.poolState === 'roaming' ? 'roaming' : 'idle',
       currentWorkOrderId: undefined,
       currentInstanceKey: undefined,
-      ...(mergedRecentWos.length > 0 ? { recentWorkOrderIds: mergedRecentWos } : {}),
-      totalOrdersServed: wasBusyForOrder ? existing.totalOrdersServed + 1 : existing.totalOrdersServed,
+      recentWorkOrderIds: mergedRecentWos.length > 0 ? mergedRecentWos : undefined,
+      totalOrdersServed: (wasBusyForOrder && opts.releaseReason !== 'idle') ? existing.totalOrdersServed + 1 : existing.totalOrdersServed,
       lastReleasedAt: now,
     })
 

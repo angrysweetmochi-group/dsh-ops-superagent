@@ -2805,6 +2805,7 @@ export class OpsWorkOrderController {
             workOrderId: woId,
             releaseReason: 'idle',
           }).catch(() => {})
+          await this.host.workerPool.syncWithServer().catch(() => {})
         }
         throw dispatchErr
       }
@@ -7504,6 +7505,7 @@ export class OpsWorkOrderController {
       }
     }
 
+    let releasedAnyPoolWorker = false
     for (const sessionId of unarchivedSessions) {
       const ticketId = ticketOfSession(sessionId)
       if (!ticketId) continue
@@ -7571,6 +7573,7 @@ export class OpsWorkOrderController {
               ...(extracted ? { reflection: extracted } : {}),
               signal,
             }).catch(() => {})
+            releasedAnyPoolWorker = true
           }
         } else {
           this.markOrderClosed(woId, cfg.envScope)
@@ -7601,6 +7604,9 @@ export class OpsWorkOrderController {
           out.deferred++
         }
       }
+    }
+    if (releasedAnyPoolWorker && this.host.workerPool) {
+      await this.host.workerPool.syncWithServer(signal).catch(() => {})
     }
     if (newlyArchivedItems.length > 0) {
       await this.notifyWorkerSessionsArchived('hourly_reconcile', newlyArchivedItems, signal)

@@ -136,8 +136,9 @@ export interface WorkerPoolSyncItem {
   current_run_id?: string
   current_worker_actor_id?: string
   work_order_connected?: boolean
+  work_order_turn_running?: boolean
   last_active_at?: string
-  memory_summary: string
+  memory_summary?: string
 }
 
 export interface WorkerPoolSyncPayload {
